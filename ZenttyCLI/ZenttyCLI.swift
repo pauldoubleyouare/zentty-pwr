@@ -655,7 +655,8 @@ struct PaneListCommand: ParsableCommand {
 
     @OptionGroup var filters: PaneDiscoveryFilterOptions
 
-    @OptionGroup var output: ListOutputOptions
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
 
     mutating func run() throws {
         var arguments = filters.arguments()
@@ -667,7 +668,7 @@ struct PaneListCommand: ParsableCommand {
             }
             arguments.append(contentsOf: ["--worklane-id", worklaneID])
         }
-        try renderPanes(arguments: arguments, json: output.json)
+        try renderPanes(arguments: arguments, json: json)
     }
 }
 

@@ -106,21 +106,6 @@ struct PaneDiscoveryFilterOptions: ParsableArguments {
     }
 }
 
-/// `--json` for the discovery commands.
-///
-/// This has to be an `OptionGroup` rather than a bare `@Flag` on each command.
-/// `zentty list` declares subcommands *and* accepts `--json` itself, and
-/// ArgumentParser lets a parent consume any flag it recognises from anywhere in
-/// the argument list before the subcommand is parsed. A duplicate `@Flag json`
-/// on both `list` and `list panes` therefore leaves the leaf reading `false`
-/// for `zentty list panes --json`, and the human table prints. An `OptionGroup`
-/// declared on both is decoded once by the parent and reused by the leaf, so
-/// the flag is honoured wherever it appears.
-struct ListOutputOptions: ParsableArguments {
-    @Flag(name: .long, help: "Output as JSON.")
-    var json = false
-}
-
 struct ListCommandGroup: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "list",
@@ -134,11 +119,12 @@ struct ListCommandGroup: ParsableCommand {
 
     @OptionGroup var filters: PaneDiscoveryFilterOptions
 
-    @OptionGroup var output: ListOutputOptions
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
 
     mutating func run() throws {
         let overview = try fetchTopologyOverview(filters: filters)
-        if output.json {
+        if json {
             try printJSON(overview)
             return
         }
@@ -177,11 +163,18 @@ struct ListWindowsCommand: ParsableCommand {
         abstract: "List windows."
     )
 
-    @OptionGroup var output: ListOutputOptions
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
+
+    @ParentCommand var parent: ListCommandGroup
 
     mutating func run() throws {
+        try Self.execute(json: parent.json || json)
+    }
+
+    static func execute(json: Bool) throws {
         let windows = try DiscoveryIPC.send(subcommand: "windows")?.result?.discoveredWindows ?? []
-        if output.json {
+        if json {
             try printJSON(windows)
             return
         }
@@ -206,12 +199,11 @@ struct WindowListCommand: ParsableCommand {
         abstract: "List windows."
     )
 
-    @OptionGroup var output: ListOutputOptions
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
 
     mutating func run() throws {
-        var command = ListWindowsCommand()
-        command.output = output
-        try command.run()
+        try ListWindowsCommand.execute(json: json)
     }
 }
 
@@ -223,14 +215,21 @@ struct ListWorklanesCommand: ParsableCommand {
 
     @OptionGroup var filters: PaneDiscoveryFilterOptions
 
-    @OptionGroup var output: ListOutputOptions
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
+
+    @ParentCommand var parent: ListCommandGroup
 
     mutating func run() throws {
+        try Self.execute(filters: filters, json: parent.json || json)
+    }
+
+    static func execute(filters: PaneDiscoveryFilterOptions, json: Bool) throws {
         let worklanes = try DiscoveryIPC.send(
             subcommand: "worklanes",
             arguments: filters.arguments()
         )?.result?.discoveredWorklanes ?? []
-        if output.json {
+        if json {
             try printJSON(worklanes.map(WorklaneJSONEntry.init(worklane:)))
             return
         }
@@ -257,13 +256,11 @@ struct WorklaneListCommand: ParsableCommand {
 
     @OptionGroup var filters: PaneDiscoveryFilterOptions
 
-    @OptionGroup var output: ListOutputOptions
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
 
     mutating func run() throws {
-        var command = ListWorklanesCommand()
-        command.filters = filters
-        command.output = output
-        try command.run()
+        try ListWorklanesCommand.execute(filters: filters, json: json)
     }
 }
 
@@ -275,10 +272,13 @@ struct ListPanesCommand: ParsableCommand {
 
     @OptionGroup var filters: PaneDiscoveryFilterOptions
 
-    @OptionGroup var output: ListOutputOptions
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
+
+    @ParentCommand var parent: ListCommandGroup
 
     mutating func run() throws {
-        try renderPanes(arguments: filters.arguments(), json: output.json)
+        try renderPanes(arguments: filters.arguments(), json: parent.json || json)
     }
 }
 
@@ -398,7 +398,7 @@ private struct TopologyWorklane: Encodable {
     }
 
     // Hand-written so `title` and `focusedPaneID` encode as `null` instead of
-    // vanishing from the object — see `PaneJSONEntry.encode(to:)`.
+    // vanishing from the object, see `PaneJSONEntry.encode(to:)`.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
