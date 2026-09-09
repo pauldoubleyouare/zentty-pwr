@@ -32,7 +32,7 @@ final class SidebarPaneRowRenderer {
         var onBookmarkAction: ((SidebarBookmarkRowAction) -> Void)?
         var bookmarkOriginID: UUID?
         var bookmarkNameLookup: ((UUID) -> String?)?
-        var onWorklaneDragRequested: ((NSEvent) -> Bool)?
+        var onPaneDragRequested: ((SidebarPaneRowButton, NSEvent) -> Bool)?
         var onHoverChanged: ((Bool) -> Void)?
         var isOnlyWorklane = false
         var worklaneMoveAvailability: SidebarWorklaneMoveAvailability = .none
@@ -155,7 +155,7 @@ final class SidebarPaneRowRenderer {
             button.onBookmarkAction = callbacks.onBookmarkAction
             button.bookmarkOriginID = callbacks.bookmarkOriginID
             button.bookmarkNameLookup = callbacks.bookmarkNameLookup
-            button.onWorklaneDragRequested = callbacks.onWorklaneDragRequested
+            button.onPaneDragRequested = callbacks.onPaneDragRequested
             button.serverRowView = paneServerRows[index]
             button.statusRowView = paneStatusRows[index]
             button.onSubagentBadgeClicked = callbacks.onToggleSubagentDetails

@@ -1029,9 +1029,26 @@ final class RootViewController: NSViewController {
         }
     }
 
+    /// A sidebar drag can start on a pane in a worklane that is not on screen,
+    /// but every `WorklaneStore` transfer reads its source from
+    /// `activeWorklaneID`. Select the source worklane first, the same way the
+    /// "Move Pane to Worklane" menu command does, then reuse the canvas drag's
+    /// mutation path.
+    private func applySidebarPaneDragOutcome(_ outcome: PaneDragOutcome) {
+        if let sourceWorklaneID = worklaneID(containing: outcome.paneID),
+           sourceWorklaneID != worklaneStore.activeWorklaneID {
+            worklaneStore.selectWorklane(id: sourceWorklaneID)
+        }
+
+        applyPaneDragOutcome(outcome)
+    }
+
     private func setupSidebarCallbacks() {
         sidebarView.onWorklaneSelected = { [weak self] id in
             self?.selectWorklaneFromNavigation(id: id)
+        }
+        sidebarView.onPaneDragOutcome = { [weak self] outcome in
+            self?.applySidebarPaneDragOutcome(outcome)
         }
         sidebarView.onPaneSelected = { [weak self] worklaneID, paneID in
             self?.worklaneStore.selectWorklaneAndFocusPane(

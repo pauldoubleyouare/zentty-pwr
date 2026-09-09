@@ -529,6 +529,9 @@ final class SidebarInsetContainerView: NSView {
 
 @MainActor
 final class SidebarPaneRowButton: NSButton {
+    /// Dimmed, not hidden: the row still marks the slot the pane came from.
+    private static let draggedRowAlpha: CGFloat = 0.4
+
     var paneID = PaneID("")
     var isLastPaneInWorklane = false
     var isLastPaneInOnlyWorklane = false
@@ -550,7 +553,7 @@ final class SidebarPaneRowButton: NSButton {
     var onBookmarkAction: ((SidebarBookmarkRowAction) -> Void)?
     var bookmarkOriginID: UUID?
     var bookmarkNameLookup: ((UUID) -> String?)?
-    var onWorklaneDragRequested: ((NSEvent) -> Bool)?
+    var onPaneDragRequested: ((SidebarPaneRowButton, NSEvent) -> Bool)?
     weak var serverRowView: SidebarPaneServerRowView?
     var onServerPortSelected: ((String) -> Void)?
     weak var statusRowView: SidebarPaneTextRowView?
@@ -566,6 +569,7 @@ final class SidebarPaneRowButton: NSButton {
     private let contentStack = NSStackView()
     private var contentViews: [NSView] = []
     private var isHovered = false
+    private var isRowDragActive = false
     private var trackingArea: NSTrackingArea?
     private var hoverBackgroundColor: NSColor = .clear
     private var pressedBackgroundColor: NSColor = .clear
@@ -635,7 +639,7 @@ final class SidebarPaneRowButton: NSButton {
             return
         }
 
-        guard event.type == .leftMouseDown, onWorklaneDragRequested != nil else {
+        guard event.type == .leftMouseDown, onPaneDragRequested != nil else {
             super.mouseDown(with: event)
             return
         }
@@ -644,13 +648,30 @@ final class SidebarPaneRowButton: NSButton {
             from: self,
             event: event,
             beginDrag: { [weak self] dragEvent in
-                self?.onWorklaneDragRequested?(dragEvent) ?? false
+                guard let self else { return false }
+                return self.onPaneDragRequested?(self, dragEvent) ?? false
             },
             click: { [weak self] in
                 guard let self else { return }
                 self.performPrimaryClick(at: pointInSelf)
             }
         )
+    }
+
+    /// Dims the row for the duration of a sidebar drag. The row stays in its
+    /// worklane's stack: the insertion line, not a floating copy, shows where it
+    /// will land.
+    func setRowDragActive(_ isActive: Bool) {
+        guard isRowDragActive != isActive else {
+            return
+        }
+
+        isRowDragActive = isActive
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            context.allowsImplicitAnimation = true
+            animator().alphaValue = isActive ? Self.draggedRowAlpha : 1
+        }
     }
 
     @discardableResult

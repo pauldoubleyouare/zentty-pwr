@@ -209,6 +209,9 @@ final class SidebarView: NSView {
     var onRunRestoredCommandRequested: ((WorklaneID, PaneID) -> Void)?
     var onWorklaneColorChanged: ((WorklaneID, WorklaneColor?) -> Void)?
     var onWorklaneReorderCommitted: ((WorklaneID, Int) -> Bool)?
+    /// A pane row was dragged to a new slot. The outcome is the same value the
+    /// canvas pane drag produces, so both affordances land on one mutation.
+    var onPaneDragOutcome: ((PaneDragOutcome) -> Void)?
     var onNewWorklaneRequested: (() -> Void)?
     var onOpenGlobalSearchRequested: (() -> Void)?
     var onGlobalSearchQueryChanged: ((String) -> Void)?
@@ -258,11 +261,13 @@ final class SidebarView: NSView {
         updateAvailableRowView: updateAvailableRowView
     )
     private lazy var dragCoordinator = SidebarDragCoordinator(sidebarView: self)
+    private lazy var paneRowDragCoordinator = SidebarPaneRowDragCoordinator(sidebarView: self)
     private lazy var paneDropPresenter = SidebarPaneDropPresenter(targetStack: listStack, lineContainer: listDocumentView)
 
     private var worklaneButtons: [SidebarWorklaneRowButton] = []
     private var worklaneSummaries: [WorklaneSidebarSummary] = []
     private var canonicalWorklaneSummaries: [WorklaneSidebarSummary] = []
+    private var isRowDragActive = false
     private var dragPreviewOrder: [WorklaneID]?
     private var dragPreviewDraggedWorklaneID: WorklaneID?
     private var reorderSpacerView: SidebarReorderSpacerView?
@@ -702,6 +707,13 @@ final class SidebarView: NSView {
         button.onWorklaneDragRequested = { [weak self] button, event in
             self?.beginWorklaneDrag(button: button, event: event) ?? false
         }
+        button.onPaneDragRequested = { [weak self] paneRow, event in
+            self?.beginPaneRowDrag(
+                paneRow: paneRow,
+                sourceWorklaneID: worklaneID,
+                event: event
+            ) ?? false
+        }
         button.onWorklaneMoveRequested = { [weak self] id, direction in
             self?.moveWorklaneFromMenu(id: id, direction: direction)
         }
@@ -886,6 +898,28 @@ final class SidebarView: NSView {
         worklaneRowFrames(in: listDocumentView)
     }
 
+    func paneInsertionBoundariesForReordering() -> [(WorklaneID, [PaneInsertionBoundary])] {
+        paneInsertionBoundaries(in: listDocumentView)
+    }
+
+    /// False when the sidebar holds a single pane: there is nowhere to drag it.
+    var canDragPaneRows: Bool {
+        canonicalWorklaneSummaries.reduce(0) { $0 + $1.paneRows.count } > 1
+    }
+
+    /// The pane's flat index within its worklane, matching the order the store
+    /// uses for insertion boundaries.
+    func paneRowIndex(of paneID: PaneID, in worklaneID: WorklaneID) -> Int? {
+        canonicalWorklaneSummaries
+            .first(where: { $0.worklaneID == worklaneID })?
+            .paneRows
+            .firstIndex(where: { $0.paneID == paneID })
+    }
+
+    func commitPaneRowDrop(_ outcome: PaneDragOutcome) {
+        onPaneDragOutcome?(outcome)
+    }
+
     func currentWorklaneOrder() -> [WorklaneID] {
         canonicalWorklaneSummaries.map(\.worklaneID)
     }
@@ -1053,8 +1087,35 @@ final class SidebarView: NSView {
         onWorklaneSelected?(worklaneID)
     }
 
+    /// Worklane drags and pane-row drags both run a nested event-tracking loop.
+    /// Only one may own the mouse, so the second request is declined and falls
+    /// back to a click.
     private func beginWorklaneDrag(button: SidebarWorklaneRowButton, event: NSEvent) -> Bool {
-        dragCoordinator.beginDrag(button: button, event: event)
+        guard isRowDragActive == false else {
+            return false
+        }
+
+        isRowDragActive = true
+        defer { isRowDragActive = false }
+        return dragCoordinator.beginDrag(button: button, event: event)
+    }
+
+    private func beginPaneRowDrag(
+        paneRow: SidebarPaneRowButton,
+        sourceWorklaneID: WorklaneID,
+        event: NSEvent
+    ) -> Bool {
+        guard isRowDragActive == false else {
+            return false
+        }
+
+        isRowDragActive = true
+        defer { isRowDragActive = false }
+        return paneRowDragCoordinator.beginDrag(
+            paneRow: paneRow,
+            sourceWorklaneID: sourceWorklaneID,
+            event: event
+        )
     }
 
     @objc

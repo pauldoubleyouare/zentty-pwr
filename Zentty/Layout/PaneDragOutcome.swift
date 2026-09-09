@@ -22,4 +22,16 @@ enum PaneDragOutcome: Equatable, Sendable {
     /// Move/duplicate the pane into a brand-new worklane. `insertionIndex == nil` appends the
     /// new worklane at the end of the list; a value inserts at that sidebar position.
     case newWorklane(paneID: PaneID, insertionIndex: Int?, isDuplicate: Bool)
+
+    /// The pane the drop acts on. Every outcome names one.
+    var paneID: PaneID {
+        switch self {
+        case .reorder(let paneID, _, _),
+             .reorderInColumn(let paneID, _, _, _),
+             .splitDrop(let paneID, _, _, _, _),
+             .crossWorklane(let paneID, _, _, _),
+             .newWorklane(let paneID, _, _):
+            return paneID
+        }
+    }
 }
