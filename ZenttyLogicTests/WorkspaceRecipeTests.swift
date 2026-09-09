@@ -388,6 +388,89 @@ final class WorkspaceRecipeTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func test_export_and_import_preserve_a_sidebar_pane_reorder() throws {
+        let layoutContext = PaneLayoutContext(
+            displayClass: .largeDisplay,
+            preset: .balanced,
+            viewportWidth: 1280,
+            leadingVisibleInset: 0,
+            sizing: .balanced
+        )
+        let worklaneID = WorklaneID("general")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ZenttyTests.WorkspaceRecipe.Reorder.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let request = TerminalSessionRequest(
+            workingDirectory: directory.path,
+            command: "codex",
+            surfaceContext: .window
+        )
+        let paneIDs = [PaneID("pane-1"), PaneID("pane-2"), PaneID("pane-3")]
+        let store = WorklaneStore(
+            worklanes: [
+                WorklaneState(
+                    id: worklaneID,
+                    title: "GENERAL WORK",
+                    paneStripState: PaneStripState(
+                        panes: paneIDs.map { paneID in
+                            PaneState(
+                                id: paneID,
+                                title: "codex",
+                                customTitle: paneID == paneIDs[2] ? "Sony Bravia TV Repair" : nil,
+                                sessionRequest: request
+                            )
+                        },
+                        focusedPaneID: paneIDs[0]
+                    )
+                )
+            ],
+            layoutContext: layoutContext,
+            activeWorklaneID: worklaneID
+        )
+
+        // The move a sidebar drag of the third pane onto the first boundary makes.
+        store.transferPaneToWorklane(
+            paneID: paneIDs[2],
+            targetWorklaneID: worklaneID,
+            atPaneIndex: 0,
+            singleColumnWidth: layoutContext.singlePaneWidth
+        )
+
+        let window = WorkspaceRecipeExporter.makeWindow(
+            windowID: WindowID("window-main"),
+            worklanes: store.worklanes,
+            activeWorklaneID: store.activeWorklaneID
+        )
+        XCTAssertEqual(
+            window.worklanes.flatMap { $0.columns.flatMap { $0.panes.map(\.id) } },
+            ["pane-3", "pane-1", "pane-2"]
+        )
+
+        let restored = WorkspaceRecipeImporter.makeWorklanes(
+            from: window,
+            windowID: WindowID("window-main"),
+            layoutContext: layoutContext,
+            processEnvironment: ["HOME": "/Users/peter", "USER": "peter"]
+        )
+        let restoredWorklane = try XCTUnwrap(restored.worklanes.first)
+        XCTAssertEqual(
+            restoredWorklane.paneStripState.panes.map(\.id),
+            [paneIDs[2], paneIDs[0], paneIDs[1]]
+        )
+        XCTAssertEqual(
+            restoredWorklane.paneStripState.panes.first?.customTitle,
+            "Sony Bravia TV Repair"
+        )
+        XCTAssertEqual(
+            restoredWorklane.paneStripState.panes.map(\.sessionRequest.workingDirectory),
+            Array(repeating: directory.path, count: 3)
+        )
+    }
+
     func test_import_falls_back_when_saved_working_directory_is_missing() throws {
         let missingPath = "/path/that/does/not/exist/\(UUID().uuidString)"
         let window = WorkspaceRecipe.Window(
