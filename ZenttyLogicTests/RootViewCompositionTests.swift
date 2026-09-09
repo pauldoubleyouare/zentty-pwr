@@ -88,14 +88,16 @@ final class RootViewCompositionTests: AppKitTestCase {
         paneLayoutDefaults: UserDefaults? = nil,
         appUpdateStateStore: AppUpdateStateStore = AppUpdateStateStore(),
         initialLayoutContext: PaneLayoutContext = .fallback,
-        initialWorkspaceState: WindowWorkspaceState? = nil
+        initialWorkspaceState: WindowWorkspaceState? = nil,
+        runtimeRegistry: PaneRuntimeRegistry? = nil
     ) -> RootViewController {
         let controller = RootViewController(
             configStore: configStore,
             appUpdateStateStore: appUpdateStateStore,
             openWithService: openWithService,
             serverOpenService: serverOpenService,
-            runtimeRegistry: PaneRuntimeRegistry(adapterFactory: { _ in MockTerminalAdapter() }),
+            runtimeRegistry: runtimeRegistry
+                ?? PaneRuntimeRegistry(adapterFactory: { _ in MockTerminalAdapter() }),
             sidebarWidthDefaults: sidebarWidthDefaults ?? makeDefaults(suffix: "sidebarWidth"),
             sidebarVisibilityDefaults: sidebarVisibilityDefaults ?? makeDefaults(suffix: "sidebarVisibility"),
             paneLayoutDefaults: paneLayoutDefaults ?? makeDefaults(suffix: "paneLayout"),
@@ -466,6 +468,207 @@ final class RootViewCompositionTests: AppKitTestCase {
 
         let renderedPaneIDs = Set(controller.appCanvasViewForTesting.descendantPaneViews().map(\.paneID))
         XCTAssertEqual(renderedPaneIDs, [targetPaneID, sourcePaneID])
+    }
+
+    // MARK: - Sidebar Pane Row Drag
+
+    func test_sidebar_pane_drag_reorders_a_pane_inside_its_own_worklane() throws {
+        let controller = makeSidebarDragController()
+        controller.replaceWorklanes(
+            [makeDragWorklane(id: "general", paneIDs: ["general-1", "general-2", "general-3"])],
+            activeWorklaneID: WorklaneID("general")
+        )
+
+        try dropPane(
+            PaneID("general-3"),
+            atBoundary: 0,
+            of: WorklaneID("general"),
+            in: controller
+        )
+
+        XCTAssertEqual(
+            controller.worklaneStore.worklanes[0].paneStripState.panes.map(\.id),
+            [PaneID("general-3"), PaneID("general-1"), PaneID("general-2")]
+        )
+    }
+
+    func test_sidebar_pane_drop_on_its_own_slot_changes_nothing() throws {
+        let controller = makeSidebarDragController()
+        controller.replaceWorklanes(
+            [makeDragWorklane(id: "general", paneIDs: ["general-1", "general-2", "general-3"])],
+            activeWorklaneID: WorklaneID("general")
+        )
+        let before = controller.worklaneStore.worklanes
+
+        // Both boundaries either side of "general-2" are its own slot, and the
+        // coordinator resolves them to no target at all.
+        for boundary in [1, 2] {
+            XCTAssertTrue(
+                SidebarPaneRowDragModel.isNoOpDrop(
+                    target: .existingWorklaneAtPaneIndex(WorklaneID("general"), paneIndex: boundary),
+                    sourceWorklaneID: WorklaneID("general"),
+                    sourcePaneIndex: 1
+                )
+            )
+            try dropPane(PaneID("general-2"), atBoundary: boundary, of: WorklaneID("general"), in: controller)
+        }
+
+        XCTAssertEqual(controller.worklaneStore.worklanes, before)
+    }
+
+    func test_sidebar_pane_drag_across_worklanes_keeps_the_session_title_and_directory() throws {
+        let registry = PaneRuntimeRegistry(adapterFactory: { _ in MockTerminalAdapter() })
+        let controller = makeSidebarDragController(runtimeRegistry: registry)
+        let movedPaneID = PaneID("general-2")
+        let workingDirectory = "/tmp/zentty-sidebar-drag"
+        let sessionRequest = TerminalSessionRequest(
+            workingDirectory: workingDirectory,
+            command: "codex",
+            surfaceContext: .window
+        )
+        let auxiliary = PaneAuxiliaryState(
+            presentation: PanePresentationState(cwd: workingDirectory, rememberedTitle: "codex")
+        )
+        controller.replaceWorklanes(
+            [
+                WorklaneState(
+                    id: WorklaneID("general"),
+                    title: "GENERAL WORK",
+                    paneStripState: PaneStripState(
+                        panes: [
+                            PaneState(id: PaneID("general-1"), title: "shell"),
+                            PaneState(
+                                id: movedPaneID,
+                                title: "codex",
+                                customTitle: "Sony Bravia TV Repair",
+                                sessionRequest: sessionRequest
+                            ),
+                        ],
+                        focusedPaneID: PaneID("general-1")
+                    ),
+                    auxiliaryStateByPaneID: [movedPaneID: auxiliary]
+                ),
+                makeDragWorklane(id: "health", paneIDs: ["health-1"]),
+            ],
+            activeWorklaneID: WorklaneID("general")
+        )
+        controller.view.layoutSubtreeIfNeeded()
+        let runtimeBeforeDrag = registry.runtime(for: movedPaneID)
+        XCTAssertNotNil(runtimeBeforeDrag, "the pane must be live before it is dragged")
+
+        try dropPane(movedPaneID, atBoundary: 0, of: WorklaneID("health"), in: controller)
+        controller.view.layoutSubtreeIfNeeded()
+
+        let health = try XCTUnwrap(
+            controller.worklaneStore.worklanes.first(where: { $0.id == WorklaneID("health") })
+        )
+        XCTAssertEqual(health.paneStripState.panes.map(\.id), [movedPaneID, PaneID("health-1")])
+
+        let moved = try XCTUnwrap(health.paneStripState.panes.first)
+        XCTAssertEqual(moved.customTitle, "Sony Bravia TV Repair")
+        XCTAssertEqual(moved.sessionRequest.workingDirectory, workingDirectory)
+        XCTAssertEqual(moved.sessionRequest.command, "codex")
+        XCTAssertEqual(health.auxiliaryStateByPaneID[movedPaneID]?.presentation.cwd, workingDirectory)
+
+        let general = try XCTUnwrap(
+            controller.worklaneStore.worklanes.first(where: { $0.id == WorklaneID("general") })
+        )
+        XCTAssertEqual(general.paneStripState.panes.map(\.id), [PaneID("general-1")])
+        XCTAssertNil(general.auxiliaryStateByPaneID[movedPaneID])
+
+        // Same runtime object: the terminal was moved, not restarted.
+        XCTAssertTrue(registry.runtime(for: movedPaneID) === runtimeBeforeDrag)
+        XCTAssertTrue(
+            controller.appCanvasViewForTesting.descendantPaneViews()
+                .contains(where: { $0.paneID == movedPaneID })
+        )
+    }
+
+    func test_sidebar_pane_drag_out_of_a_worklane_removes_the_emptied_worklane() throws {
+        let controller = makeSidebarDragController()
+        controller.replaceWorklanes(
+            [
+                makeDragWorklane(id: "general", paneIDs: ["general-1"]),
+                makeDragWorklane(id: "health", paneIDs: ["health-1"]),
+            ],
+            activeWorklaneID: WorklaneID("general")
+        )
+
+        try dropPane(PaneID("general-1"), atBoundary: 1, of: WorklaneID("health"), in: controller)
+
+        XCTAssertEqual(controller.worklaneStore.worklanes.map(\.id), [WorklaneID("health")])
+        XCTAssertEqual(
+            controller.worklaneStore.worklanes[0].paneStripState.panes.map(\.id),
+            [PaneID("health-1"), PaneID("general-1")]
+        )
+    }
+
+    func test_sidebar_pane_drag_from_an_offscreen_worklane_selects_its_source_first() throws {
+        // Every store transfer reads its source from activeWorklaneID, and a
+        // sidebar drag can start on a worklane that is not the active one.
+        let controller = makeSidebarDragController()
+        controller.replaceWorklanes(
+            [
+                makeDragWorklane(id: "general", paneIDs: ["general-1"]),
+                makeDragWorklane(id: "health", paneIDs: ["health-1", "health-2"]),
+            ],
+            activeWorklaneID: WorklaneID("general")
+        )
+
+        try dropPane(PaneID("health-2"), atBoundary: 0, of: WorklaneID("health"), in: controller)
+
+        let health = try XCTUnwrap(
+            controller.worklaneStore.worklanes.first(where: { $0.id == WorklaneID("health") })
+        )
+        XCTAssertEqual(health.paneStripState.panes.map(\.id), [PaneID("health-2"), PaneID("health-1")])
+    }
+
+    private func makeSidebarDragController(
+        runtimeRegistry: PaneRuntimeRegistry? = nil
+    ) -> RootViewController {
+        let controller = makeController(
+            initialLayoutContext: PaneLayoutContext(
+                displayClass: .largeDisplay,
+                preset: .balanced,
+                viewportWidth: 1280,
+                leadingVisibleInset: 0,
+                sizing: .balanced
+            ),
+            runtimeRegistry: runtimeRegistry
+        )
+        controller.loadViewIfNeeded()
+        controller.view.frame = NSRect(x: 0, y: 0, width: 1280, height: 840)
+        controller.view.layoutSubtreeIfNeeded()
+        return controller
+    }
+
+    private func makeDragWorklane(id: String, paneIDs: [String]) -> WorklaneState {
+        let panes = paneIDs.map { PaneState(id: PaneID($0), title: $0) }
+        return WorklaneState(
+            id: WorklaneID(id),
+            title: id.uppercased(),
+            paneStripState: PaneStripState(panes: panes, focusedPaneID: panes.first?.id)
+        )
+    }
+
+    /// Releases a sidebar pane drag over `boundary` of `worklaneID`, through the
+    /// same model → outcome → sidebar callback path the drag coordinator uses.
+    private func dropPane(
+        _ paneID: PaneID,
+        atBoundary boundary: Int,
+        of worklaneID: WorklaneID,
+        in controller: RootViewController
+    ) throws {
+        let sidebarView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? SidebarView }.first
+        )
+        let outcome = try XCTUnwrap(
+            SidebarPaneRowDragModel.outcome(
+                for: .existingWorklaneAtPaneIndex(worklaneID, paneIndex: boundary),
+                paneID: paneID
+            )
+        )
+        sidebarView.onPaneDragOutcome?(outcome)
     }
 
     func test_global_search_uses_sidebar_row_instead_of_floating_hud() throws {

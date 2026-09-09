@@ -93,6 +93,9 @@ final class SidebarWorklaneRowButton: NSButton {
     var onRunRestoredCommand: ((PaneID) -> Void)?
     var onWorklaneColorChanged: ((WorklaneID, WorklaneColor?) -> Void)?
     var onWorklaneDragRequested: ((SidebarWorklaneRowButton, NSEvent) -> Bool)?
+    /// A drag that starts on one of this row's pane rows moves that pane, not
+    /// this worklane. Dragging the worklane itself starts on the row's header.
+    var onPaneDragRequested: ((SidebarPaneRowButton, NSEvent) -> Bool)?
     var onWorklaneMoveRequested: ((WorklaneID, SidebarWorklaneMoveDirection) -> Void)?
     var onBookmarkAction: ((WorklaneID, SidebarBookmarkRowAction) -> Void)?
     var bookmarkNameLookup: ((UUID) -> String?)?
@@ -478,7 +481,7 @@ final class SidebarWorklaneRowButton: NSButton {
             return
         }
 
-        SidebarWorklaneDragGestureTracker.track(
+        SidebarRowDragGestureTracker.track(
             from: self,
             event: event,
             beginDrag: { [weak self] dragEvent in
@@ -824,9 +827,9 @@ final class SidebarWorklaneRowButton: NSButton {
                 },
                 bookmarkOriginID: currentSummary?.bookmarkOriginID,
                 bookmarkNameLookup: bookmarkNameLookup,
-                onWorklaneDragRequested: { [weak self] event in
+                onPaneDragRequested: { [weak self] paneRow, event in
                     guard let self else { return false }
-                    return self.onWorklaneDragRequested?(self, event) ?? false
+                    return self.onPaneDragRequested?(paneRow, event) ?? false
                 },
                 onHoverChanged: { [weak self] isHovered in
                     self?.paneRowHoverChanged(isHovered: isHovered)
