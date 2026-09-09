@@ -179,6 +179,20 @@ extension SidebarView {
         return debugAccessForTesting.listScrollView.frame.maxY - frame.maxY
     }
 
+    /// Points the worklane list is scrolled down from the top of its content.
+    /// Anything above zero means the first worklane is clipped by the scroll view's top edge.
+    var listScrollOffsetForTesting: CGFloat {
+        debugAccessForTesting.listScrollView.contentView.bounds.origin.y
+    }
+
+    var listContentHeightForTesting: CGFloat {
+        debugAccessForTesting.listScrollView.documentView?.frame.height ?? 0
+    }
+
+    var listVisibleHeightForTesting: CGFloat {
+        debugAccessForTesting.listScrollView.contentView.bounds.height
+    }
+
     var firstWorklaneMinY: CGFloat {
         debugAccessForTesting.firstWorklaneFrameInSidebar?.minY ?? 0
     }

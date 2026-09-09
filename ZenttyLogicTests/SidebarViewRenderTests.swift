@@ -893,6 +893,56 @@ final class SidebarViewRenderTests: AppKitTestCase {
         XCTAssertEqual(moves.map(\.1), [0, 2])
     }
 
+    // MARK: - List Scroll Position
+
+    func test_first_render_keeps_the_list_at_the_top_when_the_active_worklane_is_below_the_fold() {
+        let sidebar = makeShortSidebar()
+
+        sidebar.render(
+            summaries: makeOverflowingSummaries(activeIndex: 7),
+            theme: ZenttyTheme.fallback(for: nil)
+        )
+        sidebar.layoutSubtreeIfNeeded()
+        drainAutoScrollPasses()
+
+        XCTAssertGreaterThan(
+            sidebar.listContentHeightForTesting,
+            sidebar.listVisibleHeightForTesting,
+            "Precondition: the list has to overflow, or any scroll offset would be clamped to zero anyway"
+        )
+        XCTAssertEqual(
+            sidebar.listScrollOffsetForTesting,
+            0,
+            accuracy: 0.5,
+            "A window's first render is not a worklane switch: the list must open at the top"
+        )
+        XCTAssertGreaterThanOrEqual(
+            sidebar.firstWorklaneTopInset,
+            0,
+            "The first worklane must sit below the scroll view's top edge, not clipped by it"
+        )
+    }
+
+    func test_switching_to_a_worklane_below_the_fold_still_scrolls_it_into_view() {
+        let sidebar = makeShortSidebar()
+        let theme = ZenttyTheme.fallback(for: nil)
+
+        sidebar.render(summaries: makeOverflowingSummaries(activeIndex: 0), theme: theme)
+        sidebar.layoutSubtreeIfNeeded()
+        drainAutoScrollPasses()
+        XCTAssertEqual(sidebar.listScrollOffsetForTesting, 0, accuracy: 0.5)
+
+        sidebar.render(summaries: makeOverflowingSummaries(activeIndex: 7), theme: theme)
+        sidebar.layoutSubtreeIfNeeded()
+        drainAutoScrollPasses()
+
+        XCTAssertGreaterThan(
+            sidebar.listScrollOffsetForTesting,
+            0,
+            "Switching to a worklane below the fold still reveals it"
+        )
+    }
+
     private func worklaneButton(
         in sidebar: SidebarView,
         id: String
@@ -954,6 +1004,45 @@ final class SidebarViewRenderTests: AppKitTestCase {
     private func makeSidebar() -> SidebarView {
         let sidebar = SidebarView(frame: NSRect(x: 0, y: 0, width: 280, height: 600))
         return sidebar
+    }
+
+    /// Short enough that ten worklane rows cannot fit, matching a window whose display
+    /// leaves the sidebar too short for the whole list.
+    private func makeShortSidebar() -> SidebarView {
+        SidebarView(frame: NSRect(x: 0, y: 0, width: 280, height: 320))
+    }
+
+    /// Ten worklanes, each with a title band and one pane row: far more content than the
+    /// short sidebar's list can show at once.
+    private func makeOverflowingSummaries(activeIndex: Int) -> [WorklaneSidebarSummary] {
+        (0..<10).map { index in
+            WorklaneSidebarSummary(
+                worklaneID: WorklaneID("worklane-\(index)"),
+                badgeText: "\(index + 1)",
+                topLabel: "Worklane \(index + 1)",
+                primaryText: "zsh",
+                paneRows: [
+                    WorklaneSidebarPaneRow(
+                        paneID: PaneID("pane-\(index)"),
+                        primaryText: "zsh",
+                        trailingText: nil,
+                        detailText: "…/zentty",
+                        statusText: nil,
+                        attentionState: nil,
+                        isFocused: index == activeIndex,
+                        isWorking: false
+                    )
+                ],
+                isActive: index == activeIndex
+            )
+        }
+    }
+
+    /// `SidebarActiveWorklaneAutoScroller` defers its work across two main-queue hops, so a
+    /// scroll a render scheduled has landed once two hops have drained.
+    private func drainAutoScrollPasses() {
+        waitForMainQueue()
+        waitForMainQueue()
     }
 
     private func waitForMainQueue(

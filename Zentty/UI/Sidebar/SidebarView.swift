@@ -619,8 +619,17 @@ final class SidebarView: NSView {
         reconcileHoverWithCurrentPointer()
         shimmerCoordinator.labelStateDidChange()
 
+        // Only a move *between* worklanes scrolls the list. A window's first render has no
+        // previous active worklane, and counting that as a move made a restored window open
+        // scrolled down to whichever worklane was active, clipping the first worklane's title
+        // and leading pane rows above the scroll view's top edge. That offset is legal for the
+        // content height, so nothing corrected it until a resize made the list fit and AppKit
+        // clamped the clip view back to the top.
         let newActiveID = summaries.first(where: \.isActive)?.worklaneID
-        if dragPreviewDraggedWorklaneID == nil, newActiveID != previousActiveID, let newActiveID {
+        if dragPreviewDraggedWorklaneID == nil,
+           let previousActiveID,
+           let newActiveID,
+           newActiveID != previousActiveID {
             activeWorklaneAutoScroller.scrollToActiveWorklaneIfNeeded(
                 newActiveID,
                 currentActiveID: { [weak self] in
