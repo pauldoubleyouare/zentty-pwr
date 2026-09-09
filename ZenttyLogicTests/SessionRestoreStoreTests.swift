@@ -508,3 +508,374 @@ final class SessionRestoreStoreTests: XCTestCase {
         )
     }
 }
+
+/// Covers the backstop that rebuilds a Claude resume draft from the hook
+/// session file when the snapshot itself has none — the idle-pane case, where
+/// the agent has no live PID to snapshot.
+final class ClaudeHookSessionResumeBackfillTests: XCTestCase {
+    private var directoryURL: URL!
+    private var transcriptDirectoryURL: URL!
+    private var hookSessionsURL: URL!
+
+    private let sessionID = "9f1c1e9c-2b3a-4f5d-8e77-1a2b3c4d5e6f"
+    private let otherSessionID = "1b2c3d4e-5f60-4718-9a8b-0c1d2e3f4a5b"
+
+    override func setUpWithError() throws {
+        directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ZenttyTests.HookBackfill.\(UUID().uuidString)", isDirectory: true)
+        transcriptDirectoryURL = directoryURL.appendingPathComponent("transcripts", isDirectory: true)
+        try FileManager.default.createDirectory(at: transcriptDirectoryURL, withIntermediateDirectories: true)
+        hookSessionsURL = directoryURL.appendingPathComponent("claude-hook-sessions.json")
+    }
+
+    override func tearDownWithError() throws {
+        if let directoryURL {
+            try? FileManager.default.removeItem(at: directoryURL)
+        }
+        directoryURL = nil
+        transcriptDirectoryURL = nil
+        hookSessionsURL = nil
+    }
+
+    func test_idle_pane_without_live_draft_is_restored_from_the_hook_session_store() throws {
+        let transcriptPath = try writeTranscript(sessionID: sessionID)
+        try writeHookSessions([
+            hookRecord(sessionID: sessionID, paneID: "pane-idle", transcriptPath: transcriptPath),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        let draft = try XCTUnwrap(decision.envelope.restoreDraftWindow(forWindowID: "window-main")?.draft(forPaneID: PaneID("pane-idle")))
+        XCTAssertEqual(draft.toolName, "Claude Code")
+        XCTAssertEqual(draft.sessionID, sessionID)
+        XCTAssertEqual(draft.workingDirectory, "/tmp/project")
+        XCTAssertEqual(draft.trackedPID, 0)
+        XCTAssertEqual(AgentResumeCommandBuilder.command(for: draft), "claude --resume \(sessionID)")
+    }
+
+    func test_hook_session_with_missing_transcript_is_ignored() throws {
+        let transcriptPath = transcriptDirectoryURL
+            .appendingPathComponent("\(sessionID).jsonl")
+            .path
+        try writeHookSessions([
+            hookRecord(sessionID: sessionID, paneID: "pane-idle", transcriptPath: transcriptPath),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        XCTAssertEqual(decision.envelope.restoreDraftWindows, [])
+    }
+
+    func test_hook_session_pointing_at_another_sessions_transcript_is_ignored() throws {
+        let foreignTranscriptPath = try writeTranscript(sessionID: otherSessionID)
+        try writeHookSessions([
+            hookRecord(sessionID: sessionID, paneID: "pane-idle", transcriptPath: foreignTranscriptPath),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        XCTAssertEqual(decision.envelope.restoreDraftWindows, [])
+    }
+
+    func test_live_draft_wins_over_the_hook_session_store() throws {
+        let transcriptPath = try writeTranscript(sessionID: sessionID)
+        try writeHookSessions([
+            hookRecord(sessionID: sessionID, paneID: "pane-idle", transcriptPath: transcriptPath),
+        ])
+        let liveDraft = PaneRestoreDraft(
+            paneID: "pane-idle",
+            kind: .agentResume,
+            toolName: "Claude Code",
+            sessionID: otherSessionID,
+            workingDirectory: "/tmp/live",
+            trackedPID: 4242
+        )
+
+        let decision = try prepareForLaunch(
+            with: envelope(
+                paneIDs: ["pane-idle"],
+                restoreDraftWindows: [
+                    SessionRestoreDraftWindow(windowID: "window-main", paneDrafts: [liveDraft]),
+                ]
+            )
+        )
+
+        XCTAssertEqual(
+            decision.envelope.restoreDraftWindows,
+            [SessionRestoreDraftWindow(windowID: "window-main", paneDrafts: [liveDraft])]
+        )
+    }
+
+    func test_malformed_store_degrades_to_the_snapshots_own_drafts() throws {
+        try Data("{ not json at all".utf8).write(to: hookSessionsURL, options: .atomic)
+        let liveDraft = PaneRestoreDraft(
+            paneID: "pane-live",
+            kind: .agentResume,
+            toolName: "Claude Code",
+            sessionID: otherSessionID,
+            workingDirectory: "/tmp/live",
+            trackedPID: 4242
+        )
+
+        let decision = try prepareForLaunch(
+            with: envelope(
+                paneIDs: ["pane-live", "pane-idle"],
+                restoreDraftWindows: [
+                    SessionRestoreDraftWindow(windowID: "window-main", paneDrafts: [liveDraft]),
+                ]
+            )
+        )
+
+        XCTAssertEqual(
+            decision.envelope.restoreDraftWindows,
+            [SessionRestoreDraftWindow(windowID: "window-main", paneDrafts: [liveDraft])]
+        )
+    }
+
+    func test_absent_store_degrades_to_the_snapshots_own_drafts() throws {
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        XCTAssertEqual(decision.envelope.restoreDraftWindows, [])
+    }
+
+    func test_one_malformed_record_does_not_cost_the_other_panes_their_restore() throws {
+        let transcriptPath = try writeTranscript(sessionID: sessionID)
+        try writeRawHookSessions(
+            """
+            {
+              "version": 1,
+              "sessions": {
+                "broken": [1, 2, 3],
+                "missing-pane": {"sessionID": "\(otherSessionID)", "updatedAt": \(Date().timeIntervalSince1970)},
+                "\(sessionID)": \(rawRecordJSON(sessionID: sessionID, paneID: "pane-idle", transcriptPath: transcriptPath))
+              }
+            }
+            """
+        )
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        let draft = try XCTUnwrap(decision.envelope.restoreDraftWindow(forWindowID: "window-main")?.draft(forPaneID: PaneID("pane-idle")))
+        XCTAssertEqual(draft.sessionID, sessionID)
+    }
+
+    func test_record_for_a_pane_that_is_no_longer_in_the_workspace_is_ignored() throws {
+        let transcriptPath = try writeTranscript(sessionID: sessionID)
+        try writeHookSessions([
+            hookRecord(sessionID: sessionID, paneID: "pane-closed", transcriptPath: transcriptPath),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        XCTAssertEqual(decision.envelope.restoreDraftWindows, [])
+    }
+
+    func test_record_older_than_the_freshness_window_is_ignored() throws {
+        let transcriptPath = try writeTranscript(sessionID: sessionID)
+        let staleUpdatedAt = Date().timeIntervalSince1970
+            - ClaudeHookSessionResumeBackfill.maximumRecordAge
+            - 60
+        try writeHookSessions([
+            hookRecord(
+                sessionID: sessionID,
+                paneID: "pane-idle",
+                transcriptPath: transcriptPath,
+                updatedAt: staleUpdatedAt
+            ),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        XCTAssertEqual(decision.envelope.restoreDraftWindows, [])
+    }
+
+    func test_only_the_newest_record_for_a_pane_is_considered() throws {
+        let newestTranscriptPath = try writeTranscript(sessionID: sessionID)
+        let olderTranscriptPath = try writeTranscript(sessionID: otherSessionID)
+        let now = Date().timeIntervalSince1970
+        try writeHookSessions([
+            hookRecord(
+                sessionID: otherSessionID,
+                paneID: "pane-idle",
+                transcriptPath: olderTranscriptPath,
+                updatedAt: now - 3600
+            ),
+            hookRecord(
+                sessionID: sessionID,
+                paneID: "pane-idle",
+                transcriptPath: newestTranscriptPath,
+                updatedAt: now
+            ),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        let paneDrafts = try XCTUnwrap(decision.envelope.restoreDraftWindow(forWindowID: "window-main")?.paneDrafts)
+        XCTAssertEqual(paneDrafts.map(\.sessionID), [sessionID])
+    }
+
+    func test_newest_record_failing_validation_does_not_fall_through_to_an_older_one() throws {
+        let olderTranscriptPath = try writeTranscript(sessionID: otherSessionID)
+        let now = Date().timeIntervalSince1970
+        try writeHookSessions([
+            hookRecord(
+                sessionID: otherSessionID,
+                paneID: "pane-idle",
+                transcriptPath: olderTranscriptPath,
+                updatedAt: now - 3600
+            ),
+            hookRecord(
+                sessionID: sessionID,
+                paneID: "pane-idle",
+                transcriptPath: transcriptDirectoryURL.appendingPathComponent("\(sessionID).jsonl").path,
+                updatedAt: now
+            ),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        XCTAssertEqual(decision.envelope.restoreDraftWindows, [])
+    }
+
+    func test_record_without_a_claude_session_id_is_ignored() throws {
+        let transcriptPath = try writeTranscript(sessionID: "cs1")
+        try writeHookSessions([
+            hookRecord(sessionID: "cs1", paneID: "pane-idle", transcriptPath: transcriptPath),
+        ])
+
+        let decision = try prepareForLaunch(with: envelope(paneIDs: ["pane-idle"]))
+
+        XCTAssertEqual(decision.envelope.restoreDraftWindows, [])
+    }
+
+    func test_backfill_also_runs_on_crash_recovery_with_restore_preference_disabled() throws {
+        let transcriptPath = try writeTranscript(sessionID: sessionID)
+        try writeHookSessions([
+            hookRecord(sessionID: sessionID, paneID: "pane-idle", transcriptPath: transcriptPath),
+        ])
+
+        let store = makeStore()
+        try store.saveSnapshot(envelope(paneIDs: ["pane-idle"]))
+        try store.markLaunchStarted()
+
+        let decision = try XCTUnwrap(
+            makeStore().prepareForLaunch(restorePreferenceEnabled: false)
+        )
+
+        XCTAssertEqual(decision.reason, .crashRecovery)
+        let draft = try XCTUnwrap(decision.envelope.restoreDraftWindow(forWindowID: "window-main")?.draft(forPaneID: PaneID("pane-idle")))
+        XCTAssertEqual(draft.sessionID, sessionID)
+    }
+
+    // MARK: - Helpers
+
+    private func makeStore() -> SessionRestoreStore {
+        SessionRestoreStore(
+            snapshotURL: directoryURL.appendingPathComponent("restore-snapshot.json"),
+            lifecycleURL: directoryURL.appendingPathComponent("restore-lifecycle.json"),
+            claudeHookSessionsURL: hookSessionsURL
+        )
+    }
+
+    private func prepareForLaunch(
+        with envelope: SessionRestoreEnvelope
+    ) throws -> SessionRestoreStore.LaunchDecision {
+        let store = makeStore()
+        try store.saveSnapshot(envelope)
+        try store.markLaunchStarted()
+        try store.markCleanExit()
+
+        return try XCTUnwrap(makeStore().prepareForLaunch(restorePreferenceEnabled: true))
+    }
+
+    private func envelope(
+        paneIDs: [String],
+        restoreDraftWindows: [SessionRestoreDraftWindow] = []
+    ) -> SessionRestoreEnvelope {
+        SessionRestoreEnvelope(
+            workspace: WorkspaceRecipe(
+                windows: [
+                    WorkspaceRecipe.Window(
+                        id: "window-main",
+                        worklanes: [
+                            WorkspaceRecipe.Worklane(
+                                id: "main",
+                                title: nil,
+                                nextPaneNumber: paneIDs.count + 1,
+                                focusedColumnID: "column-main",
+                                columns: [
+                                    WorkspaceRecipe.Column(
+                                        id: "column-main",
+                                        width: 640,
+                                        focusedPaneID: paneIDs.first,
+                                        lastFocusedPaneID: paneIDs.first,
+                                        paneHeights: paneIDs.map { _ in 480 },
+                                        panes: paneIDs.map { paneID in
+                                            WorkspaceRecipe.Pane(
+                                                id: paneID,
+                                                titleSeed: "shell",
+                                                workingDirectory: "/tmp/pane"
+                                            )
+                                        }
+                                    ),
+                                ]
+                            ),
+                        ],
+                        activeWorklaneID: "main"
+                    ),
+                ]
+            ),
+            restoreDraftWindows: restoreDraftWindows
+        )
+    }
+
+    private func writeTranscript(sessionID: String) throws -> String {
+        let url = transcriptDirectoryURL.appendingPathComponent("\(sessionID).jsonl")
+        try Data("{}\n".utf8).write(to: url, options: .atomic)
+        return url.path
+    }
+
+    private func hookRecord(
+        sessionID: String,
+        paneID: String,
+        transcriptPath: String,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) -> String {
+        rawRecordJSON(
+            sessionID: sessionID,
+            paneID: paneID,
+            transcriptPath: transcriptPath,
+            updatedAt: updatedAt
+        )
+    }
+
+    private func rawRecordJSON(
+        sessionID: String,
+        paneID: String,
+        transcriptPath: String,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) -> String {
+        """
+        {
+          "sessionID": "\(sessionID)",
+          "worklaneIDRawValue": "main",
+          "paneIDRawValue": "\(paneID)",
+          "windowIDRawValue": "window-main",
+          "cwd": "/tmp/project",
+          "transcriptPath": "\(transcriptPath)",
+          "updatedAt": \(updatedAt)
+        }
+        """
+    }
+
+    private func writeHookSessions(_ records: [String]) throws {
+        let entries = records.enumerated()
+            .map { index, record in "\"session-\(index)\": \(record)" }
+            .joined(separator: ",\n")
+        try writeRawHookSessions("{ \"version\": 1, \"sessions\": { \(entries) } }")
+    }
+
+    private func writeRawHookSessions(_ json: String) throws {
+        try Data(json.utf8).write(to: hookSessionsURL, options: .atomic)
+    }
+}
