@@ -1,7 +1,11 @@
 import AppKit
 
+/// Turns a mouse-down on a sidebar row into either a click or a drag.
+///
+/// Shared by worklane rows and pane rows: the row decides what a drag *means*,
+/// this decides when a press has travelled far enough to be one.
 @MainActor
-enum SidebarWorklaneDragGestureTracker {
+enum SidebarRowDragGestureTracker {
     private static let dragThreshold: CGFloat = 4
 
     static func track(

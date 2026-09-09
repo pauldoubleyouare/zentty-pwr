@@ -640,7 +640,7 @@ final class SidebarPaneRowButton: NSButton {
             return
         }
 
-        SidebarWorklaneDragGestureTracker.track(
+        SidebarRowDragGestureTracker.track(
             from: self,
             event: event,
             beginDrag: { [weak self] dragEvent in

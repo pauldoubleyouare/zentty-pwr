@@ -119,6 +119,10 @@ targets:
     info:
       path: Zentty/Info.plist
       properties:
+        # Fork branding. Kept here, not hand-edited into the generated
+        # Info.plist, so `xcodegen generate` cannot silently revert it.
+        CFBundleName: Zentty-PWR
+        CFBundleDisplayName: Zentty-PWR
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleIconFile: AppIcon
