@@ -44,13 +44,22 @@ cp -R "$SRC" "$STAGE"
 codesign --force --deep --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 
+# Keep the rollback OUTSIDE /Applications. A backup left beside the new app
+# carries the same bundle id, and `open -b be.zenjoy.zentty` will resolve the id
+# to the stale copy and relaunch the build you just replaced, with no error and
+# no sign anything is wrong.
+BACKUP_DIR="${BACKUP_DIR:-$HOME/.nova/backups}"
 if [ -d "$DEST" ]; then
-  rm -rf "$DEST.previous"
-  mv "$DEST" "$DEST.previous"
+  version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$DEST/Contents/Info.plist" 2>/dev/null || echo previous)"
+  mkdir -p "$BACKUP_DIR"
+  rm -rf "$BACKUP_DIR/Zentty-PWR-$version.app"
+  mv "$DEST" "$BACKUP_DIR/Zentty-PWR-$version.app"
+  echo "previous build kept at $BACKUP_DIR/Zentty-PWR-$version.app"
 fi
 cp -R "$STAGE" "$DEST"
 
 echo "installed $DEST"
 codesign -dv "$DEST" 2>&1 | grep -E 'Identifier|Authority|Signature'
 echo
-echo "Quit and relaunch Zentty. Approve each permission prompt once; they persist from now on."
+echo "Quit and relaunch Zentty BY PATH (open -a \"$DEST\"), not by bundle id."
+echo "Approve each permission prompt once; they persist from now on."
