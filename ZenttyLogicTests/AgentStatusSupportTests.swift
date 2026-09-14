@@ -104,6 +104,13 @@ final class AgentStatusSupportTests: XCTestCase {
         XCTAssertEqual(AgentTool.resolveKnown(named: "Hermes Agent"), .hermes)
     }
 
+    func test_agent_tool_recognizes_devin_for_explicit_and_known_tool_resolution() {
+        XCTAssertEqual(AgentTool.resolve(named: "devin"), .devin)
+        XCTAssertEqual(AgentTool.resolve(named: "Devin"), .devin)
+        XCTAssertEqual(AgentTool.resolveKnown(named: "devin"), .devin)
+        XCTAssertEqual(AgentTool.resolveKnown(named: "Devin"), .devin)
+    }
+
     func test_agent_tool_recognizes_small_harness_for_explicit_and_known_tool_resolution() {
         XCTAssertEqual(AgentTool.resolve(named: "small-harness"), .smallHarness)
         XCTAssertEqual(AgentTool.resolve(named: "Small Harness"), .smallHarness)
@@ -330,6 +337,40 @@ final class AgentStatusSupportTests: XCTestCase {
         XCTAssertFalse(source.contains("\"--continue\""))
     }
 
+    func test_devin_passthrough_policy_matches_devin_cli_help_snapshot() throws {
+        // Snapshot of `devin --help` verified 2026-09-12 against devin
+        // 3000.10.21. Management subcommands and early-exit flags bypass the
+        // bootstrap; `-p`/`--print` must NOT, because Devin fires hooks in
+        // print mode and one-shot runs still report pane status.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let launcherPath = repoRoot
+            .appendingPathComponent("ZenttyCLI/AgentToolLauncher.swift")
+            .path
+        let source = try String(contentsOfFile: launcherPath, encoding: .utf8)
+
+        for subcommand in [
+            "auth", "mcp", "models", "doctor", "rules", "skills", "plugins",
+            "cloud", "desktop", "list", "ls", "rm", "ssh", "forward",
+            "update", "version", "migrate", "sandbox", "setup", "uninstall",
+            "acp", "help", "connect", "worker",
+        ] {
+            XCTAssertTrue(
+                source.contains("\"\(subcommand)\""),
+                "devinPassthroughSubcommands should contain \(subcommand)"
+            )
+        }
+        for flag in ["--help", "-h", "--version", "-V"] {
+            XCTAssertTrue(
+                source.contains("\"\(flag)\""),
+                "devinEarlyExitFlags should contain \(flag)"
+            )
+        }
+        XCTAssertTrue(source.contains("ZENTTY_DEVIN_HOOKS_DISABLED"))
+        XCTAssertTrue(source.contains("ZENTTY_DEVIN_PID"))
+    }
+
     func test_agent_tool_launcher_forwards_opencode_tui_and_xdg_environment() throws {
         // AgentToolLauncher lives in the ZenttyCLI target which tests don't
         // import, so read the source file directly to protect the bootstrap
@@ -445,7 +486,7 @@ final class AgentStatusSupportTests: XCTestCase {
         let bundle = try XCTUnwrap(Bundle(url: bundleRoot))
         XCTAssertEqual(
             AgentStatusHelper.wrapperDirectoryPaths(in: bundle),
-            ["amp", "claude", "codex", "copilot", "cursor", "droid", "gemini", "grok", "kimi", "opencode", "pi", "omp", "agy", "vibe", "small-harness"].map {
+            ["amp", "claude", "codex", "copilot", "cursor", "droid", "gemini", "grok", "kimi", "opencode", "pi", "omp", "agy", "vibe", "devin", "small-harness"].map {
                 binURL.appendingPathComponent($0, isDirectory: true).path
             }
         )
@@ -2788,6 +2829,232 @@ final class AgentStatusSupportTests: XCTestCase {
         }
     }
 
+    func test_agent_launch_bootstrap_builds_devin_overlay_from_default_user_config() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-devin-runtime")
+        let devinHome = try makeTemporaryDirectory(named: "agent-launch-devin-home")
+        let devinConfigDir = devinHome
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("devin", isDirectory: true)
+        try FileManager.default.createDirectory(at: devinConfigDir, withIntermediateDirectories: true)
+        try """
+        {
+          // user settings
+          "devin": {"org_id": "org-123",},
+          "hooks": {
+            "SessionStart": [
+              {"matcher": "", "hooks": [{"type": "command", "command": "echo existing", "timeout": 5}]},
+            ],
+          },
+        }
+        """.write(
+            to: devinConfigDir.appendingPathComponent("config.json", isDirectory: false),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let request = AgentIPCRequest(
+            kind: .bootstrap,
+            arguments: ["-p", "hello"],
+            standardInput: nil,
+            environment: [
+                "HOME": devinHome.path,
+                "ZENTTY_REAL_BINARY": "/usr/local/bin/devin",
+                "ZENTTY_CLI_BIN": "/tmp/zentty",
+            ],
+            expectsResponse: true,
+            tool: .devin
+        )
+
+        let plan = try AgentLaunchBootstrap.makePlan(
+            request: request,
+            target: AgentIPCTarget(
+                windowID: WindowID("window-main"),
+                worklaneID: WorklaneID("worklane-main"),
+                paneID: PaneID("pane-main")
+            ),
+            runtimeDirectoryURL: runtimeDirectory
+        )
+
+        XCTAssertEqual(plan.executablePath, "/usr/local/bin/devin")
+        XCTAssertEqual(plan.setEnvironment["ZENTTY_AGENT_TOOL"], "devin")
+        XCTAssertEqual(plan.arguments.prefix(2).first, "--config")
+        XCTAssertEqual(plan.arguments.suffix(2), ["-p", "hello"])
+
+        let configIndex = try XCTUnwrap(plan.arguments.firstIndex(of: "--config"))
+        let overlayConfigURL = URL(fileURLWithPath: plan.arguments[configIndex + 1], isDirectory: false)
+        let overlayData = try Data(contentsOf: overlayConfigURL)
+        let overlayConfig = try XCTUnwrap(JSONSerialization.jsonObject(with: overlayData) as? [String: Any])
+
+        // The user's non-hook settings survive the merge.
+        XCTAssertEqual((overlayConfig["devin"] as? [String: Any])?["org_id"] as? String, "org-123")
+
+        let hooks = try XCTUnwrap(overlayConfig["hooks"] as? [String: Any])
+        for event in [
+            "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse",
+            "PostToolUse", "PermissionRequest", "Stop", "PostCompaction",
+        ] {
+            XCTAssertNotNil(hooks[event], "Expected Devin hook for \(event)")
+        }
+
+        // The user's existing SessionStart group is preserved alongside ours.
+        let sessionStartGroups = try XCTUnwrap(hooks["SessionStart"] as? [[String: Any]])
+        XCTAssertEqual(sessionStartGroups.count, 2)
+        let sessionStartCommands = sessionStartGroups
+            .flatMap { $0["hooks"] as? [[String: Any]] ?? [] }
+            .compactMap { $0["command"] as? String }
+        XCTAssertTrue(sessionStartCommands.contains("echo existing"))
+        XCTAssertTrue(sessionStartCommands.contains { $0.contains("ipc agent-event --adapter=devin") })
+
+        // Write-back contract: hook events get the overlay and real config
+        // paths plus a byte-identical launch snapshot to diff against.
+        XCTAssertEqual(
+            plan.setEnvironment[DevinConfigWriteBack.overlayEnvironmentKey],
+            overlayConfigURL.path
+        )
+        XCTAssertEqual(
+            plan.setEnvironment[DevinConfigWriteBack.sourceEnvironmentKey],
+            devinConfigDir.appendingPathComponent("config.json", isDirectory: false).path
+        )
+        let snapshotURL = overlayConfigURL.deletingLastPathComponent()
+            .appendingPathComponent(DevinConfigWriteBack.snapshotFileName, isDirectory: false)
+        XCTAssertEqual(try Data(contentsOf: snapshotURL), overlayData)
+    }
+
+    func test_agent_launch_bootstrap_builds_devin_overlay_from_explicit_config_argument() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-devin-runtime-explicit")
+        let explicitConfig = try makeTemporaryDirectory(named: "agent-launch-devin-explicit")
+            .appendingPathComponent("my-config.json", isDirectory: false)
+        try #"{"theme_mode":"dark"}"#.write(to: explicitConfig, atomically: true, encoding: .utf8)
+
+        let request = AgentIPCRequest(
+            kind: .bootstrap,
+            arguments: ["--config", explicitConfig.path, "-p", "hello"],
+            standardInput: nil,
+            environment: [
+                "HOME": NSHomeDirectory(),
+                "ZENTTY_REAL_BINARY": "/usr/local/bin/devin",
+                "ZENTTY_CLI_BIN": "/tmp/zentty",
+            ],
+            expectsResponse: true,
+            tool: .devin
+        )
+
+        let plan = try AgentLaunchBootstrap.makePlan(
+            request: request,
+            target: AgentIPCTarget(
+                windowID: WindowID("window-main"),
+                worklaneID: WorklaneID("worklane-main"),
+                paneID: PaneID("pane-main")
+            ),
+            runtimeDirectoryURL: runtimeDirectory
+        )
+
+        // The user's `--config` is consumed: devin receives the overlay path,
+        // merged from the user-supplied file.
+        let configIndex = try XCTUnwrap(plan.arguments.firstIndex(of: "--config"))
+        let overlayPath = plan.arguments[configIndex + 1]
+        XCTAssertNotEqual(overlayPath, explicitConfig.path)
+        XCTAssertEqual(plan.arguments.filter { $0 == "--config" }.count, 1)
+        XCTAssertEqual(plan.arguments.suffix(2), ["-p", "hello"])
+
+        let overlayData = try Data(contentsOf: URL(fileURLWithPath: overlayPath, isDirectory: false))
+        let overlayConfig = try XCTUnwrap(JSONSerialization.jsonObject(with: overlayData) as? [String: Any])
+        XCTAssertEqual(overlayConfig["theme_mode"] as? String, "dark")
+        XCTAssertNotNil(overlayConfig["hooks"] as? [String: Any])
+    }
+
+    func test_agent_launch_bootstrap_devin_resolves_relative_config_from_pane_directory() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "devin-relative-runtime")
+        let paneDirectory = try makeTemporaryDirectory(named: "devin-relative-pane")
+        let configURL = paneDirectory.appendingPathComponent("devin.json")
+        try #"{"theme_mode":"dark"}"#.write(to: configURL, atomically: true, encoding: .utf8)
+
+        for configArguments in [["--config", "./devin.json"], ["--config=./devin.json"]] {
+            let request = AgentIPCRequest(
+                kind: .bootstrap,
+                arguments: configArguments + ["-p", "hello"],
+                standardInput: nil,
+                environment: [
+                    "PWD": paneDirectory.path,
+                    "ZENTTY_REAL_BINARY": "/usr/local/bin/devin",
+                    "ZENTTY_CLI_BIN": "/tmp/zentty",
+                ],
+                expectsResponse: true,
+                tool: .devin
+            )
+            let plan = try AgentLaunchBootstrap.makePlan(
+                request: request,
+                target: AgentIPCTarget(windowID: nil, worklaneID: WorklaneID("worklane-main"), paneID: PaneID("pane-main")),
+                runtimeDirectoryURL: runtimeDirectory
+            )
+            let data = try Data(contentsOf: URL(fileURLWithPath: plan.arguments[1]))
+            let config = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(config["theme_mode"] as? String, "dark")
+            XCTAssertEqual(Array(plan.arguments.dropFirst(2)), ["-p", "hello"])
+        }
+    }
+
+    func test_agent_launch_bootstrap_devin_preserves_config_arguments_after_separator() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "devin-separator-runtime")
+        let configURL = runtimeDirectory.appendingPathComponent("source.json")
+        try #"{"theme_mode":"dark"}"#.write(to: configURL, atomically: true, encoding: .utf8)
+
+        for prompt in [["--config=example.json"], ["--config", "example.json"]] {
+            let forwarded = ["-p", "--"] + prompt
+            let request = AgentIPCRequest(
+                kind: .bootstrap,
+                arguments: ["--config", configURL.path] + forwarded,
+                standardInput: nil,
+                environment: [
+                    "ZENTTY_REAL_BINARY": "/usr/local/bin/devin",
+                    "ZENTTY_CLI_BIN": "/tmp/zentty",
+                ],
+                expectsResponse: true,
+                tool: .devin
+            )
+            let plan = try AgentLaunchBootstrap.makePlan(
+                request: request,
+                target: AgentIPCTarget(windowID: nil, worklaneID: WorklaneID("worklane-main"), paneID: PaneID("pane-main")),
+                runtimeDirectoryURL: runtimeDirectory
+            )
+            XCTAssertEqual(Array(plan.arguments.dropFirst(2)), forwarded)
+            let data = try Data(contentsOf: URL(fileURLWithPath: plan.arguments[1]))
+            let config = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(config["theme_mode"] as? String, "dark")
+        }
+    }
+
+    func test_agent_launch_bootstrap_devin_hooks_disabled_returns_direct_plan() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-devin-runtime-disabled")
+
+        let request = AgentIPCRequest(
+            kind: .bootstrap,
+            arguments: ["-p", "hello"],
+            standardInput: nil,
+            environment: [
+                "HOME": NSHomeDirectory(),
+                "ZENTTY_REAL_BINARY": "/usr/local/bin/devin",
+                "ZENTTY_CLI_BIN": "/tmp/zentty",
+                "ZENTTY_DEVIN_HOOKS_DISABLED": "1",
+            ],
+            expectsResponse: true,
+            tool: .devin
+        )
+
+        let plan = try AgentLaunchBootstrap.makePlan(
+            request: request,
+            target: AgentIPCTarget(
+                windowID: WindowID("window-main"),
+                worklaneID: WorklaneID("worklane-main"),
+                paneID: PaneID("pane-main")
+            ),
+            runtimeDirectoryURL: runtimeDirectory
+        )
+
+        XCTAssertEqual(plan.arguments, ["-p", "hello"])
+        XCTAssertFalse(plan.arguments.contains("--config"))
+    }
+
     func test_agent_launch_bootstrap_sets_cursor_agent_tool_and_passthrough_arguments() throws {
         let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-cursor-runtime")
 
@@ -3881,6 +4148,47 @@ final class AgentStatusSupportTests: XCTestCase {
         XCTAssertTrue(envelope.contains("\"event\":\"task.progress\""))
         XCTAssertTrue(envelope.contains("\"done\":2"))
         XCTAssertTrue(envelope.contains("\"total\":3"))
+    }
+
+    // Real grok todo_write payload (agent-bench grok/tasks): todos carry
+    // {id, content, status}; the canonical envelope must keep them as
+    // normalized {id, title, status} items for the sidebar task list.
+    func test_grok_canonical_reemitter_items_round_trip_through_bridge() throws {
+        let payload = """
+        {
+          "hook_event_name": "PreToolUse",
+          "session_id": "s1",
+          "tool_name": "todo_write",
+          "tool_input": {
+            "todos": [
+              {"id": "1", "content": "Review directory", "status": "completed"},
+              {"id": "2", "content": "Identify main language", "status": "in_progress"},
+              {"id": "3", "content": "Suggest one improvement", "status": "pending"}
+            ],
+            "merge": false
+          }
+        }
+        """.data(using: .utf8)!
+
+        let envelope = try XCTUnwrap(GrokCanonicalReEmitter.reEmissions(forHookPayload: payload).first)
+        XCTAssertTrue(envelope.contains("\"items\""))
+
+        let input = try AgentEventBridge.parseInput(Data(envelope.utf8))
+        let payloads = try AgentEventBridge.makePayloads(
+            from: input,
+            environment: [
+                "ZENTTY_WORKLANE_ID": "worklane-main",
+                "ZENTTY_PANE_ID": "worklane-main-shell",
+            ]
+        )
+        XCTAssertEqual(
+            payloads.first?.taskProgress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "1", title: "Review directory", status: .done),
+                PaneAgentTaskItem(id: "2", title: "Identify main language", status: .inProgress),
+                PaneAgentTaskItem(id: "3", title: "Suggest one improvement", status: .pending),
+            ])
+        )
     }
 
     func test_grok_canonical_reemitter_emits_needs_input_for_notification() throws {
@@ -8006,7 +8314,12 @@ final class AgentStatusSupportTests: XCTestCase {
         )
 
         XCTAssertEqual(createdPayload.state, .running)
-        XCTAssertEqual(createdPayload.taskProgress, PaneAgentTaskProgress(doneCount: 0, totalCount: 1))
+        XCTAssertEqual(
+            createdPayload.taskProgress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "task-1", title: "Write regression test", status: .pending),
+            ])
+        )
 
         let completedInput = try AgentEventBridge.claudeParseInput(
             Data(
@@ -8024,7 +8337,12 @@ final class AgentStatusSupportTests: XCTestCase {
         )
 
         XCTAssertEqual(completedPayload.state, .running)
-        XCTAssertEqual(completedPayload.taskProgress, PaneAgentTaskProgress(doneCount: 1, totalCount: 1))
+        XCTAssertEqual(
+            completedPayload.taskProgress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "task-1", title: "Write regression test", status: .done),
+            ])
+        )
     }
 
     func test_claude_hook_task_created_resets_when_prior_batch_all_completed() throws {
@@ -8045,14 +8363,27 @@ final class AgentStatusSupportTests: XCTestCase {
         }
 
         let priorProgress = try store.taskProgress(sessionID: "session-1")
-        XCTAssertEqual(priorProgress, PaneAgentTaskProgress(doneCount: 5, totalCount: 5))
+        XCTAssertEqual(
+            priorProgress,
+            PaneAgentTaskProgress(items: (1...5).map {
+                PaneAgentTaskItem(id: "task-\($0)", title: "task-\($0)", status: .done)
+            })
+        )
 
         let firstNew = try store.updateTask(sessionID: "session-1", taskID: "task-6", isCompleted: false)
-        XCTAssertEqual(firstNew, PaneAgentTaskProgress(doneCount: 0, totalCount: 1))
+        XCTAssertEqual(
+            firstNew,
+            PaneAgentTaskProgress(items: [PaneAgentTaskItem(id: "task-6", title: "task-6", status: .pending)])
+        )
 
         _ = try store.updateTask(sessionID: "session-1", taskID: "task-7", isCompleted: false)
         let thirdNew = try store.updateTask(sessionID: "session-1", taskID: "task-8", isCompleted: false)
-        XCTAssertEqual(thirdNew, PaneAgentTaskProgress(doneCount: 0, totalCount: 3))
+        XCTAssertEqual(
+            thirdNew,
+            PaneAgentTaskProgress(items: (6...8).map {
+                PaneAgentTaskItem(id: "task-\($0)", title: "task-\($0)", status: .pending)
+            })
+        )
     }
 
     func test_claude_hook_task_created_does_not_reset_mid_batch() throws {
@@ -8070,7 +8401,14 @@ final class AgentStatusSupportTests: XCTestCase {
         _ = try store.updateTask(sessionID: "session-1", taskID: "task-1", isCompleted: true)
 
         let progress = try store.updateTask(sessionID: "session-1", taskID: "task-3", isCompleted: false)
-        XCTAssertEqual(progress, PaneAgentTaskProgress(doneCount: 1, totalCount: 3))
+        XCTAssertEqual(
+            progress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "task-1", title: "task-1", status: .done),
+                PaneAgentTaskItem(id: "task-2", title: "task-2", status: .pending),
+                PaneAgentTaskItem(id: "task-3", title: "task-3", status: .pending),
+            ])
+        )
     }
 
     func test_claude_hook_task_created_for_existing_id_does_not_reset() throws {
@@ -8089,7 +8427,239 @@ final class AgentStatusSupportTests: XCTestCase {
         _ = try store.updateTask(sessionID: "session-1", taskID: "task-2", isCompleted: true)
 
         let progress = try store.updateTask(sessionID: "session-1", taskID: "task-1", isCompleted: false)
-        XCTAssertEqual(progress, PaneAgentTaskProgress(doneCount: 1, totalCount: 2))
+        XCTAssertEqual(
+            progress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "task-1", title: "task-1", status: .pending),
+                PaneAgentTaskItem(id: "task-2", title: "task-2", status: .done),
+            ])
+        )
+    }
+
+    // The real 2.1.x sequence (agent-bench claude/tasks): TaskCreated carries
+    // task_id + task_subject, then PostToolUse for TaskUpdate carries
+    // tool_input.{taskId,status} — the only place `in_progress` shows up.
+    func test_claude_hook_task_list_carries_titles_and_normalized_statuses() throws {
+        let store = try makeClaudeHookSessionStore()
+        let environment = [
+            "ZENTTY_WORKLANE_ID": "worklane-main",
+            "ZENTTY_PANE_ID": "worklane-main-shell",
+        ]
+        try store.upsert(
+            sessionID: "session-1",
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            cwd: "/tmp/project",
+            pid: 4242
+        )
+
+        for (taskID, subject) in [("1", "Review directory"), ("2", "Identify main language"), ("3", "Suggest one improvement")] {
+            let created = try AgentEventBridge.claudeMakePayloads(
+                from: AgentEventBridge.claudeParseInput(Data(
+                    """
+                    {"hook_event_name":"TaskCreated","session_id":"session-1","task_id":"\(taskID)","task_subject":"\(subject)"}
+                    """.utf8
+                )),
+                environment: environment,
+                sessionStore: store
+            )
+            XCTAssertEqual(created.first?.state, .running)
+        }
+
+        let progressAfterCreate = try XCTUnwrap(store.taskProgress(sessionID: "session-1"))
+        XCTAssertEqual(progressAfterCreate.items.map(\.title), ["Review directory", "Identify main language", "Suggest one improvement"])
+        XCTAssertEqual(progressAfterCreate.items.map(\.status), [.pending, .pending, .pending])
+
+        let updated = try XCTUnwrap(
+            AgentEventBridge.claudeMakePayloads(
+                from: AgentEventBridge.claudeParseInput(Data(
+                    """
+                    {"hook_event_name":"PostToolUse","session_id":"session-1","tool_name":"TaskUpdate","tool_use_id":"toolu_1","tool_input":{"taskId":"2","status":"in_progress"},"tool_response":{"success":true,"taskId":"2","updatedFields":["status"],"statusChange":{"from":"pending","to":"in_progress"}}}
+                    """.utf8
+                )),
+                environment: environment,
+                sessionStore: store
+            ).first
+        )
+        XCTAssertEqual(
+            updated.taskProgress?.items.map(\.status),
+            [.pending, .inProgress, .pending]
+        )
+
+        _ = try AgentEventBridge.claudeMakePayloads(
+            from: AgentEventBridge.claudeParseInput(Data(
+                """
+                {"hook_event_name":"TaskCompleted","session_id":"session-1","task_id":"1","task_subject":"Review directory"}
+                """.utf8
+            )),
+            environment: environment,
+            sessionStore: store
+        )
+
+        let progress = try XCTUnwrap(store.taskProgress(sessionID: "session-1"))
+        XCTAssertEqual(
+            progress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "1", title: "Review directory", status: .done),
+                PaneAgentTaskItem(id: "2", title: "Identify main language", status: .inProgress),
+                PaneAgentTaskItem(id: "3", title: "Suggest one improvement", status: .pending),
+            ])
+        )
+    }
+
+    // `TaskCreated` does not fire in every session; PostToolUse(TaskCreate)
+    // carries tool_response.task.{id,subject} as the fallback registration.
+    func test_claude_hook_post_tool_use_task_create_registers_task() throws {
+        let store = try makeClaudeHookSessionStore()
+        let environment = [
+            "ZENTTY_WORKLANE_ID": "worklane-main",
+            "ZENTTY_PANE_ID": "worklane-main-shell",
+        ]
+        try store.upsert(
+            sessionID: "session-1",
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            cwd: "/tmp/project",
+            pid: 4242
+        )
+
+        let payload = try XCTUnwrap(
+            AgentEventBridge.claudeMakePayloads(
+                from: AgentEventBridge.claudeParseInput(Data(
+                    """
+                    {"hook_event_name":"PostToolUse","session_id":"session-1","tool_name":"TaskCreate","tool_use_id":"toolu_1","tool_input":{"subject":"Review directory","description":"Walk the tree","activeForm":"Reviewing"},"tool_response":{"task":{"id":"7","subject":"Review directory"}}}
+                    """.utf8
+                )),
+                environment: environment,
+                sessionStore: store
+            ).first
+        )
+
+        XCTAssertEqual(
+            payload.taskProgress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "7", title: "Review directory", status: .pending),
+            ])
+        )
+    }
+
+    func test_claude_hook_task_update_without_status_keeps_existing_status() throws {
+        let store = try makeClaudeHookSessionStore()
+        try store.upsert(
+            sessionID: "session-1",
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            cwd: "/tmp/project",
+            pid: 4242
+        )
+        _ = try store.updateTask(sessionID: "session-1", taskID: "1", subject: "Review directory", status: .inProgress)
+
+        let progress = try store.updateTask(sessionID: "session-1", taskID: "1", subject: "Renamed subject", status: nil)
+
+        XCTAssertEqual(
+            progress,
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "1", title: "Renamed subject", status: .inProgress),
+            ])
+        )
+    }
+
+    func test_claude_hook_session_store_decodes_legacy_tasks_by_id() throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directoryURL) }
+
+        let stateURL = directoryURL.appendingPathComponent("claude-hook-sessions.json")
+        try """
+        {"version":1,"sessions":{"session-1":{"sessionID":"session-1","worklaneIDRawValue":"worklane-main","paneIDRawValue":"worklane-main-shell","tasksByID":{"task-1":true,"task-2":false},"updatedAt":123}}}
+        """.write(to: stateURL, atomically: true, encoding: .utf8)
+
+        let store = ClaudeHookSessionStore(stateURL: stateURL)
+        XCTAssertEqual(
+            try store.taskProgress(sessionID: "session-1"),
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "task-1", title: "task-1", status: .done),
+                PaneAgentTaskItem(id: "task-2", title: "task-2", status: .pending),
+            ])
+        )
+    }
+
+    func test_pane_agent_task_progress_items_derive_counts() throws {
+        let progress = try XCTUnwrap(
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(title: "A", status: .done),
+                PaneAgentTaskItem(title: "B", status: .inProgress),
+                PaneAgentTaskItem(title: "C", status: .pending),
+            ])
+        )
+        XCTAssertEqual(progress.doneCount, 1)
+        XCTAssertEqual(progress.totalCount, 3)
+        XCTAssertNil(PaneAgentTaskProgress(items: []))
+    }
+
+    func test_pane_agent_task_item_status_normalizes_harness_statuses() {
+        for raw in ["completed", "complete", "done", "finished", "cancelled", "Done"] {
+            XCTAssertEqual(PaneAgentTaskItemStatus(rawHarnessStatus: raw), .done, raw)
+        }
+        for raw in ["in_progress", "in-progress", "inprogress", "active", "doing", "running", "In_Progress"] {
+            XCTAssertEqual(PaneAgentTaskItemStatus(rawHarnessStatus: raw), .inProgress, raw)
+        }
+        for raw in ["pending", "todo", "", "unknown"] {
+            XCTAssertEqual(PaneAgentTaskItemStatus(rawHarnessStatus: raw), .pending, raw)
+        }
+        XCTAssertEqual(PaneAgentTaskItemStatus(rawHarnessStatus: nil), .pending)
+    }
+
+    func test_pane_agent_task_progress_transport_json_round_trip() throws {
+        let progress = try XCTUnwrap(
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "1", title: "Review directory", status: .done),
+                PaneAgentTaskItem(id: "2", title: "Identify main language", status: .inProgress),
+            ])
+        )
+        let json = try XCTUnwrap(progress.itemsTransportJSON)
+        XCTAssertEqual(PaneAgentTaskItem.transportItems(fromJSON: json), progress.items)
+        XCTAssertNil(PaneAgentTaskProgress(doneCount: 1, totalCount: 2)?.itemsTransportJSON)
+    }
+
+    func test_agent_status_payload_notification_round_trips_task_items() throws {
+        let progress = try XCTUnwrap(
+            PaneAgentTaskProgress(items: [
+                PaneAgentTaskItem(id: "1", title: "Review directory", status: .done),
+                PaneAgentTaskItem(id: "2", title: "Identify main language", status: .inProgress),
+                PaneAgentTaskItem(id: "3", title: "Suggest one improvement", status: .pending),
+            ])
+        )
+        let payload = AgentStatusPayload(
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            state: .running,
+            origin: .explicitHook,
+            toolName: "Claude Code",
+            text: nil,
+            sessionID: "session-1",
+            taskProgress: progress,
+            artifactKind: nil,
+            artifactLabel: nil,
+            artifactURL: nil
+        )
+
+        let decoded = try AgentStatusPayload(
+            userInfo: try XCTUnwrap(payload.notificationUserInfo)
+        )
+        XCTAssertEqual(decoded.taskProgress, progress)
+    }
+
+    func test_agent_status_payload_notification_decodes_counts_only_progress() throws {
+        let decoded = try AgentStatusPayload(userInfo: [
+            "worklaneID": "worklane-main",
+            "paneID": "worklane-main-shell",
+            "taskProgressDoneCount": NSNumber(value: 2),
+            "taskProgressTotalCount": NSNumber(value: 5),
+        ])
+        XCTAssertEqual(decoded.taskProgress, PaneAgentTaskProgress(doneCount: 2, totalCount: 5))
+        XCTAssertEqual(decoded.taskProgress?.items, [])
     }
 
     func test_claude_hook_session_end_clears_status_pid_and_mapping() throws {
@@ -10806,6 +11376,7 @@ final class AgentStatusSupportTests: XCTestCase {
             ("hermes", "hermes"),
             ("vibe", "vibe"),
             ("vibe", "mistral-vibe"),
+            ("devin", "devin"),
             ("small-harness", "small-harness"),
         ]
     }

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 enum AgentStatusHelper {
-    private static let wrappedToolNames = ["amp", "claude", "codex", "copilot", "cursor", "droid", "gemini", "grok", "kimi", "opencode", "pi", "omp", "agy", "vibe", "small-harness"]
+    private static let wrappedToolNames = ["amp", "claude", "codex", "copilot", "cursor", "droid", "gemini", "grok", "kimi", "opencode", "pi", "omp", "agy", "vibe", "devin", "small-harness"]
     private static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     static func runIfNeeded(arguments: [String], environment: [String: String]) -> Int32? {
@@ -67,6 +67,7 @@ enum AgentStatusHelper {
                     "agy/agy",
                     "vibe/vibe",
                     "vibe/mistral-vibe",
+                    "devin/devin",
                     "small-harness/small-harness",
                     "shared/zentty-agent-wrapper",
                 ],
@@ -87,6 +88,7 @@ enum AgentStatusHelper {
                     "agy/agy",
                     "vibe/vibe",
                     "vibe/mistral-vibe",
+                    "devin/devin",
                     "small-harness/small-harness",
                     "shared/zentty-agent-wrapper",
                 ]
@@ -143,7 +145,7 @@ enum AgentStatusHelper {
 
         return wrapperDirectories.filter { wrapperDirectory in
             let toolName = URL(fileURLWithPath: wrapperDirectory, isDirectory: true).lastPathComponent
-            let candidateBinaryNames = AgentBootstrapTool(rawValue: toolName)?.realBinaryNames ?? [toolName]
+            let candidateBinaryNames = AgentBootstrapTool(id: toolName)?.realBinaryNames ?? [toolName]
             return pathEntries.contains { entry in
                 guard !excludedDirectories.contains(entry) else {
                     return false
@@ -156,6 +158,17 @@ enum AgentStatusHelper {
                 }
             }
         }
+    }
+
+    static func kiroTermWrapperPath(in bundle: Bundle = .main) -> String? {
+        guard let supportDirectory = wrapperSupportDirectoryPath(in: bundle) else {
+            return nil
+        }
+
+        let wrapperPath = URL(fileURLWithPath: supportDirectory, isDirectory: true)
+            .appendingPathComponent("zentty-kiro-term", isDirectory: false)
+            .path
+        return FileManager.default.isExecutableFile(atPath: wrapperPath) ? wrapperPath : nil
     }
 
     static func shellIntegrationDirectoryPath(in bundle: Bundle = .main) -> String? {

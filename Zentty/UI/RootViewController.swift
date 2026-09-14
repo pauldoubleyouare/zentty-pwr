@@ -1128,6 +1128,9 @@ final class RootViewController: NSViewController {
         sidebarView.moveToWorklaneCatalogProvider = { [weak self] paneID in
             self?.moveToWorklaneCatalogProvider?(paneID)
         }
+        sidebarView.agentListsProvider = { [weak configStore] in
+            configStore?.current.agentLists ?? .default
+        }
         sidebarView.restoredRerunnableCommandProvider = { [weak self] paneID in
             self?.worklaneStore.restoredRerunnableCommand(for: paneID)
         }
@@ -2509,6 +2512,10 @@ final class RootViewController: NSViewController {
 
     var anyPaneRequiresQuitConfirmation: Bool {
         worklaneStore.anyPaneRequiresQuitConfirmation
+    }
+
+    var anyPaneHasRunningProcessForQuitConfirmation: Bool {
+        worklaneStore.anyPaneHasRunningProcessForQuitConfirmation
     }
 
     func containsWorklane(_ worklaneID: WorklaneID) -> Bool {

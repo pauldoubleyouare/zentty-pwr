@@ -278,6 +278,19 @@ struct AppConfig: Equatable, Sendable {
         static let `default` = AgentCaffeination(enabled: true)
     }
 
+    /// Opt-in always-expanded rendering of the sidebar's per-pane task and
+    /// subagent lists. A click on the badge/ring still toggles a pane for the
+    /// session, so with an always-show flag on a click collapses it.
+    struct AgentLists: Equatable, Sendable {
+        var alwaysShowTaskLists: Bool
+        var alwaysShowSubagentLists: Bool
+
+        static let `default` = AgentLists(
+            alwaysShowTaskLists: false,
+            alwaysShowSubagentLists: false
+        )
+    }
+
     struct MenuBar: Equatable, Sendable {
         var showStatusItem: Bool
 
@@ -290,7 +303,7 @@ struct AppConfig: Equatable, Sendable {
     /// (config-modifying) agents are tri-state and consent-gated; ephemeral
     /// agents are on by default. See `AgentIntegrationConsent`.
     struct AgentIntegrations: Equatable, Sendable {
-        /// State keyed by `AgentBootstrapTool.rawValue`. Absent keys fall back to
+        /// State keyed by `AgentBootstrapTool.id`. Absent keys fall back to
         /// the tool's class default (`AgentBootstrapTool.defaultIntegrationState`).
         var states: [String: AgentIntegrationState]
         /// True once the one-time grandfather migration has run, marking
@@ -302,7 +315,7 @@ struct AppConfig: Equatable, Sendable {
 
         /// Effective state for a tool, applying the class default when unset.
         func state(for tool: AgentBootstrapTool) -> AgentIntegrationState {
-            AgentIntegrationConsent.effectiveState(for: tool, storedState: states[tool.rawValue])
+            AgentIntegrationConsent.effectiveState(for: tool, storedState: states[tool.id])
         }
     }
 
@@ -322,6 +335,7 @@ struct AppConfig: Equatable, Sendable {
     var restore: Restore
     var agentTeams: AgentTeams
     var agentCaffeination: AgentCaffeination
+    var agentLists: AgentLists
     var menuBar: MenuBar
     var agentIntegrations: AgentIntegrations
 
@@ -345,6 +359,7 @@ struct AppConfig: Equatable, Sendable {
         restore: .default,
         agentTeams: .default,
         agentCaffeination: .default,
+        agentLists: .default,
         menuBar: .default,
         agentIntegrations: .default
     )
@@ -374,6 +389,7 @@ struct AppConfig: Equatable, Sendable {
             restore: .default,
             agentTeams: .default,
             agentCaffeination: .default,
+            agentLists: .default,
             menuBar: .default,
             agentIntegrations: .default
         )

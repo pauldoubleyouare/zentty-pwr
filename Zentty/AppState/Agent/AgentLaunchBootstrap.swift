@@ -129,9 +129,15 @@ enum AgentLaunchBootstrap {
                 fileManager: fileManager
             )
         case .opencode:
-            return try opencodePlan(
-                executablePath: resolvedOpenCodeExecutablePath(
+            return try openCodeFamilyPlan(
+                toolID: AgentBootstrapTool.opencode.id,
+                displayName: "OpenCode",
+                envPrefix: "OPENCODE",
+                configDirName: "opencode",
+                executablePath: resolvedSiblingExecutablePath(
                     executablePath,
+                    binaryNames: ["opencode"],
+                    siblingName: ".opencode",
                     fileManager: fileManager
                 ),
                 arguments: request.arguments,
@@ -142,6 +148,45 @@ enum AgentLaunchBootstrap {
                 fileManager: fileManager,
                 appConfigProvider: appConfigProvider
             )
+        case .manifest(let id):
+            guard let manifest = tool.manifest else {
+                agentLaunchLogger.error(
+                    "Bootstrap requested unknown manifest agent '\(id, privacy: .public)'"
+                )
+                throw AgentIPCError.invalidMessage
+            }
+            switch manifest.family {
+            case .opencodePlugin:
+                guard let options = manifest.opencodePlugin else {
+                    throw AgentIPCError.invalidMessage
+                }
+                return try openCodeFamilyPlan(
+                    toolID: manifest.id,
+                    displayName: manifest.displayName,
+                    envPrefix: options.envPrefix,
+                    configDirName: options.configDirName,
+                    executablePath: resolvedSiblingExecutablePath(
+                        executablePath,
+                        binaryNames: manifest.binaries,
+                        siblingName: options.siblingBinary,
+                        fileManager: fileManager
+                    ),
+                    arguments: request.arguments,
+                    environment: environment,
+                    target: target,
+                    runtimeDirectoryURL: runtimeDirectoryURL,
+                    bundle: bundle,
+                    fileManager: fileManager,
+                    appConfigProvider: appConfigProvider
+                )
+            case .canonical:
+                return canonicalManifestPlan(
+                    manifest: manifest,
+                    executablePath: executablePath,
+                    arguments: request.arguments,
+                    environment: environment
+                )
+            }
         case .pi:
             return piPlan(
                 executablePath: executablePath,
@@ -192,6 +237,15 @@ enum AgentLaunchBootstrap {
                 runtimeDirectoryURL: runtimeDirectoryURL,
                 fileManager: fileManager
             )
+        case .devin:
+            return try devinPlan(
+                executablePath: executablePath,
+                arguments: request.arguments,
+                environment: environment,
+                target: target,
+                runtimeDirectoryURL: runtimeDirectoryURL,
+                fileManager: fileManager
+            )
         }
     }
 
@@ -212,7 +266,7 @@ enum AgentLaunchBootstrap {
         consumeRestorePending: (String) -> Bool = { AgentIPCServer.shared.consumeRestorePendingPane($0) }
     ) -> AgentIntegrationGate? {
         guard let tool = request.tool else { return nil }
-        let storedState = loadAppConfig().agentIntegrations.states[tool.rawValue]
+        let storedState = loadAppConfig().agentIntegrations.states[tool.id]
         let isRestore = request.environment["ZENTTY_PANE_ID"].map(consumeRestorePending) ?? false
         return AgentIntegrationConsent.gate(for: tool, storedState: storedState, isRestore: isRestore)
     }
@@ -696,7 +750,7 @@ enum AgentLaunchBootstrap {
             environment: environment
         )
         let overlayDirectoryURL = try prepareToolDirectory(
-            tool: .kimi,
+            toolID: AgentBootstrapTool.kimi.id,
             target: target,
             runtimeDirectoryURL: runtimeDirectoryURL,
             fileManager: fileManager
@@ -923,6 +977,89 @@ enum AgentLaunchBootstrap {
         )
     }
 
+    /// Devin's `--config <PATH>` REPLACES the user config (`~/.config/devin/
+    /// config.json`) rather than layering on top of it — and Devin writes
+    /// in-session settings changes (permission grants, `/config` edits) back
+    /// to whatever path it was given. We therefore build a per-pane overlay:
+    /// the user's real config merged with the Zentty status hooks, written
+    /// under the launch runtime directory and passed via `--config`. Hooks are
+    /// collected from every source, so project-level `.devin/` hooks still run.
+    /// Settings saved mid-session land in the disposable overlay, so on every
+    /// `agent-event --adapter=devin` hook call the CLI diffs the overlay
+    /// against `config.launch.json` (the launch snapshot written below) and
+    /// merges the changed leaves — everything except `hooks` — back into the
+    /// source config. See `DevinConfigWriteBack`.
+    private static func devinPlan(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        target: AgentIPCTarget,
+        runtimeDirectoryURL: URL,
+        fileManager: FileManager
+    ) throws -> AgentLaunchPlan {
+        if environment["ZENTTY_DEVIN_HOOKS_DISABLED"] == "1" {
+            return directPlan(executablePath: executablePath, arguments: arguments)
+        }
+        guard let cliPath = environment["ZENTTY_CLI_BIN"]?.nilIfBlank else {
+            return AgentLaunchPlan(
+                executablePath: executablePath,
+                arguments: arguments,
+                setEnvironment: ["ZENTTY_AGENT_TOOL": "devin"],
+                unsetEnvironment: [],
+                preLaunchActions: []
+            )
+        }
+
+        // A user-supplied `--config` becomes the overlay's source instead of
+        // the default user config; passing both would have Devin ignore ours.
+        let (forwardedArguments, userConfigPath) = extractDevinConfigOverride(arguments)
+
+        let overlayDirectoryURL = try prepareToolDirectory(
+            toolID: AgentBootstrapTool.devin.id,
+            target: target,
+            runtimeDirectoryURL: runtimeDirectoryURL,
+            fileManager: fileManager
+        )
+        let overlayConfigURL = overlayDirectoryURL.appendingPathComponent("config.json", isDirectory: false)
+        let workingDirectoryURL = environment["PWD"]?.nilIfBlank.map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        let sourceConfigURL = userConfigPath.map {
+            URL(fileURLWithPath: $0, isDirectory: false, relativeTo: workingDirectoryURL).absoluteURL
+        }
+            ?? devinUserConfigURL(environment: environment)
+        let overlayData: Data
+        if fileManager.isReadableFile(atPath: sourceConfigURL.path),
+           let rawData = try? Data(contentsOf: sourceConfigURL),
+           let mergedData = try devinMergedConfigJSON(existingData: rawData, cliPath: cliPath) {
+            overlayData = mergedData
+        } else {
+            overlayData = try devinBaseConfigJSON(cliPath: cliPath)
+        }
+        try overlayData.write(to: overlayConfigURL, options: .atomic)
+        // Launch snapshot for the write-back diff in DevinConfigWriteBack —
+        // must be byte-identical to the overlay Devin starts with.
+        try overlayData.write(
+            to: overlayDirectoryURL.appendingPathComponent(
+                DevinConfigWriteBack.snapshotFileName,
+                isDirectory: false
+            ),
+            options: .atomic
+        )
+
+        return AgentLaunchPlan(
+            executablePath: executablePath,
+            arguments: ["--config", overlayConfigURL.path] + forwardedArguments,
+            setEnvironment: [
+                "ZENTTY_AGENT_TOOL": "devin",
+                DevinConfigWriteBack.overlayEnvironmentKey: overlayConfigURL.path,
+                DevinConfigWriteBack.sourceEnvironmentKey: sourceConfigURL.path,
+            ],
+            unsetEnvironment: [],
+            preLaunchActions: []
+        )
+    }
+
     private static func smallHarnessPlan(
         executablePath: String,
         arguments: [String],
@@ -940,7 +1077,7 @@ enum AgentLaunchBootstrap {
         }
 
         let toolDirectoryURL = try prepareToolDirectory(
-            tool: .smallHarness,
+            toolID: AgentBootstrapTool.smallHarness.id,
             target: target,
             runtimeDirectoryURL: runtimeDirectoryURL,
             fileManager: fileManager
@@ -984,7 +1121,7 @@ enum AgentLaunchBootstrap {
         var setEnvironment = ["ZENTTY_AGENT_TOOL": "copilot"]
 
         let overlayDirectoryURL = try prepareToolDirectory(
-            tool: .copilot,
+            toolID: AgentBootstrapTool.copilot.id,
             target: target,
             runtimeDirectoryURL: runtimeDirectoryURL,
             fileManager: fileManager
@@ -1030,7 +1167,7 @@ enum AgentLaunchBootstrap {
 
         var setEnvironment = ["ZENTTY_AGENT_TOOL": "gemini"]
         let overlayDirectoryURL = try prepareToolDirectory(
-            tool: .gemini,
+            toolID: AgentBootstrapTool.gemini.id,
             target: target,
             runtimeDirectoryURL: runtimeDirectoryURL,
             fileManager: fileManager
@@ -1053,7 +1190,16 @@ enum AgentLaunchBootstrap {
         )
     }
 
-    private static func opencodePlan(
+    /// Shared plan for the OpenCode plugin family: opencode itself plus every
+    /// `opencode-plugin` manifest agent (kilo, …). `envPrefix` ("OPENCODE",
+    /// "KILO") derives `<PREFIX>_CONFIG_DIR` / `<PREFIX>_TUI_CONFIG` /
+    /// `ZENTTY_<PREFIX>_BASE_CONFIG_DIR`; `configDirName` ("opencode", "kilo")
+    /// derives `~/.config/<name>` and the `xdg-*-home/<name>` overlay leaves.
+    private static func openCodeFamilyPlan(
+        toolID: String,
+        displayName: String,
+        envPrefix: String,
+        configDirName: String,
         executablePath: String,
         arguments: [String],
         environment: [String: String],
@@ -1063,12 +1209,17 @@ enum AgentLaunchBootstrap {
         fileManager: FileManager,
         appConfigProvider: () -> AppConfig
     ) throws -> AgentLaunchPlan {
-        var setEnvironment = ["ZENTTY_AGENT_TOOL": "opencode"]
-        let sourceConfigPath = opencodeSourceConfigDirectoryPath(
+        var setEnvironment = [
+            "ZENTTY_AGENT_TOOL": toolID,
+            "ZENTTY_AGENT_CANONICAL_NAME": displayName,
+        ]
+        let sourceConfigPath = openCodeFamilySourceConfigDirectoryPath(
+            envPrefix: envPrefix,
+            configDirName: configDirName,
             environment: environment,
             fileManager: fileManager
         )
-        setEnvironment["ZENTTY_OPENCODE_BASE_CONFIG_DIR"] = sourceConfigPath
+        setEnvironment["ZENTTY_\(envPrefix)_BASE_CONFIG_DIR"] = sourceConfigPath
         let appConfig = appConfigProvider()
 
         if let pluginURL = bundle.resourceURL?
@@ -1077,12 +1228,15 @@ enum AgentLaunchBootstrap {
             .appendingPathComponent("zentty-opencode-zentty.js", isDirectory: false),
            fileManager.isReadableFile(atPath: pluginURL.path) {
             let overlayDirectoryURL = try prepareToolDirectory(
-                tool: .opencode,
+                toolID: toolID,
                 target: target,
                 runtimeDirectoryURL: runtimeDirectoryURL,
                 fileManager: fileManager
             )
-            let overlayRoots = OpenCodeOverlayLayout.overlayRoots(for: overlayDirectoryURL)
+            let overlayRoots = OpenCodeOverlayLayout.overlayRoots(
+                for: overlayDirectoryURL,
+                configDirName: configDirName
+            )
             let overlayConfigURL = appConfig.appearance.syncOpenCodeThemeWithTerminal
                 ? overlayRoots.configDirectoryURL
                 : overlayDirectoryURL.appendingPathComponent("config", isDirectory: true)
@@ -1113,21 +1267,24 @@ enum AgentLaunchBootstrap {
             )
             if appConfig.appearance.syncOpenCodeThemeWithTerminal {
                 try prepareOpenCodeStateOverlay(
-                    sourceStateDirectoryURL: opencodeSourceStateDirectoryURL(environment: environment),
+                    sourceStateDirectoryURL: openCodeFamilySourceStateDirectoryURL(
+                        configDirName: configDirName,
+                        environment: environment
+                    ),
                     overlayStateDirectoryURL: overlayRoots.stateDirectoryURL,
                     fileManager: fileManager
                 )
                 setEnvironment["XDG_CONFIG_HOME"] = overlayRoots.configHomeURL.path
                 setEnvironment["XDG_STATE_HOME"] = overlayRoots.stateHomeURL.path
-                setEnvironment["OPENCODE_TUI_CONFIG"] = overlayConfigURL
+                setEnvironment["\(envPrefix)_TUI_CONFIG"] = overlayConfigURL
                     .appendingPathComponent("tui.json", isDirectory: false)
                     .path
             }
-            setEnvironment["OPENCODE_CONFIG_DIR"] = overlayConfigURL.path
+            setEnvironment["\(envPrefix)_CONFIG_DIR"] = overlayConfigURL.path
         }
 
         let sessionStartJSON = """
-        {"version":1,"event":"session.start","agent":{"name":"OpenCode","pid":\(AgentIPCProtocol.selfPIDPlaceholder)}}
+        {"version":1,"event":"session.start","agent":{"name":"\(displayName)","pid":\(AgentIPCProtocol.selfPIDPlaceholder)}}
         """
         return AgentLaunchPlan(
             executablePath: executablePath,
@@ -1144,12 +1301,63 @@ enum AgentLaunchBootstrap {
         )
     }
 
-    private static func resolvedOpenCodeExecutablePath(
+    /// A `canonical` manifest agent launches the resolved binary with optional
+    /// prepended arguments and env (both may embed `{cliBin}`). With no
+    /// `ZENTTY_CLI_BIN` available there is nothing to expand against and no
+    /// prelaunch event to send, so the plan degrades to a direct exec.
+    private static func canonicalManifestPlan(
+        manifest: AgentManifest,
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String]
+    ) -> AgentLaunchPlan {
+        guard let cliBin = environment["ZENTTY_CLI_BIN"]?.nilIfBlank else {
+            return directPlan(executablePath: executablePath, arguments: arguments)
+        }
+
+        var setEnvironment = [
+            "ZENTTY_AGENT_TOOL": manifest.id,
+            "ZENTTY_AGENT_CANONICAL_NAME": manifest.displayName,
+        ]
+        for (key, value) in manifest.canonical?.env ?? [:] {
+            setEnvironment[key] = value.replacingOccurrences(of: "{cliBin}", with: cliBin)
+        }
+        let expandedArguments = (manifest.canonical?.prependArguments ?? []).map {
+            $0.replacingOccurrences(of: "{cliBin}", with: cliBin)
+        } + arguments
+
+        let sessionStartJSON = """
+        {"version":1,"event":"session.start","agent":{"name":"\(manifest.displayName)","pid":\(AgentIPCProtocol.selfPIDPlaceholder)}}
+        """
+        return AgentLaunchPlan(
+            executablePath: executablePath,
+            arguments: expandedArguments,
+            setEnvironment: setEnvironment,
+            unsetEnvironment: [],
+            preLaunchActions: [
+                AgentLaunchAction(
+                    subcommand: "agent-event",
+                    arguments: [],
+                    standardInput: sessionStartJSON
+                ),
+            ]
+        )
+    }
+
+    /// Node launchers (opencode, kilo) exec a hidden sibling binary (`.opencode`,
+    /// `.kilo`) next to the resolved script; launching the sibling directly keeps
+    /// the process name/title matching the real agent instead of `node`.
+    private static func resolvedSiblingExecutablePath(
         _ executablePath: String,
+        binaryNames: [String],
+        siblingName: String?,
         fileManager: FileManager
     ) -> String {
+        guard let siblingName else {
+            return executablePath
+        }
         let executableURL = URL(fileURLWithPath: executablePath, isDirectory: false)
-        guard executableURL.lastPathComponent == "opencode" else {
+        guard binaryNames.contains(executableURL.lastPathComponent) else {
             return executablePath
         }
 
@@ -1157,7 +1365,7 @@ enum AgentLaunchBootstrap {
         for candidateExecutableURL in candidateExecutableURLs {
             let siblingBinaryURL = candidateExecutableURL
                 .deletingLastPathComponent()
-                .appendingPathComponent(".opencode", isDirectory: false)
+                .appendingPathComponent(siblingName, isDirectory: false)
             if fileManager.isExecutableFile(atPath: siblingBinaryURL.path) {
                 return siblingBinaryURL.path
             }
@@ -1362,7 +1570,7 @@ enum AgentLaunchBootstrap {
     }
 
     private static func prepareToolDirectory(
-        tool: AgentBootstrapTool,
+        toolID: String,
         target: AgentIPCTarget,
         runtimeDirectoryURL: URL,
         fileManager: FileManager
@@ -1375,7 +1583,7 @@ enum AgentLaunchBootstrap {
             .appendingPathComponent(target.paneID.rawValue, isDirectory: true)
         try fileManager.createDirectory(at: paneURL, withIntermediateDirectories: true)
 
-        let toolURL = paneURL.appendingPathComponent(tool.rawValue, isDirectory: true)
+        let toolURL = paneURL.appendingPathComponent(toolID, isDirectory: true)
         if fileManager.fileExists(atPath: toolURL.path) {
             try fileManager.removeItem(at: toolURL)
         }
@@ -1383,36 +1591,41 @@ enum AgentLaunchBootstrap {
         return toolURL
     }
 
-    private static func opencodeSourceStateDirectoryURL(environment: [String: String]) -> URL {
+    private static func openCodeFamilySourceStateDirectoryURL(
+        configDirName: String,
+        environment: [String: String]
+    ) -> URL {
         let basePath = environment["XDG_STATE_HOME"]?.nilIfBlank
             ?? URL(fileURLWithPath: environment["HOME"]?.nilIfBlank ?? NSHomeDirectory(), isDirectory: true)
                 .appendingPathComponent(".local", isDirectory: true)
                 .appendingPathComponent("state", isDirectory: true)
                 .path
         return URL(fileURLWithPath: basePath, isDirectory: true)
-            .appendingPathComponent("opencode", isDirectory: true)
+            .appendingPathComponent(configDirName, isDirectory: true)
     }
 
-    private static func opencodeSourceConfigDirectoryPath(
+    private static func openCodeFamilySourceConfigDirectoryPath(
+        envPrefix: String,
+        configDirName: String,
         environment: [String: String],
         fileManager: FileManager
     ) -> String {
-        if let explicitPath = environment["ZENTTY_OPENCODE_BASE_CONFIG_DIR"]?.nilIfBlank {
+        if let explicitPath = environment["ZENTTY_\(envPrefix)_BASE_CONFIG_DIR"]?.nilIfBlank {
             return explicitPath
         }
-        if let explicitPath = environment["OPENCODE_CONFIG_DIR"]?.nilIfBlank {
+        if let explicitPath = environment["\(envPrefix)_CONFIG_DIR"]?.nilIfBlank {
             return explicitPath
         }
 
         let fallbackPaths = [
             environment["XDG_CONFIG_HOME"]?.nilIfBlank.map {
                 URL(fileURLWithPath: $0, isDirectory: true)
-                    .appendingPathComponent("opencode", isDirectory: true)
+                    .appendingPathComponent(configDirName, isDirectory: true)
                     .path
             },
             URL(fileURLWithPath: environment["HOME"]?.nilIfBlank ?? NSHomeDirectory(), isDirectory: true)
                 .appendingPathComponent(".config", isDirectory: true)
-                .appendingPathComponent("opencode", isDirectory: true)
+                .appendingPathComponent(configDirName, isDirectory: true)
                 .path,
         ].compactMap { $0 }
 
@@ -1662,6 +1875,115 @@ enum AgentLaunchBootstrap {
         return try compactJSONData(jsonObject)
     }
 
+    // MARK: - Devin config overlay
+
+    /// Devin hook events we subscribe to, with the timeout (seconds) Devin
+    /// applies to the hook command. Same Claude Code-compatible shape Devin
+    /// accepts under the `hooks` key of `config.json`.
+    private static let devinHookSpecs: [(event: String, timeout: Int)] = [
+        ("SessionStart", 10),
+        ("SessionEnd", 1),
+        ("UserPromptSubmit", 10),
+        ("PreToolUse", 5),
+        ("PostToolUse", 5),
+        ("PermissionRequest", 10),
+        ("Stop", 10),
+        ("PostCompaction", 10),
+    ]
+
+    private static func devinHookCommand(cliPath: String) -> String {
+        "\"\(shellEscapedDoubleQuoted(cliPath))\" ipc agent-event --adapter=devin"
+    }
+
+    private static func devinHookGroup(command: String, timeout: Int) -> [String: Any] {
+        [
+            "matcher": "",
+            "hooks": [[
+                "type": "command",
+                "command": command,
+                "timeout": timeout,
+            ]],
+        ]
+    }
+
+    private static func devinBaseConfigJSON(cliPath: String) throws -> Data {
+        var hooks: [String: Any] = [:]
+        let command = devinHookCommand(cliPath: cliPath)
+        for spec in devinHookSpecs {
+            hooks[spec.event] = [devinHookGroup(command: command, timeout: spec.timeout)]
+        }
+        return try compactJSONData(["hooks": hooks])
+    }
+
+    /// Devin config files are JSONC (comments + trailing commas allowed), so
+    /// the merge goes through the relaxed parser. Existing `hooks` entries are
+    /// preserved — Devin runs hooks from every group — and our group is only
+    /// appended when the exact command is not already present.
+    private static func devinMergedConfigJSON(existingData: Data, cliPath: String) throws -> Data? {
+        guard let uncommentedData = JSONCRelaxedParse.stripComments(in: existingData),
+              let cleanedData = JSONCRelaxedParse.stripTrailingCommas(in: uncommentedData),
+              var jsonObject = try JSONSerialization.jsonObject(with: cleanedData) as? [String: Any] else {
+            return nil
+        }
+
+        var hooks = jsonObject["hooks"] as? [String: Any] ?? [:]
+        let command = devinHookCommand(cliPath: cliPath)
+        for spec in devinHookSpecs {
+            var groups = hooks[spec.event] as? [[String: Any]] ?? []
+            let alreadyPresent = groups.contains { group in
+                let nestedHooks = group["hooks"] as? [[String: Any]] ?? []
+                return nestedHooks.contains {
+                    ($0["type"] as? String) == "command" && ($0["command"] as? String) == command
+                }
+            }
+            if !alreadyPresent {
+                groups.append(devinHookGroup(command: command, timeout: spec.timeout))
+            }
+            hooks[spec.event] = groups
+        }
+        jsonObject["hooks"] = hooks
+
+        return try compactJSONData(jsonObject)
+    }
+
+    private static func devinUserConfigURL(environment: [String: String]) -> URL {
+        let home = environment["HOME"]?.nilIfBlank ?? NSHomeDirectory()
+        return URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("devin", isDirectory: true)
+            .appendingPathComponent("config.json", isDirectory: false)
+    }
+
+    /// Consumes a user-supplied `--config <path>` / `--config=<path>` so the
+    /// overlay can take its place; the referenced file becomes the merge
+    /// source instead of the default user config.
+    private static func extractDevinConfigOverride(_ arguments: [String]) -> (forwardedArguments: [String], sourceConfigPath: String?) {
+        var forwarded: [String] = []
+        var sourceConfigPath: String?
+        var iterator = arguments.makeIterator()
+
+        while let argument = iterator.next() {
+            switch argument {
+            case "--":
+                forwarded.append(argument)
+                forwarded.append(contentsOf: iterator)
+                return (forwarded, sourceConfigPath)
+            case "--config":
+                if let value = iterator.next() {
+                    sourceConfigPath = value
+                } else {
+                    forwarded.append(argument)
+                }
+            case let value where value.hasPrefix("--config="):
+                sourceConfigPath = String(value.dropFirst("--config=".count))
+            default:
+                forwarded.append(argument)
+            }
+        }
+
+        return (forwarded, sourceConfigPath)
+    }
+
     private static func extractCopilotConfigDirOverride(_ arguments: [String]) -> (forwardedArguments: [String], sourceConfigDirectory: String?) {
         var forwarded: [String] = []
         var sourceConfigDirectory: String?
@@ -1822,7 +2144,7 @@ enum AgentLaunchBootstrap {
                 return ["KIMI_CODE_HOME"]
             }
             return []
-        case .amp, .codex, .copilot, .cursor, .droid, .gemini, .opencode, .pi, .omp, .grok, .agy, .hermes, .vibe:
+        case .amp, .codex, .copilot, .cursor, .droid, .gemini, .opencode, .pi, .omp, .grok, .agy, .hermes, .vibe, .devin, .manifest:
             return []
         }
     }

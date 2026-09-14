@@ -8,11 +8,19 @@ final class AgentIntegrationConsentTests: XCTestCase {
     func test_persistent_and_ephemeral_lists_cover_every_tool() {
         let grouped = Set(AgentIntegrationConsent.allTools)
         XCTAssertEqual(
-            grouped,
-            Set(AgentBootstrapTool.allCases),
-            "allTools must cover every AgentBootstrapTool — add new agents to the persistent/ephemeral lists"
+            grouped.subtracting(AgentBootstrapTool.builtinCases),
+            Set(AgentManifestRegistry.provider().manifests.map { .manifest($0.id) }),
+            "manifest agents must be appended to allTools"
         )
-        XCTAssertEqual(AgentIntegrationConsent.allTools.count, AgentBootstrapTool.allCases.count)
+        XCTAssertTrue(
+            Set(AgentBootstrapTool.builtinCases).isSubset(of: grouped),
+            "allTools must cover every builtin AgentBootstrapTool — add new agents to the persistent/ephemeral lists"
+        )
+        XCTAssertEqual(
+            AgentIntegrationConsent.allTools.count,
+            AgentBootstrapTool.builtinCases.count
+                + AgentManifestRegistry.provider().manifests.count
+        )
         XCTAssertTrue(
             Set(AgentIntegrationConsent.persistentTools)
                 .isDisjoint(with: AgentIntegrationConsent.ephemeralTools),
@@ -53,6 +61,9 @@ final class AgentIntegrationConsentTests: XCTestCase {
         // Modern kimi installs a persistent managed block, so it is consent-gated.
         XCTAssertEqual(AgentBootstrapTool.kimi.defaultIntegrationState, .ask)
         XCTAssertEqual(AgentBootstrapTool.copilot.defaultIntegrationState, .on)
+        // Devin uses an ephemeral --config overlay; nothing persists, so no
+        // consent prompt.
+        XCTAssertEqual(AgentBootstrapTool.devin.defaultIntegrationState, .on)
         XCTAssertEqual(AgentBootstrapTool.smallHarness.defaultIntegrationState, .on)
     }
 
@@ -94,6 +105,7 @@ final class AgentIntegrationConsentTests: XCTestCase {
     func test_gate_ephemeral_default_proceeds_never_needs_consent() {
         XCTAssertEqual(AgentIntegrationConsent.gate(for: .claude, storedState: nil, isRestore: false), .proceed)
         XCTAssertEqual(AgentIntegrationConsent.gate(for: .codex, storedState: nil, isRestore: true), .proceed)
+        XCTAssertEqual(AgentIntegrationConsent.gate(for: .devin, storedState: nil, isRestore: false), .proceed)
         XCTAssertEqual(AgentIntegrationConsent.gate(for: .smallHarness, storedState: nil, isRestore: true), .proceed)
     }
 

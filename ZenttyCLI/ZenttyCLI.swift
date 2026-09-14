@@ -1481,6 +1481,7 @@ struct IPCCommand: ParsableCommand {
         "ZENTTY_AGY_PID",
         "ZENTTY_HERMES_PID",
         "ZENTTY_VIBE_PID",
+        "ZENTTY_DEVIN_PID",
         "ZENTTY_SMALL_HARNESS_PID",
     ]
 
@@ -1497,6 +1498,13 @@ struct IPCCommand: ParsableCommand {
             throw ValidationError("Unsupported ipc subcommand: \(localSubcommand)")
         }
         let environment = ProcessInfo.processInfo.environment
+        // Devin writes in-session settings changes into the disposable
+        // --config overlay; sync them back to the real config on every hook
+        // event, before the socket guards — persistence must work even when
+        // the app is gone.
+        if localSubcommand == "agent-event", localArguments.contains("--adapter=devin") {
+            DevinConfigWriteBack.syncIfNeeded(environment: environment)
+        }
         guard let socketPath = environment["ZENTTY_INSTANCE_SOCKET"], !socketPath.isEmpty else {
             ipcCLILogger.info("ipc \(localSubcommand, privacy: .public): skipping — ZENTTY_INSTANCE_SOCKET is not set")
             return
@@ -1624,14 +1632,14 @@ struct LaunchCommand: ParsableCommand {
         shouldDisplay: false
     )
 
-    @Argument(help: "Supported values: amp, claude, codex, copilot, cursor, droid, gemini, kimi, opencode, pi, grok, agy, hermes, small-harness")
+    @Argument(help: .init("Supported values: \(AgentBootstrapTool.builtinCases.map(\.id).joined(separator: ", ")), or the id of an agent manifest"))
     var tool: String
 
     @Argument(parsing: .captureForPassthrough, help: "Arguments forwarded to the real tool.")
     var arguments: [String] = []
 
     mutating func run() throws {
-        guard let tool = AgentBootstrapTool(rawValue: tool) else {
+        guard let tool = AgentBootstrapTool(id: tool) else {
             throw ValidationError("Unsupported launch tool: \(tool)")
         }
         try AgentToolLauncher(tool: tool, arguments: arguments, environment: ProcessInfo.processInfo.environment).run()

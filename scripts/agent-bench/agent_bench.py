@@ -27,7 +27,7 @@ from collections import Counter
 from typing import Any
 
 
-SUPPORTED_AGENTS = ("agy", "amp", "claude", "codex", "copilot", "cursor", "droid", "gemini", "grok", "hermes", "kimi", "kimi-code", "omp", "opencode", "pi", "small-harness", "vibe")
+SUPPORTED_AGENTS = ("agy", "amp", "claude", "codex", "copilot", "cursor", "devin", "droid", "gemini", "generic-canonical", "grok", "hermes", "kilo", "kimi", "kimi-code", "omp", "opencode", "pi", "small-harness", "vibe")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BENCH_ROOT = pathlib.Path(__file__).resolve().parent
 DEFAULT_RUNS_DIR = REPO_ROOT / ".agent-bench-runs"
@@ -53,6 +53,7 @@ ROUTING_ENV_KEYS = {
     "ZENTTY_KIMI_PID",
     "ZENTTY_GROK_PID",
     "ZENTTY_AGY_PID",
+    "ZENTTY_DEVIN_PID",
     "ZENTTY_SMALL_HARNESS_PID",
     "CODEX_HOME",
     "COPILOT_HOME",
@@ -65,6 +66,13 @@ ROUTING_ENV_KEYS = {
     "OPENCODE_CONFIG",
     "OPENCODE_CONFIG_DIR",
     "ZENTTY_OPENCODE_BASE_CONFIG_DIR",
+    "KILO_CONFIG",
+    "KILO_CONFIG_DIR",
+    "KILO_TUI_CONFIG",
+    "ZENTTY_KILO_BASE_CONFIG_DIR",
+    "ZENTTY_AGENT_CANONICAL_NAME",
+    "ZENTTY_AGENT_MANIFEST_DIRS",
+    "BENCH_AGENT_EVENT_COMMAND",
     "HOME",
 }
 SMALL_HARNESS_HOOK_ENV_VARS = [
@@ -110,6 +118,7 @@ class ScenarioExpectation:
     forbidden_events: list[str] = dataclasses.field(default_factory=list)
     forbidden_terminal_phases: list[str] = dataclasses.field(default_factory=list)
     expected_task_progress: dict[str, int] | None = None
+    expected_task_items: list[dict[str, str]] | None = None
     session_identity: SessionIdentityExpectation | None = None
     synthetic: bool = False
     fixture: str | None = None
@@ -147,6 +156,7 @@ class AgentProfile:
     launch_args_by_scenario: dict[str, list[str]]
     expectations: dict[str, ScenarioExpectation]
     input_by_scenario: dict[str, list[dict[str, Any]]] = dataclasses.field(default_factory=dict)
+    environment_by_scenario: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
     repeat_by_scenario: dict[str, int] = dataclasses.field(default_factory=dict)
     skip_patterns: list[str] = dataclasses.field(default_factory=list)
     tool: str = ""
@@ -206,6 +216,7 @@ class ScenarioResult:
     terminal_phase_sequence: list[str] = dataclasses.field(default_factory=list)
     terminal_observations: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     task_observations: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    task_item_observations: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     subagent_observations: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     session_identity_observations: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     timeline: list[dict[str, Any]] = dataclasses.field(default_factory=list)
@@ -312,7 +323,12 @@ def validate_scenario(
     records: list[TraceRecord],
     agent_tool: str | None = None,
 ) -> ScenarioResult:
-    observed = [record.event_name for record in records if record.agent == agent and record.scenario == expectation.name]
+    observed = [
+        name
+        for record in records
+        if record.agent == agent and record.scenario == expectation.name
+        for name in hook_record_event_names(record)
+    ]
     observed_values = [event for event in observed if event]
     observed_counts = Counter(observed_values)
     forbidden = [event for event in expectation.forbidden_events if observed_counts[event] > 0]
@@ -329,8 +345,12 @@ def validate_scenario(
 
     missing: list[str] = []
     for event in expectation.required_events:
-        if observed_counts[event] > 0:
-            observed_counts[event] -= 1
+        satisfied = next(
+            (name for name in required_event_alternatives(event) if observed_counts[name] > 0),
+            None,
+        )
+        if satisfied is not None:
+            observed_counts[satisfied] -= 1
         else:
             missing.append(event)
     observed_bootstrap_arguments = [
@@ -364,6 +384,28 @@ def validate_scenario(
         result_kind=result_kind,
         session_identity_observations=session_observations,
     )
+
+
+def required_event_alternatives(event: str) -> list[str]:
+    """A required event may name alternatives joined by `|` — either in the
+    tool suffix or as whole names (`PreToolUse:run_subagent|PreToolUse:sidekick`)
+    — and is satisfied when any single alternative was observed."""
+    return [alternative.strip() for alternative in event.split("|")]
+
+
+def hook_record_event_names(record: TraceRecord) -> list[str | None]:
+    """Event names a hook record satisfies. Besides the raw event name, tool
+    events also satisfy the tool-qualified form `EventName:tool_name` — used by
+    agents like Devin that express subagent lifecycle through the
+    `run_subagent`/`sidekick` tools rather than dedicated Subagent* hooks."""
+    if not record.event_name:
+        return [None]
+    names = [record.event_name]
+    payload = parse_json_object(record.standard_input)
+    tool_name = first_string(payload, ["tool_name", "toolName"])
+    if tool_name:
+        names.append(f"{record.event_name}:{tool_name}")
+    return names
 
 
 def bootstrap_arguments(record: TraceRecord) -> list[str]:
@@ -502,6 +544,13 @@ def session_id_matches_pattern(session_id: str, pattern: str) -> bool:
         return re.fullmatch(r"T-[A-Za-z0-9_-]+", session_id) is not None
     if pattern == "opencode":
         return re.fullmatch(r"ses_[A-Za-z0-9]+", session_id) is not None
+    if pattern == "devin":
+        # Devin session ids are human-readable word slugs (`thorn-angora`).
+        return re.fullmatch(r"[a-z0-9][a-z0-9-]*", session_id) is not None
+    if pattern.startswith("regex:"):
+        # Manifest agents declare their own session id shape, e.g.
+        # "regex:^ses_[A-Za-z0-9]+$" for kilo.
+        return re.fullmatch(pattern[len("regex:"):], session_id) is not None
     return False
 
 
@@ -608,6 +657,12 @@ def classify_completed_result(
         result.detail = "required TodoWrite task progress was not captured"
         result.result_kind = "missing-task-progress"
         return result
+    if expectation.expected_task_items and not expected_task_items_observed(expectation, task_observations):
+        result.passed = False
+        result.status = "fail"
+        result.detail = "required task items were not captured"
+        result.result_kind = "missing-task-items"
+        return result
     subagent_failure = subagent_contract_failure(agent, scenario, expectation, records)
     if subagent_failure:
         result.passed = False
@@ -696,6 +751,14 @@ def classify_timeout_result(
             partial.status = "fail"
             partial.detail = "required TodoWrite task progress was not captured"
             partial.result_kind = "missing-task-progress"
+        elif expectation.expected_task_items and not expected_task_items_observed(
+            expectation,
+            task_observations_for_records(agent, scenario, records),
+        ):
+            partial.passed = False
+            partial.status = "fail"
+            partial.detail = "required task items were not captured"
+            partial.result_kind = "missing-task-items"
         elif subagent_failure := subagent_contract_failure(agent, scenario, expectation, records):
             partial.passed = False
             partial.status = "fail"
@@ -996,9 +1059,151 @@ def expected_task_progress_observed(
     )
 
 
+TASK_TITLE_KEYS = ["content", "title", "subject", "text", "description", "step"]
+TASK_STATUS_KEYS = ["status", "state"]
+TASK_LIST_KEYS = ["todos", "plan", "items", "tasks"]
+TASK_LIFECYCLE_EVENTS = {"taskcreated", "taskcompleted", "taskupdated"}
+
+
+def normalize_task_status(status: str | None) -> str:
+    text = (status or "").strip().lower()
+    if text in {"completed", "complete", "done", "finished"}:
+        return "done"
+    if text in {"in_progress", "in-progress", "inprogress", "active", "doing", "running"}:
+        return "in_progress"
+    return "pending"
+
+
+def is_task_tool_name(tool_name: str) -> bool:
+    lowered = tool_name.strip().lower()
+    if not lowered:
+        return False
+    if "todo" in lowered or "writetodos" in lowered:
+        return True
+    squashed = re.sub(r"[^a-z]", "", lowered)
+    return squashed in {
+        "plan",
+        "updateplan",
+        "task",
+        "taskadd",
+        "taskcreate",
+        "taskupdate",
+        "taskcomplete",
+        "taskcompleted",
+        "tasklist",
+    }
+
+
+def task_items_from_entries(entries: Any) -> list[dict[str, str]] | None:
+    if not isinstance(entries, list):
+        return None
+    items: list[dict[str, str]] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            title = first_string(entry, TASK_TITLE_KEYS)
+            if not title:
+                continue
+            items.append({"title": title, "status": first_string(entry, TASK_STATUS_KEYS) or "pending"})
+        elif isinstance(entry, str) and entry.strip():
+            items.append({"title": entry.strip(), "status": "pending"})
+    return items or None
+
+
+def task_items_done_total(items: list[dict[str, str]]) -> tuple[int, int]:
+    return (sum(1 for item in items if normalize_task_status(item.get("status")) == "done"), len(items))
+
+
+def task_item_from_mapping(mapping: dict[str, Any]) -> dict[str, str] | None:
+    """Single-item tool_input shapes (Claude TaskCreate/TaskUpdate style):
+    {"subject": ..., "status": ...}."""
+    title = first_string(mapping, TASK_TITLE_KEYS)
+    if not title:
+        return None
+    return {"title": title, "status": first_string(mapping, TASK_STATUS_KEYS) or "pending"}
+
+
+def task_items_from_tool_input(tool_input: dict[str, Any] | None) -> list[dict[str, str]] | None:
+    if not isinstance(tool_input, dict):
+        return None
+    for key in TASK_LIST_KEYS:
+        items = task_items_from_entries(tool_input.get(key))
+        if items:
+            return items
+    todos = tool_input.get("todos")
+    if isinstance(todos, str):
+        return todo_items_from_text(todos)
+    return None
+
+
+def todo_items_from_text(text: str) -> list[dict[str, str]] | None:
+    items: list[dict[str, str]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = re.match(r"^(?:[-*•]\s*)?(?:\d+[.)]\s*)?\[(?P<mark>[^\]]*)\]\s*(?P<title>.+)$", line)
+        if not match:
+            continue
+        mark = match.group("mark").strip().lower()
+        status = "done" if mark in {"x", "completed", "complete", "done"} else ("in_progress" if mark in {"in_progress", "in-progress"} else "pending")
+        items.append({"title": match.group("title").strip(), "status": status})
+    return items or None
+
+
+def expected_task_items_observed(
+    expectation: ScenarioExpectation,
+    observations: list[dict[str, Any]],
+) -> bool:
+    """Every expected item must have been observed with its expected status.
+    Titles match case-insensitively by substring containment (agents
+    paraphrase slightly); latest observation wins per title."""
+    expected = expectation.expected_task_items
+    if not expected:
+        return True
+    latest_status_by_title: list[tuple[str, str]] = []
+    for observation in observations:
+        for item in observation.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "")
+            if not title:
+                continue
+            latest_status_by_title.append((title, normalize_task_status(str(item.get("status") or ""))))
+    for wanted in expected:
+        needle = wanted["title"].lower()
+        wanted_status = normalize_task_status(wanted["status"])
+        latest: str | None = None
+        for title, status in latest_status_by_title:
+            if needle in title.lower():
+                latest = status
+        if latest != wanted_status:
+            return False
+    return True
+
+
 def task_observations_for_records(agent: str, scenario: str, records: list[TraceRecord]) -> list[dict[str, Any]]:
     observations: list[dict[str, Any]] = []
     cursor_updates_by_session: dict[str, list[dict[str, Any]]] = {}
+    # Single-item task hooks (Claude TaskCreated/TaskCompleted events,
+    # TaskCreate/TaskUpdate tool calls) are aggregated per session so an
+    # item-level assertion sees the whole list: latest status per task id
+    # wins, insertion order is preserved.
+    task_items_by_session: dict[str, dict[str, dict[str, str]]] = {}
+
+    def aggregate_task_item(session_id: str, task_key: str, item: dict[str, str]) -> list[dict[str, str]]:
+        bucket = task_items_by_session.setdefault(session_id, {})
+        # Join items that name the same task under different keys — e.g. a
+        # TaskCreated hook keys by task_id while the TaskCreate tool call only
+        # carries the subject.
+        title = (item.get("title") or "").lower()
+        if title:
+            for existing_key, existing in bucket.items():
+                if existing_key != task_key and (existing.get("title") or "").lower() == title:
+                    task_key = existing_key
+                    break
+        bucket[task_key] = item
+        return [dict(entry) for entry in bucket.values()]
+
     for record in records:
         if record.agent != agent or record.scenario != scenario or record.kind != "hook":
             continue
@@ -1009,21 +1214,65 @@ def task_observations_for_records(agent: str, scenario: str, records: list[Trace
                 total = progress.get("total")
                 tool = progress.get("tool")
                 source = progress.get("source")
-                if isinstance(done, int) and isinstance(total, int) and total > 0:
-                    observations.append(
-                        {
-                            "event": record.event_name or "",
-                            "tool": tool if isinstance(tool, str) and tool else "TodoWrite",
-                            "done": done,
-                            "total": total,
-                            "source": source if isinstance(source, str) and source else "trace_extra",
-                        }
-                    )
+                items = task_items_from_entries(progress.get("items"))
+                if items and not (isinstance(done, int) and isinstance(total, int) and total > 0):
+                    done, total = task_items_done_total(items)
+                if (isinstance(done, int) and isinstance(total, int) and total > 0) or items:
+                    observation: dict[str, Any] = {
+                        "event": record.event_name or "",
+                        "tool": tool if isinstance(tool, str) and tool else "TodoWrite",
+                        "raw_tool_name": tool if isinstance(tool, str) and tool else "TodoWrite",
+                        "source": source if isinstance(source, str) and source else "trace_extra",
+                    }
+                    if isinstance(done, int) and isinstance(total, int):
+                        observation["done"] = done
+                        observation["total"] = total
+                    if items:
+                        observation["items"] = items
+                    observations.append(observation)
                     continue
         payload = parse_json_object(record.standard_input)
+        session_id = first_string(payload, ["session_id", "sessionId", "conversation_id", "conversationId"]) or "__default__"
 
-        # Case 1: Raw PreToolUse / tool call with TodoWrite (traditional path, now grok-flexible)
-        # Support top-level and nested (e.g. grok may use tool_use.name / tool_use.input or input.*)
+        # Case 0: single-item task lifecycle hooks (Claude TaskCreated /
+        # TaskCompleted carry task_subject + task_id, no tool_input list).
+        hook_event = re.sub(
+            r"[^a-z]",
+            "",
+            str(record.event_name or first_string(payload, ["hook_event_name", "hookEventName"]) or "").lower(),
+        )
+        if hook_event in TASK_LIFECYCLE_EVENTS:
+            title = first_string(payload, ["task_subject", "taskSubject", "subject", "title", "content", "text", "description"])
+            if hook_event == "taskcompleted":
+                status = "done"
+            elif hook_event == "taskupdated":
+                status = first_string(payload, ["status", "state"]) or "pending"
+            else:
+                status = "pending"
+            task_key = (
+                first_string(payload, ["task_id", "taskId", "id"])
+                or title
+                or f"task-{len(task_items_by_session.get(session_id, {}))}"
+            )
+            items = aggregate_task_item(session_id, task_key, {"title": title or task_key, "status": status})
+            raw_tool_name = first_string(payload, ["tool_name", "toolName", "tool"]) or record.event_name or "TaskHook"
+            done, total = task_items_done_total(items)
+            observations.append(
+                {
+                    "event": record.event_name or "",
+                    "tool": raw_tool_name,
+                    "raw_tool_name": raw_tool_name,
+                    "done": done,
+                    "total": total,
+                    "items": items,
+                    "source": "task_hook",
+                }
+            )
+            continue
+
+        # Case 1: Raw PreToolUse / tool call with a task tool (TodoWrite,
+        # update_plan, write_todos, TaskCreate/TaskUpdate, ...). Supports
+        # top-level and nested payloads (tool_use.name / tool_use.input ...).
         tool_name = first_string(payload, ["tool_name", "toolName", "tool"])
         if not tool_name:
             for nest_key in ("tool_use", "toolUse", "tool_use_input", "input"):
@@ -1032,58 +1281,115 @@ def task_observations_for_records(agent: str, scenario: str, records: list[Trace
                     tool_name = first_string(nested, ["name", "tool_name", "toolName", "tool"])
                     if tool_name:
                         break
-        if tool_name:
-            ln = tool_name.lower()
-            if any(x in ln for x in ("todowrite", "todo_write", "writetodos", "todo")):
-                tool_input = first_object(payload, ["tool_input", "toolInput", "input"])
-                if not tool_input:
-                    for nest_key in ("tool_use", "toolUse", "tool_use_input"):
-                        nested = payload.get(nest_key)
-                        if isinstance(nested, dict):
-                            tool_input = first_object(nested, ["input", "tool_input", "toolInput"]) or nested
-                            if tool_input:
-                                break
-                progress = None
-                if agent == "cursor" and isinstance(tool_input, dict) and isinstance(tool_input.get("todos"), list):
-                    session_id = first_string(payload, ["conversation_id", "conversationId", "session_id", "sessionId"]) or "__default__"
-                    cursor_updates_by_session.setdefault(session_id, []).append(
-                        {
-                            "merge": bool(tool_input.get("merge", False)),
-                            "todos": tool_input.get("todos", []),
-                            "tool_input": tool_input,
-                        }
-                    )
-                    progress = cursor_progress_from_updates(cursor_updates_by_session[session_id])
-                if progress is None:
-                    progress = todo_progress(tool_input)
+        if tool_name and is_task_tool_name(tool_name):
+            tool_input = first_object(payload, ["tool_input", "toolInput", "input"])
+            if not tool_input:
+                for nest_key in ("tool_use", "toolUse", "tool_use_input"):
+                    nested = payload.get(nest_key)
+                    if isinstance(nested, dict):
+                        tool_input = first_object(nested, ["input", "tool_input", "toolInput"]) or nested
+                        if tool_input:
+                            break
+            items = task_items_from_tool_input(tool_input)
+            progress = None
+            if agent == "cursor" and isinstance(tool_input, dict) and isinstance(tool_input.get("todos"), list):
+                cursor_updates_by_session.setdefault(session_id, []).append(
+                    {
+                        "merge": bool(tool_input.get("merge", False)),
+                        "todos": tool_input.get("todos", []),
+                        "tool_input": tool_input,
+                    }
+                )
+                progress = cursor_progress_from_updates(cursor_updates_by_session[session_id])
+                items = cursor_items_from_updates(cursor_updates_by_session[session_id]) or items
+            if items is None and isinstance(tool_input, dict):
+                single = task_item_from_mapping(tool_input)
+                task_key = first_string(tool_input, ["task_id", "taskId", "id"])
+                if single is None and task_key:
+                    # TaskUpdate-style call that only flips a status on an
+                    # already-known task id.
+                    existing = task_items_by_session.get(session_id, {}).get(task_key)
+                    new_status = first_string(tool_input, TASK_STATUS_KEYS)
+                    if existing and new_status:
+                        single = {"title": existing["title"], "status": new_status}
+                if single is not None:
+                    items = aggregate_task_item(session_id, task_key or single["title"], single)
+            if progress is None:
+                progress = todo_progress(tool_input)
+            if items is None or progress is None:
+                # Some harnesses (Vibe) report the todo list in the tool
+                # *output* rather than the input.
+                tool_output = first_object(
+                    payload,
+                    ["tool_output", "toolOutput", "tool_response", "toolResponse", "output", "result"],
+                )
+                if isinstance(tool_output, dict):
+                    items = items or task_items_from_tool_input(tool_output)
+                    if items is None:
+                        # Claude PostToolUse(TaskCreate/TaskUpdate) responses
+                        # carry the mutated task object itself, nested under
+                        # "task" or at top level.
+                        task_object = tool_output.get("task")
+                        if not isinstance(task_object, dict):
+                            task_object = tool_output
+                        single_output = task_item_from_mapping(task_object)
+                        if single_output is not None:
+                            out_key = (
+                                first_string(task_object, ["task_id", "taskId", "id"])
+                                or first_string(tool_input if isinstance(tool_input, dict) else {}, ["task_id", "taskId", "id"])
+                                or single_output["title"]
+                            )
+                            items = aggregate_task_item(session_id, out_key, single_output)
+                    if progress is None:
+                        progress = todo_progress(tool_output)
+            if progress is None and items:
+                progress = task_items_done_total(items)
+            if progress or items:
+                observation = {
+                    "event": record.event_name or "",
+                    "tool": tool_name,
+                    "raw_tool_name": tool_name,
+                    "source": "raw_tool_call",
+                }
                 if progress:
-                    observations.append(
-                        {
-                            "event": record.event_name or "",
-                            "tool": tool_name,
-                            "done": progress[0],
-                            "total": progress[1],
-                            "source": "raw_tool_call",
-                        }
-                    )
-                continue
+                    observation["done"] = progress[0]
+                    observation["total"] = progress[1]
+                if items:
+                    observation["items"] = items
+                observations.append(observation)
+            continue
 
-        # Case 2: Canonical task.progress emitted by smart hook scripts (Grok, future agents)
-        if record.event_name == "task.progress" or payload.get("event") == "task.progress":
-            progress = payload.get("progress") or payload
-            if isinstance(progress, dict):
-                done = progress.get("done")
-                total = progress.get("total")
-                if isinstance(done, int) and isinstance(total, int) and total > 0:
-                    observations.append(
-                        {
-                            "event": "task.progress",
-                            "tool": "TodoWrite",
-                            "done": done,
-                            "total": total,
-                            "source": "canonical",
-                        }
-                    )
+        # Case 2: Canonical task.progress emitted by smart hook scripts
+        # (Grok, future agents), or any hook payload carrying a `progress`
+        # object — e.g. small-harness `PlanUpdated` reports
+        # {"progress": {"done": n, "total": m, "items": [...]}}.
+        progress_value = payload.get("progress")
+        if record.event_name == "task.progress" or payload.get("event") == "task.progress" or isinstance(progress_value, dict):
+            progress = progress_value if isinstance(progress_value, dict) else payload
+            done = progress.get("done")
+            total = progress.get("total")
+            items = task_items_from_entries(progress.get("items")) or task_items_from_tool_input(progress) or task_items_from_tool_input(payload)
+            if items and not (isinstance(done, int) and isinstance(total, int) and total > 0):
+                done, total = task_items_done_total(items)
+            if (isinstance(done, int) and isinstance(total, int) and total > 0) or items:
+                event_label = record.event_name or str(payload.get("event") or payload.get("hook_event_name") or "task.progress")
+                raw_tool_name = (
+                    first_string(payload, ["tool_name", "toolName", "tool"])
+                    or first_string(progress, ["tool"])
+                    or ("TodoWrite" if event_label == "task.progress" else event_label)
+                )
+                observation = {
+                    "event": event_label,
+                    "tool": raw_tool_name,
+                    "raw_tool_name": raw_tool_name,
+                    "source": "canonical",
+                }
+                if isinstance(done, int) and isinstance(total, int):
+                    observation["done"] = done
+                    observation["total"] = total
+                if items:
+                    observation["items"] = items
+                observations.append(observation)
     return observations
 
 
@@ -1100,20 +1406,50 @@ def subagent_trace_extra(agent: str | None, event_name: str | None, stdin_payloa
     payload = parse_json_object(stdin_payload)
     if lowered not in SUBAGENT_START_EVENTS | SUBAGENT_STOP_EVENTS:
         payload_event = str(first_string(payload, ["hook_event_name", "hookEventName"]) or "").lower()
-        if payload_event not in SUBAGENT_START_EVENTS | SUBAGENT_STOP_EVENTS:
+        if payload_event in SUBAGENT_START_EVENTS | SUBAGENT_STOP_EVENTS:
+            lowered = payload_event
+        elif agent == "devin" and payload_event in ("pretooluse", "posttooluse") and payload.get("tool_name") in ("run_subagent", "sidekick"):
+            # Devin has no Subagent* lifecycle events; the run_subagent /
+            # sidekick tool call IS the contract. PreToolUse starts the
+            # subagent (input carries title/profile/is_background, or
+            # message/block for sidekick); PostToolUse ends a foreground run
+            # or hands a background run off with `agent_id=<id>` embedded in
+            # the output text.
+            lowered = "subagentstart" if payload_event == "pretooluse" else "subagentstop"
+        else:
             return None
-        lowered = payload_event
     transcript_path = first_string(payload, ["agent_transcript_path", "agentTranscriptPath"])
     resolved = resolve_subagent_model(agent, transcript_path, payload)
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    agent_id = first_string(payload, ["agent_id", "agentId", "turn_id", "turnId"])
+    run_agent_id: str | None = None
+    if agent == "devin":
+        # tool_use_id (`run_subagent_N`) is the stable key across the
+        # PreToolUse/PostToolUse pair; the runtime `agent_id` only exists in
+        # the PostToolUse output text.
+        agent_id = agent_id or first_string(payload, ["tool_use_id", "toolUseId"])
+        response = payload.get("tool_response") if isinstance(payload.get("tool_response"), dict) else {}
+        match = re.search(r"agent_id=([A-Za-z0-9_-]+)", str(response.get("output") or ""))
+        run_agent_id = match.group(1) if match else None
+    agent_type = first_string(payload, ["agent_type", "agentType", "subagent_type", "subagentType", "agent_role", "agentRole"]) or first_string(
+        tool_input, ["profile", "agent_type", "agentType"]
+    )
+    nickname = resolved.get("nickname") or first_string(tool_input, ["title"])
+    if agent == "devin" and payload.get("tool_name") == "sidekick":
+        # sidekick carries no profile/title — exactly one per session.
+        agent_type = agent_type or "sidekick"
+        nickname = nickname or "Sidekick"
     observation: dict[str, Any] = {
         "event": "start" if lowered in SUBAGENT_START_EVENTS else "stop",
-        "agent_type": first_string(payload, ["agent_type", "agentType", "subagent_type", "subagentType", "agent_role", "agentRole"]),
-        "agent_id": first_string(payload, ["agent_id", "agentId", "turn_id", "turnId"]),
+        "agent_type": agent_type,
+        "agent_id": agent_id,
         "transcript_path_present": bool(transcript_path),
         "transcript_exists": bool(transcript_path) and pathlib.Path(transcript_path).exists(),
         "model": resolved.get("model"),
-        "nickname": resolved.get("nickname"),
+        "nickname": nickname,
     }
+    if run_agent_id:
+        observation["run_agent_id"] = run_agent_id
     return {"subagent": observation}
 
 
@@ -1228,9 +1564,11 @@ def event_order_violation_detail(agent: str, scenario: str, expectation: Scenari
     """None when every `event_order` pair holds; otherwise which pair broke
     and the observed hook sequence, so the report explains the failure."""
     observed = [
-        record.event_name
+        name
         for record in records
-        if record.kind == "hook" and record.agent == agent and record.scenario == scenario and record.event_name
+        if record.kind == "hook" and record.agent == agent and record.scenario == scenario
+        for name in hook_record_event_names(record)
+        if name
     ]
     for pair in expectation.event_order:
         if len(pair) != 2:
@@ -1343,23 +1681,31 @@ def cursor_transcript_task_progress(payload: dict[str, Any], attempts: int = 5) 
                 if not isinstance(record, dict):
                     continue
                 updates.extend(cursor_todo_updates_in_object(record))
+            items = cursor_items_from_updates(updates)
             progress = cursor_progress_from_updates(updates)
             if progress:
-                return {
+                result: dict[str, Any] = {
                     "tool": "TodoWrite",
                     "done": progress[0],
                     "total": progress[1],
                     "source": "cursor_transcript",
                 }
+                if items:
+                    result["items"] = items
+                return result
             for record_update in reversed(updates):
                 progress = todo_progress(record_update.get("tool_input"))
                 if progress:
-                    return {
+                    result = {
                         "tool": "TodoWrite",
                         "done": progress[0],
                         "total": progress[1],
                         "source": "cursor_transcript",
                     }
+                    update_items = items or task_items_from_tool_input(record_update.get("tool_input"))
+                    if update_items:
+                        result["items"] = update_items
+                    return result
         if attempt < attempt_count - 1:
             time.sleep(0.05)
     return None
@@ -1380,6 +1726,25 @@ def cursor_progress_from_updates(updates: list[dict[str, Any]]) -> tuple[int, in
     if not todos:
         return None
     return (sum(1 for status in todos.values() if todo_status_is_complete(status)), len(todos))
+
+
+def cursor_items_from_updates(updates: list[dict[str, Any]]) -> list[dict[str, str]] | None:
+    """Same merge semantics as cursor_progress_from_updates, but keeps the
+    per-item title/status pairs for item-level assertions and reporting."""
+    todos: dict[str, dict[str, str]] = {}
+    for update in updates:
+        if not update.get("merge", False):
+            todos = {}
+        for todo in update.get("todos", []):
+            if not isinstance(todo, dict):
+                continue
+            key = first_string(todo, ["id", "content", "text", "title"])
+            if key:
+                todos[key] = {
+                    "title": first_string(todo, ["content", "text", "title", "subject", "description"]) or key,
+                    "status": first_string(todo, ["status", "state"]) or "pending",
+                }
+    return list(todos.values()) or None
 
 
 def cursor_todo_updates_in_object(value: dict[str, Any], depth: int = 0) -> list[dict[str, Any]]:
@@ -1480,6 +1845,7 @@ class CaptureServer:
         scenario: str,
         resources_dir: pathlib.Path | None = None,
         run_dir: pathlib.Path | None = None,
+        manifests: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.socket_path = socket_path
         self.recorder = recorder
@@ -1487,6 +1853,7 @@ class CaptureServer:
         self.scenario = scenario
         self.resources_dir = resources_dir
         self.run_dir = run_dir or socket_path.parent
+        self.manifests = manifests or {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._active = 0
@@ -1600,6 +1967,7 @@ class CaptureServer:
             scenario=self.scenario,
             run_dir=self.run_dir,
             resources_dir=self.resources_dir,
+            manifests=self.manifests,
         ).plan(request)
         arguments = request.get("arguments") if isinstance(request.get("arguments"), list) else []
         self.recorder.append(
@@ -1660,7 +2028,12 @@ class CaptureServer:
         subcommand = request.get("subcommand")
         environment = request.get("environment") if isinstance(request.get("environment"), dict) else {}
         hook = infer_hook_event(subcommand, [str(arg) for arg in args], stdin_payload if isinstance(stdin_payload, str) else None)
-        agent = agent_from_adapter(hook.adapter, environment, stdin_payload if isinstance(stdin_payload, str) else None)
+        agent = agent_from_adapter(
+            hook.adapter,
+            environment,
+            stdin_payload if isinstance(stdin_payload, str) else None,
+            manifests=self.manifests,
+        )
         if current_profile := self._current_profile_for_tool(agent):
             agent = current_profile.name
         extra = cursor_trace_extra(agent, stdin_payload if isinstance(stdin_payload, str) else None)
@@ -1690,11 +2063,13 @@ class LaunchPlanner:
         scenario: str,
         run_dir: pathlib.Path,
         resources_dir: pathlib.Path | None,
+        manifests: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.profile = profile
         self.scenario = scenario
         self.run_dir = run_dir
         self.resources_dir = resources_dir
+        self.manifests = manifests
 
     def plan(self, request: dict[str, Any]) -> dict[str, Any]:
         environment = request.get("environment") if isinstance(request.get("environment"), dict) else {}
@@ -1711,8 +2086,100 @@ class LaunchPlanner:
                 env["ZENTTY_KIMI_VARIANT"] = self.profile.kimi_variant
             return self._launch_plan("/usr/bin/true", [], env)
         method_name = f"_plan_{self.profile.tool.replace('-', '_')}"
-        method = getattr(self, method_name, self._direct_plan)
-        return method(executable, arguments, environment, cli_path)
+        method = getattr(self, method_name, None)
+        if method is not None:
+            return method(executable, arguments, environment, cli_path)
+        manifest = self._manifest_for_tool(environment)
+        if manifest is not None:
+            return self._plan_manifest(manifest, executable, arguments, environment, cli_path)
+        return self._direct_plan(executable, arguments, environment, cli_path)
+
+    def _manifest_for_tool(self, environment: dict[str, Any]) -> dict[str, Any] | None:
+        manifests = self.manifests
+        if manifests is None:
+            manifests = load_agent_manifests(
+                self.resources_dir,
+                manifest_dirs_from_environment(environment),
+            )
+        return manifests.get(self.profile.tool)
+
+    def _plan_manifest(
+        self,
+        manifest: dict[str, Any],
+        executable: str,
+        arguments: list[str],
+        environment: dict[str, Any],
+        cli_path: str,
+    ) -> dict[str, Any]:
+        """Mirror AgentLaunchBootstrap's `.manifest` branch: the launch plan is
+        driven by the manifest's family rather than a hand-written per-tool
+        method."""
+        tool_id = str(manifest.get("id") or self.profile.tool)
+        display_name = str(manifest.get("displayName") or tool_id)
+        family = manifest.get("family")
+        if family == "opencode-plugin":
+            options = manifest.get("opencodePlugin")
+            options = options if isinstance(options, dict) else {}
+            return self._plan_opencode_family(
+                tool_id=tool_id,
+                display_name=display_name,
+                env_prefix=str(options.get("envPrefix") or tool_id.upper().replace("-", "_")),
+                config_dir_name=str(options.get("configDirName") or tool_id),
+                executable=executable,
+                arguments=arguments,
+                environment=environment,
+                cli_path=cli_path,
+            )
+        if family == "canonical":
+            return self._plan_canonical_manifest(
+                manifest,
+                tool_id,
+                display_name,
+                executable,
+                arguments,
+                environment,
+                cli_path,
+            )
+        return self._direct_plan(executable, arguments, environment, cli_path)
+
+    def _plan_canonical_manifest(
+        self,
+        manifest: dict[str, Any],
+        tool_id: str,
+        display_name: str,
+        executable: str,
+        arguments: list[str],
+        environment: dict[str, Any],
+        cli_path: str,
+    ) -> dict[str, Any]:
+        # Mirror canonicalManifestPlan: without a CLI binary there is nothing
+        # to expand {cliBin} against and no prelaunch event to send, so the
+        # plan degrades to a direct exec.
+        if not cli_path:
+            return self._direct_plan(executable, arguments, environment, cli_path)
+        canonical = manifest.get("canonical")
+        canonical = canonical if isinstance(canonical, dict) else {}
+        set_env = {
+            "ZENTTY_AGENT_TOOL": tool_id,
+            "ZENTTY_AGENT_CANONICAL_NAME": display_name,
+        }
+        env_overrides = canonical.get("env")
+        if isinstance(env_overrides, dict):
+            for key, value in env_overrides.items():
+                set_env[str(key)] = str(value).replace("{cliBin}", cli_path)
+        prepend = canonical.get("prependArguments")
+        planned = [str(arg).replace("{cliBin}", cli_path) for arg in (prepend if isinstance(prepend, list) else [])] + arguments
+        session_start = compact_json({
+            "version": 1,
+            "event": "session.start",
+            "agent": {"name": display_name, "pid": "__ZENTTY_SELF_PID__"},
+        })
+        return self._launch_plan(
+            executable,
+            planned,
+            set_env,
+            prelaunch=[{"subcommand": "agent-event", "arguments": [], "standardInput": session_start}],
+        )
 
     def _direct_plan(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
         return self._launch_plan(executable, arguments, {"ZENTTY_AGENT_TOOL": self.profile.tool})
@@ -1950,6 +2417,63 @@ class LaunchPlanner:
         write_json(config_dir / "hooks.json", hooks)
         return self._launch_plan(executable, arguments, {"ZENTTY_AGENT_TOOL": "cursor", "CURSOR_CONFIG_DIR": str(config_dir)})
 
+    def _plan_devin(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
+        """Mirror of AgentLaunchBootstrap.devinPlan: `--config` replaces the
+        user config, so the overlay is the user's real
+        ~/.config/devin/config.json merged with the Zentty hook groups. A
+        user-supplied --config is consumed and becomes the merge source. A
+        byte-identical config.launch.json snapshot is written beside the
+        overlay and the overlay/source paths are exported so hook events can
+        sync in-session settings changes back to the source
+        (DevinConfigWriteBack)."""
+        command = f'"{shell_escape_double_quoted(cli_path)}" ipc agent-event --adapter=devin'
+        hook_specs = (
+            ("SessionStart", 10), ("SessionEnd", 1), ("UserPromptSubmit", 10),
+            ("PreToolUse", 5), ("PostToolUse", 5), ("PermissionRequest", 10),
+            ("Stop", 10), ("PostCompaction", 10),
+        )
+        hook_group = lambda timeout: {"matcher": "", "hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+
+        forwarded, source_override = _extract_devin_config_override(arguments)
+        if source_override:
+            source = pathlib.Path(source_override).expanduser()
+            if not source.is_absolute():
+                source = pathlib.Path(str(environment.get("PWD") or pathlib.Path.cwd())) / source
+        else:
+            home = pathlib.Path(str(environment.get("HOME") or pathlib.Path.home())).expanduser()
+            source = home / ".config" / "devin" / "config.json"
+
+        config = read_jsonc_object(source)
+        hooks = config.get("hooks") if isinstance(config.get("hooks"), dict) else {}
+        for event, timeout in hook_specs:
+            groups = hooks.get(event) if isinstance(hooks.get(event), list) else []
+            if not any(
+                isinstance(group, dict)
+                and any(
+                    isinstance(hook, dict) and hook.get("type") == "command" and hook.get("command") == command
+                    for hook in group.get("hooks") if isinstance(hook, dict)
+                )
+                for group in groups
+            ):
+                groups.append(hook_group(timeout))
+            hooks[event] = groups
+        config["hooks"] = hooks
+
+        overlay = self._overlay_dir("devin") / "config.json"
+        write_json(overlay, config)
+        # Launch snapshot for the write-back diff — byte-identical to the
+        # overlay, mirroring DevinConfigWriteBack.snapshotFileName.
+        (overlay.parent / "config.launch.json").write_bytes(overlay.read_bytes())
+        return self._launch_plan(
+            executable,
+            ["--config", str(overlay), *forwarded],
+            {
+                "ZENTTY_AGENT_TOOL": "devin",
+                "ZENTTY_DEVIN_CONFIG_OVERLAY": str(overlay),
+                "ZENTTY_DEVIN_CONFIG_SOURCE": str(source),
+            },
+        )
+
     def _plan_droid(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
         home = self._overlay_home("droid", environment, {".factory": {"settings.local.json", "hooks"}})
         command = f'"{shell_escape_double_quoted(cli_path)}" ipc agent-event --adapter=droid'
@@ -2036,8 +2560,37 @@ class LaunchPlanner:
         return probe_kimi_variant(executable) or "legacy"
 
     def _plan_opencode(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
-        overlay = self._overlay_dir("opencode") / "config"
-        source_path = str(environment.get("OPENCODE_CONFIG_DIR") or "").strip()
+        return self._plan_opencode_family(
+            tool_id="opencode",
+            display_name="OpenCode",
+            env_prefix="OPENCODE",
+            config_dir_name="opencode",
+            executable=executable,
+            arguments=arguments,
+            environment=environment,
+            cli_path=cli_path,
+        )
+
+    def _plan_opencode_family(
+        self,
+        tool_id: str,
+        display_name: str,
+        env_prefix: str,
+        config_dir_name: str,
+        executable: str,
+        arguments: list[str],
+        environment: dict[str, Any],
+        cli_path: str,
+    ) -> dict[str, Any]:
+        """Shared plan for every `opencode-plugin` family manifest (opencode,
+        kilo, …). Mirrors AgentLaunchBootstrap.openCodeFamilyPlan: the overlay
+        dir is named by tool id, the shared zentty plugin is dropped into
+        `plugins/`, and the agent's `<PREFIX>_CONFIG_DIR` points at the
+        overlay. The approval scenario forces `permission.bash = "ask"` in the
+        overlay's `<configDirName>.json` so the run blocks on a real
+        permission prompt."""
+        overlay = self._overlay_dir(tool_id) / "config"
+        source_path = str(environment.get(f"{env_prefix}_CONFIG_DIR") or "").strip()
         source = pathlib.Path(source_path) if source_path else None
         if source:
             copy_directory_contents(source, overlay)
@@ -2046,22 +2599,27 @@ class LaunchPlanner:
             plugins = overlay / "plugins"
             plugins.mkdir(parents=True, exist_ok=True)
             shutil.copy2(plugin, plugins / plugin.name)
-        config_file = overlay / "opencode.json"
+        config_file = overlay / f"{config_dir_name}.json"
         if self.scenario == "approval":
             config = read_json_object(config_file)
             permission = config.get("permission") if isinstance(config.get("permission"), dict) else {}
             permission["bash"] = "ask"
             config["permission"] = permission
             write_json(config_file, config)
-        prelaunch = '{"version":1,"event":"session.start","agent":{"name":"OpenCode","pid":"__ZENTTY_SELF_PID__"}}'
+        prelaunch = compact_json({
+            "version": 1,
+            "event": "session.start",
+            "agent": {"name": display_name, "pid": "__ZENTTY_SELF_PID__"},
+        })
         return self._launch_plan(
             executable,
             arguments,
             {
-                "ZENTTY_AGENT_TOOL": "opencode",
-                "OPENCODE_CONFIG": str(config_file),
-                "OPENCODE_CONFIG_DIR": str(overlay),
-                "ZENTTY_OPENCODE_BASE_CONFIG_DIR": str(source or ""),
+                "ZENTTY_AGENT_TOOL": tool_id,
+                "ZENTTY_AGENT_CANONICAL_NAME": display_name,
+                f"{env_prefix}_CONFIG": str(config_file),
+                f"{env_prefix}_CONFIG_DIR": str(overlay),
+                f"ZENTTY_{env_prefix}_BASE_CONFIG_DIR": str(source or ""),
             },
             prelaunch=[{"subcommand": "agent-event", "arguments": [], "standardInput": prelaunch}],
         )
@@ -2421,7 +2979,12 @@ class LaunchPlanner:
         return home
 
 
-def agent_from_adapter(adapter: str | None, environment: dict[str, Any], standard_input: str | None = None) -> str | None:
+def agent_from_adapter(
+    adapter: str | None,
+    environment: dict[str, Any],
+    standard_input: str | None = None,
+    manifests: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
     if adapter == "codex-notify":
         return "codex"
     if adapter in SUPPORTED_AGENTS:
@@ -2442,6 +3005,13 @@ def agent_from_adapter(adapter: str | None, environment: dict[str, Any], standar
             return "grok"
         if normalized in SUPPORTED_AGENTS:
             return normalized
+        # Manifest agents self-report their displayName in the payload; the
+        # fixed forwarded-environment whitelist does not carry
+        # ZENTTY_AGENT_TOOL, so the displayName is the only identity hint.
+        for manifest_id, manifest in (manifests or {}).items():
+            display = str(manifest.get("displayName") or "").strip().lower().replace(" ", "")
+            if display and display == normalized:
+                return manifest_id
     return adapter
 
 
@@ -2468,6 +3038,53 @@ def parse_event_order(profile_name: str, scenario: str, raw: Any) -> list[list[s
     return pairs
 
 
+def parse_expected_task_items(profile_name: str, scenario: str, raw: Any) -> list[dict[str, str]] | None:
+    """Validate the `expected_task_items` expectation shape up front so a typo
+    fails the run before the agent is driven:
+    [{"title": str, "status": str}, ...]."""
+    if raw is None:
+        return None
+    prefix = f"{profile_name} scenario {scenario!r}: expected_task_items"
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{prefix} must be a non-empty list, got {raw!r}")
+    items: list[dict[str, str]] = []
+    for entry in raw:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("title"), str)
+            or not entry["title"].strip()
+            or not isinstance(entry.get("status"), str)
+            or not entry["status"].strip()
+        ):
+            raise ValueError(
+                f"{prefix} entries must be objects with non-empty string "
+                f"'title' and 'status', got {entry!r}"
+            )
+        items.append({"title": entry["title"].strip(), "status": entry["status"].strip()})
+    return items
+
+
+def parse_environment_by_scenario(profile_name: str, raw: Any) -> dict[str, dict[str, str]]:
+    """Validate a profile's `environment_by_scenario` at load time:
+    {"<scenario>": {"VAR": "value"}}."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{profile_name}: environment_by_scenario must be an object, got {raw!r}")
+    parsed: dict[str, dict[str, str]] = {}
+    for scenario, value in raw.items():
+        if not isinstance(scenario, str) or not isinstance(value, dict) or not all(
+            isinstance(key, str) and key.strip() and isinstance(item, str)
+            for key, item in value.items()
+        ):
+            raise ValueError(
+                f"{profile_name}: environment_by_scenario entries must map a scenario name "
+                f"to an object of string values, got {scenario!r}: {value!r}"
+            )
+        parsed[scenario] = dict(value)
+    return parsed
+
+
 def load_profiles(path: pathlib.Path) -> dict[str, AgentProfile]:
     profiles: dict[str, AgentProfile] = {}
     for profile_path in sorted(path.glob("*.json")):
@@ -2492,6 +3109,11 @@ def load_profiles(path: pathlib.Path) -> dict[str, AgentProfile]:
                 expected_task_progress=value.get("expected_task_progress")
                 if isinstance(value.get("expected_task_progress"), dict)
                 else None,
+                expected_task_items=parse_expected_task_items(
+                    profile_path.name,
+                    name,
+                    value.get("expected_task_items"),
+                ),
                 required_bootstrap_arguments=[
                     [str(argument) for argument in arguments]
                     for arguments in value.get("required_bootstrap_arguments", [])
@@ -2514,6 +3136,7 @@ def load_profiles(path: pathlib.Path) -> dict[str, AgentProfile]:
             launch_args_by_scenario={name: list(args) for name, args in raw.get("launch_args_by_scenario", {}).items()},
             expectations=expectations,
             input_by_scenario={name: list(values) for name, values in raw.get("input_by_scenario", {}).items()},
+            environment_by_scenario=parse_environment_by_scenario(profile_path.name, raw.get("environment_by_scenario")),
             repeat_by_scenario={name: int(count) for name, count in raw.get("repeat_by_scenario", {}).items()},
             skip_patterns=list(raw.get("skip_patterns", [])),
             tool=str(raw.get("tool") or raw["name"]),
@@ -2521,6 +3144,96 @@ def load_profiles(path: pathlib.Path) -> dict[str, AgentProfile]:
         )
         profiles[profile.name] = profile
     return profiles
+
+
+def manifest_dirs_from_environment(environment: dict[str, Any]) -> list[pathlib.Path]:
+    raw = str(environment.get("ZENTTY_AGENT_MANIFEST_DIRS") or "").strip()
+    if not raw:
+        return []
+    return [pathlib.Path(entry) for entry in raw.split(os.pathsep) if entry.strip()]
+
+
+def load_agent_manifests(
+    resources_dir: pathlib.Path | None,
+    manifest_dirs: list[pathlib.Path] | tuple[pathlib.Path, ...] = (),
+) -> dict[str, dict[str, Any]]:
+    """Load agent manifests the way AgentManifestRegistry does: bundled
+    `<resources>/agents/*.json` first, then each `ZENTTY_AGENT_MANIFEST_DIRS`
+    entry — later sources win by id. Malformed files are skipped, mirroring
+    the Swift log-and-continue behaviour. The bench intentionally does not
+    read `~/.config/zentty/agents` so runs stay hermetic."""
+    manifests: dict[str, dict[str, Any]] = {}
+    roots: list[pathlib.Path] = []
+    if resources_dir:
+        roots.append(pathlib.Path(resources_dir) / "agents")
+    roots.extend(manifest_dirs)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.glob("*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            manifest_id = raw.get("id") if isinstance(raw, dict) else None
+            if isinstance(manifest_id, str) and manifest_id:
+                manifests[manifest_id] = raw
+    return manifests
+
+
+def manifest_wrapper_script(tool_id: str, binaries: list[str], support_dir: str) -> str:
+    """Byte-for-byte mirror of the script written by
+    AgentManifestWrapperMaterializer.wrapperScript — a test pins the two
+    templates together."""
+    return (
+        "#!/usr/bin/env bash\n"
+        f'export ZENTTY_AGENT_TOOL="{tool_id}"\n'
+        f'export ZENTTY_AGENT_REAL_BINARIES="{":".join(str(binary) for binary in binaries)}"\n'
+        'export ZENTTY_AGENT_WRAPPER_DIR="$(cd "$(dirname "$0")" && pwd)"\n'
+        f'exec "${{ZENTTY_WRAPPER_SUPPORT_DIR:-{support_dir}}}/zentty-agent-wrapper" "$@"\n'
+    )
+
+
+def materialize_manifest_wrappers(
+    manifests: dict[str, dict[str, Any]],
+    root: pathlib.Path,
+    shared_wrapper_path: pathlib.Path,
+) -> dict[str, pathlib.Path]:
+    """Mirror AgentManifestWrapperMaterializer: one thin wrapper per manifest
+    binary under `<root>/<id>/<binary>`. The bench owns the run-dir root, so
+    wrappers live next to the captured traces instead of the app runtime dir."""
+    support_dir = str(shared_wrapper_path.parent)
+    directories: dict[str, pathlib.Path] = {}
+    for manifest in manifests.values():
+        tool_id = manifest.get("id")
+        binaries = manifest.get("binaries")
+        if not isinstance(tool_id, str) or not isinstance(binaries, list) or not binaries:
+            continue
+        directory = root / tool_id
+        directory.mkdir(parents=True, exist_ok=True)
+        for binary in binaries:
+            script_path = directory / str(binary)
+            script_path.write_text(
+                manifest_wrapper_script(tool_id, [str(binary) for binary in binaries], support_dir),
+                encoding="utf-8",
+            )
+            script_path.chmod(0o755)
+        directories[tool_id] = directory
+    return directories
+
+
+def missing_manifest_wrapper(wrapper_dir: pathlib.Path | None, profile: AgentProfile) -> str | None:
+    if wrapper_dir is None or not wrapper_dir.is_dir():
+        return f"no materialized wrapper directory for manifest agent {profile.tool}"
+    candidate_names = list(dict.fromkeys([profile.command] + profile.real_binary_names))
+    candidates = [wrapper_dir / name for name in candidate_names]
+    if not any(path.exists() for path in candidates):
+        names = ", ".join(path.name for path in candidates)
+        return f"materialized wrapper dir {wrapper_dir} is missing a wrapper executable: expected one of {names}"
+    if not any(os.access(path, os.X_OK) for path in candidates):
+        names = ", ".join(path.name for path in candidates)
+        return f"materialized wrapper dir {wrapper_dir} has non-executable wrapper: expected one of {names}"
+    return None
 
 
 class BenchRunner:
@@ -2531,6 +3244,8 @@ class BenchRunner:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.socket_dir = pathlib.Path(tempfile.mkdtemp(prefix="zab-", dir="/tmp"))
         self.recorder = TraceRecorder(self.run_dir)
+        self.manifests: dict[str, dict[str, Any]] = {}
+        self.manifest_wrapper_dirs: dict[str, pathlib.Path] = {}
 
     def run(self) -> int:
         try:
@@ -2551,6 +3266,7 @@ class BenchRunner:
                     scenario=scenario,
                     resources_dir=resources_dir,
                     run_dir=self.run_dir,
+                    manifests=self.manifests,
                 )
                 server.start()
                 try:
@@ -2651,6 +3367,7 @@ class BenchRunner:
     def _run_agent_scenario(self, agent: str, scenario: str, env: dict[str, str]) -> ScenarioResult:
         env = dict(env)
         profile = self.profiles[agent]
+        env.update(profile.environment_by_scenario.get(scenario, {}))
         if scenario not in profile.expectations:
             return self._finalize_result(
                 ScenarioResult(agent, scenario, True, [], [], status="skip", detail="scenario not defined", result_kind="scenario-skip"),
@@ -2661,7 +3378,11 @@ class BenchRunner:
             return self._run_synthetic_scenario(agent, scenario, env)
         if profile.expectations[scenario].resume_roundtrip:
             return self._run_resume_roundtrip_scenario(agent, scenario, env)
-        if missing := missing_agent_wrapper_resource(self._resolved_app_path, profile):
+        if profile.tool in self.manifests:
+            missing = missing_manifest_wrapper(self.manifest_wrapper_dirs.get(profile.tool), profile)
+        else:
+            missing = missing_agent_wrapper_resource(self._resolved_app_path, profile)
+        if missing:
             return self._finalize_result(
                 self._skip_or_fail(agent, scenario, missing, "missing-wrapper"),
                 [],
@@ -2990,6 +3711,15 @@ class BenchRunner:
         result.terminal_phase_sequence = terminal_phase_sequence(observations)
         result.terminal_observations = [dataclasses.asdict(observation) for observation in observations]
         result.task_observations = task_observations_for_records(result.agent, result.scenario, records)
+        result.task_item_observations = [
+            {
+                "event": item.get("event"),
+                "tool": item.get("raw_tool_name") or item.get("tool"),
+                "items": item["items"],
+            }
+            for item in result.task_observations
+            if isinstance(item.get("items"), list) and item["items"]
+        ]
         result.subagent_observations = subagent_observations_for_records(result.agent, result.scenario, records)
         result.timeline = build_timeline(result.agent, result.scenario, records, observations)
         result.rerun_command = self._rerun_command(result.agent, result.scenario)
@@ -3063,7 +3793,9 @@ class BenchRunner:
             candidate = REPO_ROOT / "build" / "Debug" / "Zentty.app"
             if app_has_agent_bench_resources(candidate):
                 return candidate
-            derived_data_candidate = latest_derived_data_zentty_app()
+            # Prefer this repo's DerivedData app: the global latest-mtime
+            # fallback can pick a different worktree's (stale) build.
+            derived_data_candidate = repo_derived_data_app() or latest_derived_data_zentty_app()
             if derived_data_candidate is not None:
                 return derived_data_candidate
             if candidate.exists():
@@ -3088,9 +3820,39 @@ class BenchRunner:
         wrapper_dirs = [resources_dir / "bin" / agent for agent in SUPPORTED_AGENTS]
         wrapper_dirs = [path for path in wrapper_dirs if path.exists()]
         shared = resources_dir / "bin" / "shared"
+        # Manifest agents have no bundled wrapper; materialize the same thin
+        # scripts the app's AgentManifestWrapperMaterializer writes, under the
+        # run dir. Manifest sources mirror AgentManifestRegistry: bundled
+        # agents/ plus ZENTTY_AGENT_MANIFEST_DIRS (which the bench seeds with
+        # the in-repo fixtures so `zentty launch <manifest-id>` resolves).
+        manifest_dirs = manifest_dirs_from_environment(env)
+        fixture_agents = BENCH_ROOT / "fixtures" / "generic-canonical" / "agents"
+        if fixture_agents.is_dir():
+            manifest_dirs.append(fixture_agents)
+        if manifest_dirs:
+            env["ZENTTY_AGENT_MANIFEST_DIRS"] = os.pathsep.join(str(path) for path in manifest_dirs)
+        self.manifests = load_agent_manifests(resources_dir, manifest_dirs)
+        self.manifest_wrapper_dirs = materialize_manifest_wrappers(
+            self.manifests,
+            self.run_dir / "agent-wrappers",
+            shared / "zentty-agent-wrapper",
+        )
+        wrapper_dirs += [
+            self.manifest_wrapper_dirs[agent]
+            for agent in SUPPORTED_AGENTS
+            if agent in self.manifest_wrapper_dirs
+        ]
+        # Fixture binaries sit between the wrapper dirs and the inherited PATH:
+        # `which <binary>` resolves the wrapper while the launcher's real-binary
+        # lookup (which skips wrapper dirs) finds the fixture script.
+        fixture_bins = [BENCH_ROOT / "fixtures" / agent / "bin" for agent in SUPPORTED_AGENTS]
+        fixture_bins = [path for path in fixture_bins if path.is_dir()]
         inherited_path = filtered_inherited_path(env.get("PATH", ""))
-        env["PATH"] = os.pathsep.join([*(str(path) for path in wrapper_dirs), str(shared), inherited_path])
+        env["PATH"] = os.pathsep.join(
+            [*(str(path) for path in wrapper_dirs), str(shared), *(str(path) for path in fixture_bins), inherited_path]
+        )
         env["ZENTTY_CLI_BIN"] = str(shared / "zentty")
+        env["ZENTTY_WRAPPER_SUPPORT_DIR"] = str(shared)
         env["ZENTTY_ALL_WRAPPER_BIN_DIRS"] = os.pathsep.join(str(path) for path in wrapper_dirs)
         env["ZENTTY_WRAPPER_BIN_DIRS"] = env["ZENTTY_ALL_WRAPPER_BIN_DIRS"]
         env["ZENTTY_WINDOW_ID"] = "bench-window"
@@ -3146,11 +3908,38 @@ class BenchRunner:
                 lines.append(f"  Terminal: {observations}{suffix}")
             if result.task_observations:
                 tasks = ", ".join(
-                    f"{item['event']}:{item['done']}/{item['total']}"
+                    f"{item.get('event', '?')}:{item.get('done', '-')}/{item.get('total', '-')}"
                     for item in result.task_observations[:3]
                 )
                 suffix = "..." if len(result.task_observations) > 3 else ""
                 lines.append(f"  Tasks: {tasks}{suffix}")
+            if result.scenario == "tasks":
+                tools = sorted(
+                    {
+                        str(item.get("raw_tool_name") or item.get("tool") or "?")
+                        for item in result.task_observations
+                    }
+                )
+                item_events: list[str] = []
+                richest: dict[str, Any] | None = None
+                for item in result.task_observations:
+                    captured = item.get("items")
+                    if not isinstance(captured, list) or not captured:
+                        continue
+                    event = str(item.get("event") or "?")
+                    if event not in item_events:
+                        item_events.append(event)
+                    if richest is None or len(captured) >= len(richest.get("items") or []):
+                        richest = item
+                lines.append(f"  Task tools: {', '.join(tools) if tools else '-'}")
+                lines.append(f"  Task item events: {', '.join(item_events) if item_events else '-'}")
+                if richest:
+                    captured = richest["items"]
+                    lines.append(f"  Task items ({len(captured)}):")
+                    for entry in captured[:3]:
+                        lines.append(f"    - [{entry.get('status', '?')}] {entry.get('title', '?')}")
+                    if len(captured) > 3:
+                        lines.append(f"    ... +{len(captured) - 3} more")
             if result.session_identity_observations:
                 identities = ", ".join(
                     f"{item.get('event', 'hook')} session={item.get('session_id', '-')} pid={item.get('tracked_pid', '-')}"
@@ -3440,6 +4229,27 @@ def missing_agent_wrapper_resource(app_path: pathlib.Path, profile: AgentProfile
     return None
 
 
+def repo_derived_data_app() -> pathlib.Path | None:
+    """This repo's DerivedData Debug app, resolved without building."""
+    try:
+        settings = subprocess.run(
+            ["xcodebuild", "-project", "Zentty.xcodeproj", "-scheme", "Zentty", "-showBuildSettings"],
+            cwd=REPO_ROOT,
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    values = parse_build_settings(settings)
+    products_dir = values.get("BUILT_PRODUCTS_DIR")
+    if not products_dir:
+        return None
+    candidate = pathlib.Path(products_dir) / values.get("FULL_PRODUCT_NAME", "Zentty.app")
+    return candidate if app_has_agent_bench_resources(candidate) else None
+
+
 def latest_derived_data_zentty_app(home: pathlib.Path | None = None) -> pathlib.Path | None:
     derived_data = (home or pathlib.Path.home()) / "Library" / "Developer" / "Xcode" / "DerivedData"
     candidates = [
@@ -3701,6 +4511,77 @@ def read_json_object(path: pathlib.Path) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments and trailing commas, mirroring
+    JSONCRelaxedParse on the app side — Devin config files are JSONC."""
+    result: list[str] = []
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        nxt = text[index + 1] if index + 1 < len(text) else ""
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+        elif char == "/" and nxt == "/":
+            while index < len(text) and text[index] not in "\r\n":
+                index += 1
+        elif char == "/" and nxt == "*":
+            index += 2
+            while index + 1 < len(text) and not (text[index] == "*" and text[index + 1] == "/"):
+                index += 1
+            index += 2
+        else:
+            result.append(char)
+            index += 1
+    cleaned = "".join(result)
+    return re.sub(r",(\s*[}\]])", r"\1", cleaned)
+
+
+def read_jsonc_object(path: pathlib.Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(strip_jsonc(path.read_text(encoding="utf-8")))
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _extract_devin_config_override(arguments: list[str]) -> tuple[list[str], str | None]:
+    """Python mirror of AgentLaunchBootstrap.extractDevinConfigOverride."""
+    forwarded: list[str] = []
+    source: str | None = None
+    iterator = iter(arguments)
+    for argument in iterator:
+        if argument == "--":
+            forwarded.extend([argument, *iterator])
+            break
+        elif argument == "--config":
+            value = next(iterator, None)
+            if value is None:
+                forwarded.append(argument)
+            else:
+                source = value
+        elif argument.startswith("--config="):
+            source = argument[len("--config="):]
+        else:
+            forwarded.append(argument)
+    return forwarded, source
 
 
 def codex_hook_trusted_hash(event_key: str, matcher: str | None, command: str, timeout: int) -> str:

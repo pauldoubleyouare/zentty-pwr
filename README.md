@@ -33,7 +33,17 @@ Everything else, including features, keybindings and behavior, is upstream Zentt
 
 ## Install
 
-No releases are published here. Build from source:
+Download the latest build from the [releases page](https://github.com/pauldoubleyouare/zentty-pwr/releases/latest):
+
+```bash
+unzip Zentty-PWR-*.zip
+xattr -dr com.apple.quarantine Zentty-PWR.app
+mv Zentty-PWR.app /Applications/
+```
+
+The `xattr` step is required: these builds are not notarized, so macOS blocks a downloaded copy without it.
+
+Or build from source:
 
 ```bash
 git clone https://github.com/pauldoubleyouare/zentty-pwr.git
@@ -45,7 +55,7 @@ xcodebuild -scheme Zentty -configuration Release -destination 'platform=macOS' \
 ./scripts/install_to_applications.sh
 ```
 
-Building locally matters: a copied `.app` picks up a quarantine flag and gets blocked, while one you build yourself does not.
+A build you make yourself carries no quarantine flag, so it needs no `xattr` step.
 
 Unlike upstream, these builds are not notarized, and Sparkle auto-update is not configured. Pull and rebuild to update.
 

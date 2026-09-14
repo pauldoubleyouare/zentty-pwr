@@ -410,6 +410,34 @@ class SyntheticScenarioTests(unittest.TestCase):
             self.assertEqual(extra["subagent"]["nickname"], "Dirac")
             self.assertIsNone(agent_bench.subagent_trace_extra("codex", "pre-tool-use", "{}"))
 
+    def test_subagent_trace_extra_devin_sidekick_tool(self):
+        pre = json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "sidekick",
+                "tool_use_id": "toolu_01",
+                "tool_input": {"message": "list files"},
+            }
+        )
+        extra = agent_bench.subagent_trace_extra("devin", "PreToolUse", pre)
+        self.assertEqual(extra["subagent"]["event"], "start")
+        self.assertEqual(extra["subagent"]["agent_type"], "sidekick")
+        self.assertEqual(extra["subagent"]["nickname"], "Sidekick")
+        self.assertEqual(extra["subagent"]["agent_id"], "toolu_01")
+
+        post = json.dumps(
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "sidekick",
+                "tool_use_id": "toolu_01",
+                "tool_input": {"message": "list files", "block": False},
+                "tool_response": {"output": "Sidekick handoff started (agent_id=sidekick)."},
+            }
+        )
+        extra = agent_bench.subagent_trace_extra("devin", "PostToolUse", post)
+        self.assertEqual(extra["subagent"]["event"], "stop")
+        self.assertEqual(extra["subagent"]["run_agent_id"], "sidekick")
+
     def test_subagent_payload_validation_explains_what_is_missing(self):
         self.assertEqual(agent_bench.missing_subagent_payload_detail([]), "no SubagentStart hook payload was captured")
         self.assertEqual(
@@ -919,6 +947,34 @@ class ExpectationTests(unittest.TestCase):
 
         self.assertEqual(session_capture.session_identity.session_id_pattern, "codex")
         self.assertTrue(session_capture.session_identity.tracked_pid)
+
+    def test_validation_required_event_accepts_alternatives(self):
+        scenario = agent_bench.ScenarioExpectation(
+            name="subagents",
+            required_events=["PreToolUse:run_subagent|PreToolUse:sidekick", "SessionEnd"],
+        )
+        observed = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="devin",
+                scenario="subagents",
+                event_name="PreToolUse",
+                standard_input='{"tool_name":"sidekick"}',
+            ),
+            agent_bench.TraceRecord(kind="hook", agent="devin", scenario="subagents", event_name="SessionEnd"),
+        ]
+
+        # Only the second alternative was observed — the requirement passes.
+        self.assertTrue(agent_bench.validate_scenario("devin", scenario, observed).passed)
+
+        # Neither alternative observed — the missing list keeps the full a|b form.
+        result = agent_bench.validate_scenario("devin", scenario, observed[1:])
+        self.assertFalse(result.passed)
+        self.assertEqual(result.missing_events, ["PreToolUse:run_subagent|PreToolUse:sidekick"])
+
+        # A plain event without "|" is unaffected.
+        plain = agent_bench.ScenarioExpectation(name="subagents", required_events=["SessionEnd"])
+        self.assertTrue(agent_bench.validate_scenario("devin", plain, observed).passed)
 
     def test_validation_reports_missing_required_bootstrap_arguments(self):
         scenario = agent_bench.ScenarioExpectation(
@@ -1822,7 +1878,21 @@ class TaskObservationTests(unittest.TestCase):
 
         self.assertEqual(
             observations,
-            [{"event": "preToolUse", "tool": "TodoWrite", "done": 1, "total": 3, "source": "raw_tool_call"}],
+            [
+                {
+                    "event": "preToolUse",
+                    "tool": "TodoWrite",
+                    "raw_tool_name": "TodoWrite",
+                    "done": 1,
+                    "total": 3,
+                    "source": "raw_tool_call",
+                    "items": [
+                        {"title": "Review logs", "status": "completed"},
+                        {"title": "Patch adapter", "status": "in_progress"},
+                        {"title": "Run tests", "status": "pending"},
+                    ],
+                }
+            ],
         )
 
     def test_extracts_cursor_todo_write_merge_progress_from_hook_payloads(self):
@@ -1894,9 +1964,19 @@ class TaskObservationTests(unittest.TestCase):
 
         observations = agent_bench.task_observations_for_records("cursor", "tasks", records)
 
+        self.assertEqual(observations[-1]["done"], 2)
+        self.assertEqual(observations[-1]["total"], 6)
+        self.assertEqual(observations[-1]["raw_tool_name"], "TodoWrite")
         self.assertEqual(
-            observations[-1],
-            {"event": "preToolUse", "tool": "TodoWrite", "done": 2, "total": 6, "source": "raw_tool_call"},
+            observations[-1]["items"],
+            [
+                {"title": "Review logs", "status": "completed"},
+                {"title": "Run tests", "status": "pending"},
+                {"title": "Verify profile", "status": "completed"},
+                {"title": "Check resume", "status": "pending"},
+                {"title": "Smoke test", "status": "pending"},
+                {"title": "Validate AgentEventBridge", "status": "pending"},
+            ],
         )
 
     def test_extracts_cursor_todo_write_progress_from_trace_extra(self):
@@ -1916,7 +1996,16 @@ class TaskObservationTests(unittest.TestCase):
 
         self.assertEqual(
             observations,
-            [{"event": "afterShellExecution", "tool": "TodoWrite", "done": 1, "total": 3, "source": "cursor_transcript"}],
+            [
+                {
+                    "event": "afterShellExecution",
+                    "tool": "TodoWrite",
+                    "raw_tool_name": "TodoWrite",
+                    "done": 1,
+                    "total": 3,
+                    "source": "cursor_transcript",
+                }
+            ],
         )
 
     def test_extracts_cursor_todo_write_progress_from_transcript_path(self):
@@ -1953,7 +2042,17 @@ class TaskObservationTests(unittest.TestCase):
 
         self.assertEqual(
             progress,
-            {"tool": "TodoWrite", "done": 1, "total": 3, "source": "cursor_transcript"},
+            {
+                "tool": "TodoWrite",
+                "done": 1,
+                "total": 3,
+                "source": "cursor_transcript",
+                "items": [
+                    {"title": "Review logs", "status": "completed"},
+                    {"title": "Patch adapter", "status": "in_progress"},
+                    {"title": "Run tests", "status": "pending"},
+                ],
+            },
         )
 
     def test_extracts_cursor_todo_write_merge_progress_from_transcript_path(self):
@@ -2034,9 +2133,19 @@ class TaskObservationTests(unittest.TestCase):
                 attempts=1,
             )
 
+        self.assertEqual(progress["done"], 2)
+        self.assertEqual(progress["total"], 6)
+        self.assertEqual(progress["source"], "cursor_transcript")
         self.assertEqual(
-            progress,
-            {"tool": "TodoWrite", "done": 2, "total": 6, "source": "cursor_transcript"},
+            progress["items"],
+            [
+                {"title": "Review logs", "status": "completed"},
+                {"title": "Run tests", "status": "pending"},
+                {"title": "Verify profile", "status": "completed"},
+                {"title": "Check resume", "status": "pending"},
+                {"title": "Smoke test", "status": "pending"},
+                {"title": "Validate AgentEventBridge", "status": "pending"},
+            ],
         )
 
     def test_extracts_canonical_task_progress_source(self):
@@ -2055,7 +2164,7 @@ class TaskObservationTests(unittest.TestCase):
 
         self.assertEqual(
             observations,
-            [{"event": "task.progress", "tool": "TodoWrite", "done": 2, "total": 4, "source": "canonical"}],
+            [{"event": "task.progress", "tool": "TodoWrite", "raw_tool_name": "TodoWrite", "done": 2, "total": 4, "source": "canonical"}],
         )
 
     def test_completed_tasks_scenario_without_todo_write_is_missing_task_hook(self):
@@ -2162,6 +2271,629 @@ class TaskObservationTests(unittest.TestCase):
 
         self.assertTrue(result.passed)
         self.assertEqual(result.result_kind, "hook-pass")
+
+    def test_normalize_task_status(self):
+        self.assertEqual(agent_bench.normalize_task_status("completed"), "done")
+        self.assertEqual(agent_bench.normalize_task_status("Complete"), "done")
+        self.assertEqual(agent_bench.normalize_task_status("done"), "done")
+        self.assertEqual(agent_bench.normalize_task_status("finished"), "done")
+        self.assertEqual(agent_bench.normalize_task_status("in_progress"), "in_progress")
+        self.assertEqual(agent_bench.normalize_task_status("in-progress"), "in_progress")
+        self.assertEqual(agent_bench.normalize_task_status("active"), "in_progress")
+        self.assertEqual(agent_bench.normalize_task_status("running"), "in_progress")
+        self.assertEqual(agent_bench.normalize_task_status("pending"), "pending")
+        self.assertEqual(agent_bench.normalize_task_status("cancelled"), "pending")
+        self.assertEqual(agent_bench.normalize_task_status(""), "pending")
+        self.assertEqual(agent_bench.normalize_task_status(None), "pending")
+
+    def test_extracts_items_from_todos_list(self):
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="droid",
+                scenario="tasks",
+                event_name="PreToolUse",
+                adapter="droid",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "TodoWrite",
+                        "tool_input": {
+                            "todos": [
+                                {"content": "Review directory", "status": "completed"},
+                                {"content": "Identify main language", "status": "in_progress"},
+                                {"content": "Suggest one improvement", "status": "pending"},
+                            ]
+                        },
+                    }
+                ),
+            )
+        ]
+
+        observations = agent_bench.task_observations_for_records("droid", "tasks", records)
+
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["raw_tool_name"], "TodoWrite")
+        self.assertEqual(
+            observations[0]["items"],
+            [
+                {"title": "Review directory", "status": "completed"},
+                {"title": "Identify main language", "status": "in_progress"},
+                {"title": "Suggest one improvement", "status": "pending"},
+            ],
+        )
+
+    def test_extracts_items_from_update_plan(self):
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="codex",
+                scenario="tasks",
+                event_name="pre-tool-use",
+                adapter="codex",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "update_plan",
+                        "tool_input": {
+                            "plan": [
+                                {"step": "Review directory", "status": "completed"},
+                                {"step": "Identify main language", "status": "in_progress"},
+                                {"step": "Suggest one improvement", "status": "pending"},
+                            ]
+                        },
+                    }
+                ),
+            )
+        ]
+
+        observations = agent_bench.task_observations_for_records("codex", "tasks", records)
+
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["raw_tool_name"], "update_plan")
+        self.assertEqual(observations[0]["done"], 1)
+        self.assertEqual(observations[0]["total"], 3)
+        self.assertEqual(
+            observations[0]["items"],
+            [
+                {"title": "Review directory", "status": "completed"},
+                {"title": "Identify main language", "status": "in_progress"},
+                {"title": "Suggest one improvement", "status": "pending"},
+            ],
+        )
+
+    def test_aggregates_claude_task_created_and_completed_hooks(self):
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="TaskCreated",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "TaskCreated",
+                        "session_id": "claude-session",
+                        "task_id": "1",
+                        "task_subject": "Review directory",
+                    }
+                ),
+            ),
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="TaskCreated",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "TaskCreated",
+                        "session_id": "claude-session",
+                        "task_id": "2",
+                        "task_subject": "Identify main language",
+                    }
+                ),
+            ),
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="TaskCreated",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "TaskCreated",
+                        "session_id": "claude-session",
+                        "task_id": "3",
+                        "task_subject": "Suggest one improvement",
+                    }
+                ),
+            ),
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="TaskCompleted",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "TaskCompleted",
+                        "session_id": "claude-session",
+                        "task_id": "1",
+                        "task_subject": "Review directory",
+                    }
+                ),
+            ),
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="PreToolUse",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "session_id": "claude-session",
+                        "tool_name": "TaskUpdate",
+                        "tool_input": {"task_id": "2", "status": "in_progress"},
+                    }
+                ),
+            ),
+        ]
+
+        observations = agent_bench.task_observations_for_records("claude", "tasks", records)
+
+        self.assertEqual(len(observations), 5)
+        final = observations[-1]
+        self.assertEqual(final["raw_tool_name"], "TaskUpdate")
+        self.assertEqual(final["done"], 1)
+        self.assertEqual(final["total"], 3)
+        self.assertEqual(
+            final["items"],
+            [
+                {"title": "Review directory", "status": "done"},
+                {"title": "Identify main language", "status": "in_progress"},
+                {"title": "Suggest one improvement", "status": "pending"},
+            ],
+        )
+
+    def test_task_update_post_tool_use_joins_task_created_by_id(self):
+        # Claude interactive flow: TaskCreated lifecycle hook carries
+        # task_id + task_subject; the TaskUpdate tool call only carries
+        # tool_input.{taskId,status} and must update the existing item.
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="TaskCreated",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "TaskCreated",
+                        "session_id": "s1",
+                        "task_id": "2",
+                        "task_subject": "Identify main language",
+                    }
+                ),
+            ),
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="PostToolUse",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "PostToolUse",
+                        "session_id": "s1",
+                        "tool_name": "TaskUpdate",
+                        "tool_input": {"taskId": "2", "status": "in_progress"},
+                    }
+                ),
+            ),
+        ]
+
+        observations = agent_bench.task_observations_for_records("claude", "tasks", records)
+
+        final = observations[-1]
+        self.assertEqual(final["raw_tool_name"], "TaskUpdate")
+        self.assertEqual(final["items"], [{"title": "Identify main language", "status": "in_progress"}])
+
+    def test_task_create_tool_call_joins_task_created_by_title(self):
+        # The TaskCreate tool_input has no task id; join on the shared
+        # title so the session list does not double-count the task.
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="TaskCreated",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "TaskCreated",
+                        "session_id": "s1",
+                        "task_id": "1",
+                        "task_subject": "Review directory",
+                    }
+                ),
+            ),
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="PostToolUse",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "PostToolUse",
+                        "session_id": "s1",
+                        "tool_name": "TaskCreate",
+                        "tool_input": {"subject": "Review directory", "description": "Inspect the repo"},
+                        "tool_response": {"task": {"id": "1", "subject": "Review directory", "status": "pending"}},
+                    }
+                ),
+            ),
+        ]
+
+        observations = agent_bench.task_observations_for_records("claude", "tasks", records)
+
+        final = observations[-1]
+        self.assertEqual(final["total"], 1)
+        self.assertEqual(final["items"], [{"title": "Review directory", "status": "pending"}])
+
+    def test_task_update_post_tool_use_reads_tool_response_task_object(self):
+        # When TaskUpdate's tool_input carries only the id, the task object in
+        # tool_response still supplies title + status.
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="TaskCreated",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "TaskCreated",
+                        "session_id": "s1",
+                        "task_id": "1",
+                        "task_subject": "Review directory",
+                    }
+                ),
+            ),
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="claude",
+                scenario="tasks",
+                event_name="PostToolUse",
+                adapter="claude",
+                standard_input=json.dumps(
+                    {
+                        "hook_event_name": "PostToolUse",
+                        "session_id": "s1",
+                        "tool_name": "TaskUpdate",
+                        "tool_input": {"taskId": "1"},
+                        "tool_response": {"task": {"id": "1", "subject": "Review directory", "status": "completed"}},
+                    }
+                ),
+            ),
+        ]
+
+        observations = agent_bench.task_observations_for_records("claude", "tasks", records)
+
+        final = observations[-1]
+        self.assertEqual(final["items"], [{"title": "Review directory", "status": "completed"}])
+        self.assertEqual(final["done"], 1)
+        self.assertEqual(final["total"], 1)
+
+    def test_expected_task_items_passes_when_titles_and_statuses_match(self):
+        expectation = agent_bench.ScenarioExpectation(
+            "tasks",
+            ["SessionStart", "Stop"],
+            expected_task_items=[
+                {"title": "Review directory", "status": "completed"},
+                {"title": "Identify main language", "status": "in_progress"},
+                {"title": "Suggest one improvement", "status": "pending"},
+            ],
+        )
+        result = agent_bench.classify_completed_result(
+            agent="droid",
+            scenario="tasks",
+            expectation=expectation,
+            records=[
+                agent_bench.TraceRecord(kind="hook", agent="droid", scenario="tasks", event_name="SessionStart"),
+                agent_bench.TraceRecord(
+                    kind="hook",
+                    agent="droid",
+                    scenario="tasks",
+                    event_name="PreToolUse",
+                    standard_input=json.dumps(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "TodoWrite",
+                            "tool_input": {
+                                "todos": [
+                                    {"content": "Review directory", "status": "completed"},
+                                    {"content": "Identify main language", "status": "in_progress"},
+                                    {"content": "Suggest one improvement", "status": "pending"},
+                                ]
+                            },
+                        }
+                    ),
+                ),
+                agent_bench.TraceRecord(kind="hook", agent="droid", scenario="tasks", event_name="Stop"),
+            ],
+            terminal_observations=[],
+            output="ZENTTY_AGENT_BENCH_TASKS_OK",
+            skip_patterns=[],
+            exit_code=0,
+            completed_by_predicate=False,
+            strict=False,
+        )
+
+        self.assertTrue(result.passed)
+        self.assertEqual(result.result_kind, "hook-pass")
+
+    def test_expected_task_items_fails_when_items_not_captured(self):
+        expectation = agent_bench.ScenarioExpectation(
+            "tasks",
+            ["SessionStart", "Stop"],
+            expected_task_items=[
+                {"title": "Review directory", "status": "completed"},
+            ],
+        )
+        result = agent_bench.classify_completed_result(
+            agent="droid",
+            scenario="tasks",
+            expectation=expectation,
+            records=[
+                agent_bench.TraceRecord(kind="hook", agent="droid", scenario="tasks", event_name="SessionStart"),
+                agent_bench.TraceRecord(
+                    kind="hook",
+                    agent="droid",
+                    scenario="tasks",
+                    event_name="PreToolUse",
+                    standard_input=json.dumps(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "TodoWrite",
+                            "tool_input": {
+                                "todos": [
+                                    {"content": "Review directory", "status": "pending"},
+                                    {"content": "Other task", "status": "pending"},
+                                    {"content": "Third task", "status": "pending"},
+                                ]
+                            },
+                        }
+                    ),
+                ),
+                agent_bench.TraceRecord(kind="hook", agent="droid", scenario="tasks", event_name="Stop"),
+            ],
+            terminal_observations=[],
+            output="ZENTTY_AGENT_BENCH_TASKS_OK",
+            skip_patterns=[],
+            exit_code=0,
+            completed_by_predicate=False,
+            strict=False,
+        )
+
+        self.assertFalse(result.passed)
+        self.assertEqual(result.status, "fail")
+        self.assertEqual(result.result_kind, "missing-task-items")
+        self.assertEqual(result.detail, "required task items were not captured")
+
+    def test_expected_task_items_fails_when_no_items_on_observation(self):
+        expectation = agent_bench.ScenarioExpectation(
+            "tasks",
+            ["sessionStart", "sessionEnd"],
+            expected_task_items=[{"title": "Review directory", "status": "completed"}],
+        )
+        result = agent_bench.classify_completed_result(
+            agent="cursor",
+            scenario="tasks",
+            expectation=expectation,
+            records=[
+                agent_bench.TraceRecord(kind="hook", agent="cursor", scenario="tasks", event_name="sessionStart"),
+                agent_bench.TraceRecord(
+                    kind="hook",
+                    agent="cursor",
+                    scenario="tasks",
+                    event_name="afterShellExecution",
+                    extra={"task_progress": {"tool": "TodoWrite", "done": 1, "total": 3, "source": "cursor_transcript"}},
+                ),
+                agent_bench.TraceRecord(kind="hook", agent="cursor", scenario="tasks", event_name="sessionEnd"),
+            ],
+            terminal_observations=[],
+            output="ZENTTY_AGENT_BENCH_TASKS_OK",
+            skip_patterns=[],
+            exit_code=0,
+            completed_by_predicate=False,
+            strict=False,
+        )
+
+        self.assertFalse(result.passed)
+        self.assertEqual(result.result_kind, "missing-task-items")
+
+    def test_extracts_items_from_canonical_task_progress(self):
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="grok",
+                scenario="tasks",
+                event_name="task.progress",
+                adapter="grok",
+                standard_input=json.dumps(
+                    {
+                        "event": "task.progress",
+                        "progress": {
+                            "done": 1,
+                            "total": 3,
+                            "items": [
+                                {"title": "Review directory", "status": "done"},
+                                {"title": "Identify main language", "status": "in_progress"},
+                                {"title": "Suggest one improvement", "status": "pending"},
+                            ],
+                        },
+                    }
+                ),
+            )
+        ]
+
+        observations = agent_bench.task_observations_for_records("grok", "tasks", records)
+
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["done"], 1)
+        self.assertEqual(observations[0]["total"], 3)
+        self.assertEqual(observations[0]["source"], "canonical")
+        self.assertEqual(
+            observations[0]["items"],
+            [
+                {"title": "Review directory", "status": "done"},
+                {"title": "Identify main language", "status": "in_progress"},
+                {"title": "Suggest one improvement", "status": "pending"},
+            ],
+        )
+
+    def test_extracts_items_from_trace_extra_task_progress(self):
+        records = [
+            agent_bench.TraceRecord(
+                kind="hook",
+                agent="cursor",
+                scenario="tasks",
+                event_name="afterShellExecution",
+                adapter="cursor",
+                standard_input=json.dumps({"hook_event_name": "afterShellExecution"}),
+                extra={
+                    "task_progress": {
+                        "tool": "TodoWrite",
+                        "done": 1,
+                        "total": 3,
+                        "source": "cursor_transcript",
+                        "items": [
+                            {"title": "Review directory", "status": "completed"},
+                            {"title": "Identify main language", "status": "in_progress"},
+                            {"title": "Suggest one improvement", "status": "pending"},
+                        ],
+                    }
+                },
+            )
+        ]
+
+        observations = agent_bench.task_observations_for_records("cursor", "tasks", records)
+
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["source"], "cursor_transcript")
+        self.assertEqual(
+            observations[0]["items"],
+            [
+                {"title": "Review directory", "status": "completed"},
+                {"title": "Identify main language", "status": "in_progress"},
+                {"title": "Suggest one improvement", "status": "pending"},
+            ],
+        )
+
+    def test_load_profiles_parses_expected_task_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_path = pathlib.Path(tmp) / "demo.json"
+            profile_path.write_text(
+                json.dumps(
+                    {
+                        "name": "demo",
+                        "command": "demo",
+                        "expectations": {
+                            "tasks": {
+                                "required_events": ["sessionStart"],
+                                "expected_task_items": [
+                                    {"title": "Review directory", "status": "completed"},
+                                    {"title": "Identify main language", "status": "in_progress"},
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            profiles = agent_bench.load_profiles(pathlib.Path(tmp))
+
+        self.assertEqual(
+            profiles["demo"].expectations["tasks"].expected_task_items,
+            [
+                {"title": "Review directory", "status": "completed"},
+                {"title": "Identify main language", "status": "in_progress"},
+            ],
+        )
+
+    def test_load_profiles_rejects_malformed_expected_task_items(self):
+        for bad_value in (
+            "not-a-list",
+            {"title": "Review directory"},
+            [],
+            [{"title": "Review directory"}],
+            [{"status": "completed"}],
+            [{"title": "", "status": "pending"}],
+            [{"title": "Review directory", "status": 1}],
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                profile_path = pathlib.Path(tmp) / "demo.json"
+                profile_path.write_text(
+                    json.dumps(
+                        {
+                            "name": "demo",
+                            "command": "demo",
+                            "expectations": {"tasks": {"expected_task_items": bad_value}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                with self.assertRaises(ValueError, msg=f"expected_task_items={bad_value!r}"):
+                    agent_bench.load_profiles(pathlib.Path(tmp))
+
+    def test_load_profiles_parses_environment_by_scenario(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_path = pathlib.Path(tmp) / "demo.json"
+            profile_path.write_text(
+                json.dumps(
+                    {
+                        "name": "demo",
+                        "command": "demo",
+                        "environment_by_scenario": {"tasks": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            profiles = agent_bench.load_profiles(pathlib.Path(tmp))
+
+        self.assertEqual(
+            profiles["demo"].environment_by_scenario,
+            {"tasks": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"}},
+        )
+
+    def test_load_profiles_rejects_malformed_environment_by_scenario(self):
+        for bad_value in (
+            "not-an-object",
+            {"tasks": "not-an-object"},
+            {"tasks": {"FLAG": 1}},
+            {"tasks": {"": "1"}},
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                profile_path = pathlib.Path(tmp) / "demo.json"
+                profile_path.write_text(
+                    json.dumps(
+                        {
+                            "name": "demo",
+                            "command": "demo",
+                            "environment_by_scenario": bad_value,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                with self.assertRaises(ValueError, msg=f"environment_by_scenario={bad_value!r}"):
+                    agent_bench.load_profiles(pathlib.Path(tmp))
 
 
 class IPCServerTests(unittest.TestCase):
@@ -2351,10 +3083,13 @@ class ProfileTests(unittest.TestCase):
                 "codex",
                 "copilot",
                 "cursor",
+                "devin",
                 "droid",
                 "gemini",
+                "generic-canonical",
                 "grok",
                 "hermes",
+                "kilo",
                 "kimi",
                 "kimi-code",
                 "omp",
@@ -2367,6 +3102,14 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(sorted(agent_bench.SUPPORTED_AGENTS), sorted(profiles))
         for profile in profiles.values():
             self.assertIn("smoke", profile.expectations)
+
+    def test_devin_subagent_scenarios_accept_run_subagent_or_sidekick(self):
+        profile = agent_bench.load_profiles(ROOT / "profiles")["devin"]
+
+        for scenario in ("subagents", "subagents_async"):
+            events = profile.expectations[scenario].required_events
+            self.assertIn("PreToolUse:run_subagent|PreToolUse:sidekick", events, scenario)
+            self.assertIn("PostToolUse:run_subagent|PostToolUse:sidekick", events, scenario)
 
     def test_amp_profile_covers_session_capture_and_restore_launch(self):
         profile = agent_bench.load_profiles(ROOT / "profiles")["amp"]
@@ -2406,7 +3149,7 @@ class ProfileTests(unittest.TestCase):
             profile.expectations["tasks"].required_events,
             ["sessionStart", "afterShellExecution", "sessionEnd"],
         )
-        self.assertEqual(profile.expectations["tasks"].expected_task_progress, {"done": 2, "total": 6})
+        self.assertEqual(profile.expectations["tasks"].expected_task_progress, {"done": 1, "total": 3})
 
     def test_copilot_approval_profile_drives_interactive_prompt_like_a_person(self):
         profile = agent_bench.load_profiles(ROOT / "profiles")["copilot"]
@@ -3397,6 +4140,42 @@ class EnvironmentTests(unittest.TestCase):
 
 
 class LaunchPlannerTests(unittest.TestCase):
+    def test_devin_config_override_resolves_against_launch_directory(self):
+        for relative in (True, False):
+            for equals_form in (True, False):
+                with self.subTest(relative=relative, equals_form=equals_form), tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    source = root / "devin.json"
+                    original = '{"model": "custom-model"}'
+                    source.write_text(original, encoding="utf-8")
+                    config_path = "./devin.json" if relative else str(source)
+                    arguments = [f"--config={config_path}"] if equals_form else ["--config", config_path]
+                    profile = agent_bench.load_profiles(ROOT / "profiles")["devin"]
+                    planner = agent_bench.LaunchPlanner(
+                        profile=profile, scenario="smoke", run_dir=root / "run", resources_dir=None,
+                    )
+
+                    plan = planner._plan_devin(
+                        "/usr/bin/devin", [*arguments, "-p", "hello"],
+                        {"PWD": str(root)}, "/usr/bin/zentty",
+                    )
+
+                    config = json.loads(pathlib.Path(plan["arguments"][1]).read_text())
+                    self.assertEqual(config.get("model"), "custom-model")
+                    self.assertIn("SessionStart", config["hooks"])
+                    self.assertEqual(plan["arguments"][2:], ["-p", "hello"])
+                    self.assertEqual(source.read_text(), original)
+
+    def test_devin_config_extraction_preserves_arguments_after_separator(self):
+        for prompt in (["--config=example.json"], ["--config", "example.json"]):
+            for prefix, expected_source in (([], None), (["--config", "real.json"], "real.json")):
+                with self.subTest(prompt=prompt, prefix=prefix):
+                    forwarded = ["-p", "--", *prompt]
+                    self.assertEqual(
+                        agent_bench._extract_devin_config_override([*prefix, *forwarded]),
+                        (forwarded, expected_source),
+                    )
+
     def test_codex_plan_installs_compact_hooks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -3876,6 +4655,265 @@ class LaunchPlannerTests(unittest.TestCase):
 
         self.assertEqual(result.status, "skip")
         self.assertEqual(result.detail, "auth or provider prerequisite not available")
+
+
+class ManifestAgentTests(unittest.TestCase):
+    def _kilo_manifest(self) -> dict:
+        return json.loads(
+            (agent_bench.REPO_ROOT / "ZenttyResources" / "agents" / "kilo.json").read_text(encoding="utf-8")
+        )
+
+    def _generic_canonical_manifest(self) -> dict:
+        return json.loads(
+            (ROOT / "fixtures" / "generic-canonical" / "agents" / "generic-canonical.json").read_text(encoding="utf-8")
+        )
+
+    def _profile(self, name: str, tool: str, command: str) -> agent_bench.AgentProfile:
+        return agent_bench.AgentProfile(
+            name=name,
+            tool=tool,
+            command=command,
+            real_binary_names=[command],
+            version_args=["--version"],
+            launch_args_by_scenario={},
+            expectations={},
+        )
+
+    def test_manifest_wrapper_script_matches_swift_template(self):
+        swift = (agent_bench.REPO_ROOT / "Zentty" / "AppState" / "Agent" / "AgentManifestWrapperMaterializer.swift").read_text(
+            encoding="utf-8"
+        )
+        marker = swift.index("wrapperScript")
+        start = swift.index('"""', marker) + 3
+        end = swift.index('"""', start)
+        lines = swift[start:end].split("\n")
+        # Swift strips the closing delimiter's indentation from every line.
+        closing_indent = lines[-1]
+        body = [line[len(closing_indent):] for line in lines[1:-1]]
+        template = "\n".join(body)
+
+        tool_id, binaries, support_dir = "kilo", ["kilo", "kilo-cli"], "/support/dir"
+        expected = (
+            template
+            .replace("\\(toolID)", tool_id)
+            .replace('\\(binaries.joined(separator: ":"))', ":".join(binaries))
+            .replace("\\(supportDirectory)", support_dir)
+        )
+        self.assertEqual(
+            agent_bench.manifest_wrapper_script(tool_id, binaries, support_dir),
+            expected,
+        )
+
+    def test_load_agent_manifests_later_dirs_override_bundled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            resources = root / "resources"
+            (resources / "agents").mkdir(parents=True)
+            (resources / "agents" / "kilo.json").write_text(
+                json.dumps({"id": "kilo", "displayName": "Bundled Kilo"}), encoding="utf-8"
+            )
+            override = root / "override"
+            override.mkdir()
+            (override / "kilo.json").write_text(
+                json.dumps({"id": "kilo", "displayName": "Override Kilo"}), encoding="utf-8"
+            )
+            (override / "broken.json").write_text("not json{", encoding="utf-8")
+
+            manifests = agent_bench.load_agent_manifests(resources, [override])
+
+            self.assertEqual(sorted(manifests), ["kilo"])
+            self.assertEqual(manifests["kilo"]["displayName"], "Override Kilo")
+
+    def test_manifest_dirs_from_environment_splits_colon_list(self):
+        dirs = agent_bench.manifest_dirs_from_environment(
+            {"ZENTTY_AGENT_MANIFEST_DIRS": "/a/b:/c/d"}
+        )
+        self.assertEqual(dirs, [pathlib.Path("/a/b"), pathlib.Path("/c/d")])
+        self.assertEqual(agent_bench.manifest_dirs_from_environment({}), [])
+
+    def test_materialize_manifest_wrappers_writes_executable_per_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "agent-wrappers"
+            manifests = {
+                "kilo": {"id": "kilo", "binaries": ["kilo", "kilo-cli"]},
+            }
+            directories = agent_bench.materialize_manifest_wrappers(
+                manifests, root, pathlib.Path("/support/zentty-agent-wrapper")
+            )
+
+            self.assertEqual(directories, {"kilo": root / "kilo"})
+            for binary in ("kilo", "kilo-cli"):
+                script = root / "kilo" / binary
+                self.assertTrue(os.access(script, os.X_OK))
+                contents = script.read_text(encoding="utf-8")
+                self.assertIn('export ZENTTY_AGENT_TOOL="kilo"', contents)
+                self.assertIn('export ZENTTY_AGENT_REAL_BINARIES="kilo:kilo-cli"', contents)
+                self.assertIn("zentty-agent-wrapper", contents)
+
+    def test_missing_manifest_wrapper_reports_absent_and_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            profile = self._profile("kilo", "kilo", "kilo")
+
+            self.assertIsNotNone(agent_bench.missing_manifest_wrapper(None, profile))
+            self.assertIsNotNone(
+                agent_bench.missing_manifest_wrapper(root / "nope", profile)
+            )
+
+            wrapper_dir = root / "kilo"
+            wrapper_dir.mkdir()
+            self.assertIsNotNone(
+                agent_bench.missing_manifest_wrapper(wrapper_dir, profile)
+            )
+
+            script = wrapper_dir / "kilo"
+            script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            script.chmod(0o755)
+            self.assertIsNone(agent_bench.missing_manifest_wrapper(wrapper_dir, profile))
+
+    def test_agent_from_adapter_maps_manifest_display_name(self):
+        manifests = {
+            "kilo": {"id": "kilo", "displayName": "Kilo Code"},
+            "generic-canonical": {"id": "generic-canonical", "displayName": "Bench Canonical Agent"},
+        }
+        agent = agent_bench.agent_from_adapter(
+            adapter=None,
+            environment={},
+            standard_input='{"version":1,"event":"agent.running","agent":{"name":"Kilo Code"}}',
+            manifests=manifests,
+        )
+        self.assertEqual(agent, "kilo")
+
+        agent = agent_bench.agent_from_adapter(
+            adapter=None,
+            environment={},
+            standard_input='{"version":1,"event":"agent.running","agent":{"name":"Bench Canonical Agent"}}',
+            manifests=manifests,
+        )
+        self.assertEqual(agent, "generic-canonical")
+
+    def test_plan_manifest_opencode_family_mirrors_kilo_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            resources = root / "resources"
+            plugin = resources / "opencode" / "plugins" / "zentty-opencode-zentty.js"
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text("// plugin\n", encoding="utf-8")
+
+            source = root / "source-config"
+            source.mkdir()
+
+            plan = agent_bench.LaunchPlanner(
+                profile=self._profile("kilo", "kilo", "kilo"),
+                scenario="smoke",
+                run_dir=root / "run",
+                resources_dir=resources,
+                manifests={"kilo": self._kilo_manifest()},
+            ).plan(
+                {
+                    "arguments": ["run", "hi"],
+                    "environment": {
+                        "ZENTTY_REAL_BINARY": "/usr/local/bin/kilo",
+                        "ZENTTY_CLI_BIN": "/tmp/zentty",
+                        "KILO_CONFIG_DIR": str(source),
+                    },
+                }
+            )
+
+            set_env = plan["setEnvironment"]
+            overlay = pathlib.Path(set_env["KILO_CONFIG_DIR"])
+            self.assertEqual(overlay, root / "run" / "overlays" / "smoke" / "kilo" / "config")
+            self.assertTrue((overlay / "plugins" / "zentty-opencode-zentty.js").exists())
+            self.assertEqual(set_env["KILO_CONFIG"], str(overlay / "kilo.json"))
+            self.assertEqual(set_env["ZENTTY_KILO_BASE_CONFIG_DIR"], str(source))
+            self.assertEqual(set_env["ZENTTY_AGENT_TOOL"], "kilo")
+            self.assertEqual(set_env["ZENTTY_AGENT_CANONICAL_NAME"], "Kilo Code")
+            session_start = json.loads(plan["preLaunchActions"][0]["standardInput"])
+            self.assertEqual(session_start["event"], "session.start")
+            self.assertEqual(session_start["agent"]["name"], "Kilo Code")
+
+    def test_plan_manifest_opencode_family_approval_writes_kilo_permission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            resources = root / "resources"
+            plugin = resources / "opencode" / "plugins" / "zentty-opencode-zentty.js"
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text("// plugin\n", encoding="utf-8")
+
+            source = root / "source-config"
+            source.mkdir()
+            (source / "kilo.json").write_text('{"autoupdate":true}\n', encoding="utf-8")
+
+            plan = agent_bench.LaunchPlanner(
+                profile=self._profile("kilo", "kilo", "kilo"),
+                scenario="approval",
+                run_dir=root / "run",
+                resources_dir=resources,
+                manifests={"kilo": self._kilo_manifest()},
+            ).plan(
+                {
+                    "arguments": [],
+                    "environment": {
+                        "ZENTTY_CLI_BIN": "/tmp/zentty",
+                        "KILO_CONFIG_DIR": str(source),
+                    },
+                }
+            )
+
+            overlay = pathlib.Path(plan["setEnvironment"]["KILO_CONFIG_DIR"])
+            merged = json.loads((overlay / "kilo.json").read_text(encoding="utf-8"))
+            self.assertTrue(merged["autoupdate"])
+            self.assertEqual(merged["permission"]["bash"], "ask")
+
+    def test_plan_manifest_canonical_expands_clibin_and_prelaunches(self):
+        plan = agent_bench.LaunchPlanner(
+            profile=self._profile("generic-canonical", "generic-canonical", "zentty-bench-agent"),
+            scenario="smoke",
+            run_dir=pathlib.Path(tempfile.mkdtemp()),
+            resources_dir=None,
+            manifests={"generic-canonical": self._generic_canonical_manifest()},
+        ).plan(
+            {
+                "arguments": ["printf", "hi"],
+                "environment": {"ZENTTY_CLI_BIN": "/app/bin/zentty"},
+            }
+        )
+
+        self.assertEqual(plan["arguments"], ["printf", "hi"])
+        self.assertEqual(plan["setEnvironment"]["ZENTTY_AGENT_TOOL"], "generic-canonical")
+        self.assertEqual(
+            plan["setEnvironment"]["ZENTTY_AGENT_CANONICAL_NAME"], "Bench Canonical Agent"
+        )
+        self.assertEqual(
+            plan["setEnvironment"]["BENCH_AGENT_EVENT_COMMAND"],
+            "/app/bin/zentty ipc agent-event",
+        )
+        session_start = json.loads(plan["preLaunchActions"][0]["standardInput"])
+        self.assertEqual(session_start["agent"]["name"], "Bench Canonical Agent")
+
+    def test_plan_manifest_canonical_without_cli_bin_degrades_to_direct(self):
+        plan = agent_bench.LaunchPlanner(
+            profile=self._profile("generic-canonical", "generic-canonical", "zentty-bench-agent"),
+            scenario="smoke",
+            run_dir=pathlib.Path(tempfile.mkdtemp()),
+            resources_dir=None,
+            manifests={"generic-canonical": self._generic_canonical_manifest()},
+        ).plan({"arguments": ["--version"], "environment": {}})
+
+        self.assertEqual(plan["arguments"], ["--version"])
+        self.assertEqual(plan["preLaunchActions"], [])
+        self.assertNotIn("BENCH_AGENT_EVENT_COMMAND", plan["setEnvironment"])
+
+    def test_unknown_tool_without_manifest_falls_back_to_direct_plan(self):
+        plan = agent_bench.LaunchPlanner(
+            profile=self._profile("mystery", "mystery", "mystery"),
+            scenario="smoke",
+            run_dir=pathlib.Path(tempfile.mkdtemp()),
+            resources_dir=None,
+            manifests={},
+        ).plan({"arguments": [], "environment": {"ZENTTY_CLI_BIN": "/x"}})
+
+        self.assertEqual(plan["setEnvironment"], {"ZENTTY_AGENT_TOOL": "mystery"})
 
 
 if __name__ == "__main__":

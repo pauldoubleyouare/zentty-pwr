@@ -3,6 +3,7 @@ const paneID = process.env.ZENTTY_PANE_ID
 const socketPath = process.env.ZENTTY_INSTANCE_SOCKET
 const paneToken = process.env.ZENTTY_PANE_TOKEN
 const resolvedCliBin = process.env.ZENTTY_CLI_BIN || Bun.which("zentty") || ""
+const agentName = process.env.ZENTTY_AGENT_CANONICAL_NAME || "OpenCode"
 
 const hasZenttyIntegration = Boolean(resolvedCliBin && socketPath && paneToken && worklaneID && paneID)
 const sessionWorkingDirectories = new Map()
@@ -39,13 +40,17 @@ function normalizedStatus(value) {
   return firstString(value)?.toLowerCase()
 }
 
-function normalizeTaskProgress(doneCount, totalCount) {
+function normalizeTaskProgress(doneCount, totalCount, items) {
   if (!Number.isFinite(totalCount) || totalCount <= 0) return undefined
   const clampedDone = Math.max(0, Math.min(Math.trunc(doneCount ?? 0), Math.trunc(totalCount)))
-  return {
+  const progress = {
     taskProgressDoneCount: clampedDone,
     taskProgressTotalCount: Math.trunc(totalCount),
   }
+  if (Array.isArray(items) && items.length > 0) {
+    progress.taskProgressItems = items
+  }
+  return progress
 }
 
 function isCompletedTodo(todo) {
@@ -53,6 +58,24 @@ function isCompletedTodo(todo) {
   if (todo.completed === true || todo.done === true) return true
   const status = firstString(todo.status, todo.state?.status, todo.state)
   return ["completed", "complete", "done", "finished"].includes((status ?? "").toLowerCase())
+}
+
+function todoItemStatus(todo) {
+  if (!todo || typeof todo !== "object") return "pending"
+  if (todo.completed === true || todo.done === true) return "done"
+  const status = firstString(todo.status, todo.state?.status, todo.state)?.toLowerCase()
+  if (["completed", "complete", "done", "finished", "cancelled"].includes(status)) return "done"
+  if (["in_progress", "in-progress", "inprogress", "active", "doing", "running"].includes(status)) return "in_progress"
+  return "pending"
+}
+
+function todoProgressItems(todos) {
+  return todos.map((todo, index) => {
+    const object = todo && typeof todo === "object" ? todo : {}
+    const id = firstString(object.id, object.taskId, object.task_id)
+    const title = firstString(object.content, object.title, object.subject, object.text) ?? id ?? `Task ${index + 1}`
+    return { id: id ?? title, title, status: todoItemStatus(todo) }
+  })
 }
 
 function extractTodoArray(properties) {
@@ -97,7 +120,7 @@ function resolveTaskProgress(properties) {
   if (!Array.isArray(todos) || todos.length === 0) return undefined
 
   const doneCount = todos.filter(isCompletedTodo).length
-  return normalizeTaskProgress(doneCount, todos.length)
+  return normalizeTaskProgress(doneCount, todos.length, todoProgressItems(todos))
 }
 
 function rememberTaskProgress(sessionID, progress) {
@@ -132,7 +155,7 @@ function resolveWorkingDirectory(sessionID, cwd, fallbackDirectory) {
 }
 
 function canonicalBase(sessionID, cwd) {
-  const base = { version: 1, agent: { name: "OpenCode" } }
+  const base = { version: 1, agent: { name: agentName } }
   if (sessionID) base.session = { id: sessionID }
   if (cwd) base.context = { workingDirectory: cwd }
   return base
@@ -302,7 +325,11 @@ function toCanonicalEvent(envelope) {
 
   const progress =
     envelope.taskProgressTotalCount > 0
-      ? { done: envelope.taskProgressDoneCount ?? 0, total: envelope.taskProgressTotalCount }
+      ? {
+          done: envelope.taskProgressDoneCount ?? 0,
+          total: envelope.taskProgressTotalCount,
+          ...(envelope.taskProgressItems?.length ? { items: envelope.taskProgressItems } : {}),
+        }
       : undefined
 
   switch (envelope.eventType) {
@@ -328,7 +355,7 @@ function toCanonicalEvent(envelope) {
         ...base,
         event: "agent.needs-input",
         state: {
-          interaction: { kind: "approval", text: firstString(envelope.title) || "OpenCode needs your approval" },
+          interaction: { kind: "approval", text: firstString(envelope.title) || `${agentName} needs your approval` },
         },
         progress,
       }
@@ -340,7 +367,7 @@ function toCanonicalEvent(envelope) {
         ...base,
         event: "agent.needs-input",
         state: {
-          interaction: { kind: q?.kind ?? "question", text: q?.text || "OpenCode is asking a question" },
+          interaction: { kind: q?.kind ?? "question", text: q?.text || `${agentName} is asking a question` },
         },
         progress,
       }

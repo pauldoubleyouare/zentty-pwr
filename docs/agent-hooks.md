@@ -349,6 +349,39 @@ Each hook calls:
 - `PostToolUse(AskUserQuestion)` -> `running`
 
 
+## Devin CLI
+
+Wrapped `devin` launches use a per-launch overlay config under Zentty's runtime directory, passed via `devin --config <overlay>`. Devin's `--config` **replaces** the user config (`~/.config/devin/config.json`) rather than layering on top of it, so the overlay is the user's real config (parsed as JSONC) merged with the Zentty hook block for that session. Hooks are collected from every source, so project-level `.devin/hooks.v1.json` / `.devin/config.json` hooks still run alongside ours.
+
+Two consequences worth knowing:
+
+- Devin writes in-session settings changes (permission grants, `/config` edits) back to whatever `--config` path it was given — our disposable overlay. To keep them, Zentty writes a `config.launch.json` snapshot beside the overlay at launch, and after each Devin hook event the CLI diffs the overlay against that snapshot and merges the changed settings (everything except `hooks`) into the real config — `~/.config/devin/config.json` or the user's `--config` file. The real file is re-serialised as plain JSON, so JSONC comments in it are dropped the first time a setting is written back.
+- A user-supplied `devin --config <path>` is consumed by the bootstrap and becomes the overlay's merge source, so the user's choice is preserved.
+
+Devin management subcommands (`auth`, `mcp`, `models`, `doctor`, `rules`, `skills`, `plugins`, `cloud`, `list`, `update`, …) and early-exit flags (`--help`, `--version`) bypass Zentty bootstrap so the real `devin` binary handles them unchanged. `-p`/`--print` is intentionally **not** skipped — Devin fires hooks in print mode, so one-shot runs get pane status too. Set `ZENTTY_DEVIN_HOOKS_DISABLED=1` to bypass the overlay entirely.
+
+Zentty registers these Devin hooks, each calling `zentty ipc agent-event --adapter=devin`:
+
+- `SessionStart` -> session register (slug id) + PID attach + `starting`
+- `SessionEnd` -> clear session + PID mapping
+- `UserPromptSubmit` -> `running`
+- `PreToolUse` -> `running`; `ask_user_question` -> `needs-input` with decision text; `run_subagent`/`sidekick` -> registers a subagent
+- `PostToolUse` -> `running`; `todo_write` -> task progress from `tool_input.todos`; `run_subagent`/`sidekick`/`read_subagent` -> retires the subagent
+- `PermissionRequest` -> `needs-input` with approval text
+- `Stop` -> `idle`
+- `PostCompaction` -> `running`
+
+### Subagent tracking
+
+Devin has no `SubagentStart`/`SubagentStop` events, so lifecycle is inferred from the `run_subagent` or `sidekick` tool call — which one the model uses depends on the configured model (Fusion models delegate via `sidekick`). `PreToolUse` registers an entry keyed by `tool_use_id` (`run_subagent_N` / `toolu_…`) with `profile` as the agent type and `title` as the nickname; `sidekick` calls carry no profile/title, so the entry is fixed to agent type `sidekick`, nickname `Sidekick`, no model badge. A foreground call's `PostToolUse` retires it; a background call's `PostToolUse` (`is_background: true` / `block: false`) re-keys the entry to the real `agent_id=` parsed from the output (`agent_id=sidekick` for the sidekick — there is exactly one per session, and `read_subagent` with `agent_id: "sidekick"` reads it) so a later `read_subagent` completion can retire it. `subagent_explore` maps to the `swe-1-6` model badge; `subagent_general` inherits the parent model and shows no label.
+
+Hooks fired inside a subagent share the parent's `session_id`/`prompt_id` and carry no `agent_id`. A `Stop` arriving while any tool call is still open is therefore a subagent's own turn end — it stays `running` and retires the oldest tracked entry when the open call isn't `run_subagent`/`sidekick` itself. The parent's `Stop` only fires once it has no calls in flight, so `Stop` with an empty slot set is a real `idle`.
+
+### Session restore
+
+Devin session ids are word slugs (`thorn-angora`), resumable with `devin --resume <slug>`. Restore drafts keep the `.sessionID` identity requirement; the slug is validated (`[a-z0-9][a-z0-9-]*`) before it is interpolated into the resume command.
+
+
 ## Pi
 
 Wrapped `pi` launches inject an ephemeral coding-agent extension with `-e <bundle>/pi/extensions/zentty-pi-zentty.js`. The extension shares implementation with OMP via `shared/pi-family/zentty-pi-family-zentty.js` and emits canonical JSON through `zentty ipc agent-event`.
@@ -375,6 +408,17 @@ Same lifecycle events as Pi (`session.start`, `agent.running`, `agent.idle`, `se
 Zentty injects a local OpenCode plugin overlay via the shared agent wrapper. The plugin forwards `session.status`, `session.idle`, permission/question events, and `todo.updated`.
 
 `todo.updated` is normalized inside the plugin into `taskProgressDoneCount` / `taskProgressTotalCount`. The Swift bridge treats those as the authoritative OpenCode task counts and uses them only for the main session's running label.
+
+## Kilo Code
+
+Kilo (Kilo Code CLI, an OpenCode fork) is a bundled manifest agent of family `opencode-plugin`. Zentty injects the same `zentty-opencode-zentty.js` plugin through a per-launch overlay pointed to by `KILO_CONFIG_DIR` — mirroring the OpenCode overlay with the `KILO` env prefix (`KILO_CONFIG`, `KILO_CONFIG_DIR`, `KILO_TUI_CONFIG`, `ZENTTY_KILO_BASE_CONFIG_DIR`).
+
+- `KILO_CONFIG_DIR` is additive in Kilo: the user's `~/.config/kilo` still merges underneath the overlay, and auth/state stay in `~/.local/share/kilo`.
+- Theme sync shares the **Sync OpenCode Theme** setting; when enabled, Zentty redirects `XDG_CONFIG_HOME` / `XDG_STATE_HOME` / `KILO_TUI_CONFIG` at the overlay roots and writes `tui.json` + `themes/` there.
+- Management subcommands and early-exit flags passthrough unchanged (`kilo auth`, `kilo --version`, …). `kilo run` is intentionally wrapped.
+- Set `ZENTTY_KILO_HOOKS_DISABLED=1` to bypass the plugin overlay.
+- Resume uses `kilo --session <sessionId>`; session ids match `^ses_[A-Za-z0-9]+$`.
+- The sidebar icon is the bundled `AgentIconKilo` template asset.
 
 ## Hermes Agent
 
@@ -450,3 +494,97 @@ Earlier Zentty versions wrote to several places that Grok does not actually read
 See the [Agent Status Protocol](agent-status-protocol.md) for the canonical events Zentty expects.
 
 Feedback via `/feedback` inside Grok is welcome.
+
+## Custom agents (manifests)
+
+Zentty supports declarative agent manifests: a JSON file that describes how to wrap an agent CLI without touching Zentty's source. Manifests are loaded from, in order (later sources override earlier ones by `id`):
+
+1. The bundled `ZenttyResources/agents/*.json` directory (`kilo.json` ships there).
+2. Each directory in `ZENTTY_AGENT_MANIFEST_DIRS` (colon-separated, in order).
+3. `~/.config/zentty/agents/*.json`.
+
+Malformed manifests are logged and skipped. At launch, Zentty materializes a thin wrapper per manifest under its runtime directory (`agent-wrappers/<id>/<binary>`) and puts those directories on `PATH`, so typing the binary name inside a pane resolves through Zentty's bootstrap.
+
+### Schema
+
+```jsonc
+{
+  "schemaVersion": 1,                // required, must be 1
+  "id": "my-agent",                  // ^[a-z0-9][a-z0-9-]*$; must not collide with a builtin agent id
+  "displayName": "My Agent",         // unique across manifests and builtin display names; no ';', '=', ','
+  "binaries": ["my-agent"],          // non-empty; no ';', '=', ','; these names get wrapper shims
+  "family": "canonical",             // "canonical" or "opencode-plugin"
+  "canonical": {                     // optional, canonical family only
+    "env": {"MY_AGENT_EVENT_COMMAND": "{cliBin} ipc agent-event"},
+    "prependArguments": []
+  },
+  "opencodePlugin": {                // required when family is "opencode-plugin"
+    "envPrefix": "MYAGENT",          // produces MYAGENT_CONFIG_DIR, MYAGENT_TUI_CONFIG, ZENTTY_MYAGENT_BASE_CONFIG_DIR
+    "configDirName": "my-agent",     // ~/.config/my-agent, xdg-config-home/my-agent, xdg-state-home/my-agent
+    "siblingBinary": ".my-agent"     // optional; launcher-side sibling binary like .opencode/.kilo
+  },
+  "passthrough": {                   // optional; bypasses the bootstrap
+    "subcommands": ["auth", "help"],
+    "flags": ["-h", "--help", "--version"]
+  },
+  "resume": {                        // optional; enables session restore
+    "command": "my-agent --resume {sessionId}",
+    "sessionIdPattern": "^ses_[A-Za-z0-9]+$"
+  },
+  "icon": "AgentIconMyAgent"         // optional; asset-catalog image name for the menu-bar icon
+}
+```
+
+`{sessionId}` and `{workingDirectory}` are the only template variables in `resume.command`; when `sessionIdPattern` is set, captured ids are validated against it before substitution (a non-matching id makes the restore ineligible rather than building a bad command). `id` must not equal a builtin agent id; `displayName` must not equal a builtin display name or another manifest's. Both rules are enforced at load time — a violating manifest is skipped.
+
+### `opencode-plugin` family
+
+For OpenCode forks that share the plugin/config-dir layout (OpenCode, Kilo, …). Zentty builds a per-launch overlay containing a copy of the source config plus `plugins/zentty-opencode-zentty.js`, then sets `<ENVPREFIX>_CONFIG_DIR` at it. The plugin emits canonical events via `zentty ipc agent-event`. The bundled Kilo manifest (passthrough list abridged) is an example:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "kilo",
+  "displayName": "Kilo Code",
+  "binaries": ["kilo"],
+  "family": "opencode-plugin",
+  "icon": "AgentIconKilo",
+  "opencodePlugin": {
+    "envPrefix": "KILO",
+    "configDirName": "kilo",
+    "siblingBinary": ".kilo"
+  },
+  "passthrough": {
+    "subcommands": ["auth", "session", "help"],
+    "flags": ["-h", "--help", "-v", "--version"]
+  },
+  "resume": {
+    "command": "kilo --session {sessionId}",
+    "sessionIdPattern": "^ses_[A-Za-z0-9]+$"
+  }
+}
+```
+
+### `canonical` family
+
+For agents that can emit the [Agent Status Protocol](agent-status-protocol.md) themselves. Zentty sets `ZENTTY_AGENT_TOOL`, `ZENTTY_AGENT_CANONICAL_NAME`, and the manifest's `canonical.env` (with `{cliBin}` expanded to `ZENTTY_CLI_BIN`), prepends `canonical.prependArguments`, and emits a `session.start` event before exec. The agent's hooks are expected to call `$ZENTTY_AGENT_EVENT_COMMAND` (or an env var it points at) per the protocol doc. Example:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "my-agent",
+  "displayName": "My Agent",
+  "binaries": ["my-agent"],
+  "family": "canonical",
+  "canonical": {
+    "env": { "MY_AGENT_EVENT_COMMAND": "{cliBin} ipc agent-event" }
+  },
+  "passthrough": { "flags": ["--version", "--help"] },
+  "resume": {
+    "command": "my-agent --resume {sessionId}",
+    "sessionIdPattern": "^agent_[a-z0-9]+$"
+  }
+}
+```
+
+If `ZENTTY_CLI_BIN` is not in the launch environment, the canonical plan degrades to a direct launch (no env expansion, no prelaunch `session.start`).
