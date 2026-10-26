@@ -75,6 +75,7 @@ final class SidebarWorklaneRowButton: NSButton {
     private var isPaneRowHovered = false
     private var trackingArea: NSTrackingArea?
     private var heightConstraint: NSLayoutConstraint?
+    private var needsSuperviewLayoutForHeightChange = false
     private var topLabelLeadingConstraint: NSLayoutConstraint?
     private var textStackTopConstraint: NSLayoutConstraint?
     private var textStackBottomConstraint: NSLayoutConstraint?
@@ -167,6 +168,19 @@ final class SidebarWorklaneRowButton: NSButton {
         chrome.updateTintFrame(bounds)
 
         applyResolvedSummary(animated: false)
+
+        // The row height depends on the row's own width (a pane whose title
+        // no longer fits beside its branch moves the branch to an extra
+        // line). That width is only known once the superview has placed us,
+        // so a new height computed here or in `setFrameSize` lands after the
+        // superview already finished its pass and would otherwise stay
+        // unapplied: the row keeps its old frame and its content spills into
+        // the next row. Ask the superview for one more pass; it converges
+        // because the width does not change again.
+        if needsSuperviewLayoutForHeightChange {
+            needsSuperviewLayoutForHeightChange = false
+            superview?.needsLayout = true
+        }
     }
 
     // MARK: - Setup
@@ -704,6 +718,9 @@ final class SidebarWorklaneRowButton: NSButton {
 #if DEBUG
             contentStackReplacementCountForTesting &+= 1
 #endif
+        }
+        if heightConstraint?.constant != renderPlan.rowHeight {
+            needsSuperviewLayoutForHeightChange = true
         }
         heightConstraint?.constant = renderPlan.rowHeight
         invalidateIntrinsicContentSize()

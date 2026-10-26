@@ -3081,6 +3081,185 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         )
     }
 
+    // MARK: - Row height follows the laid-out width
+
+    func test_narrowing_row_regrows_when_branch_moves_to_its_own_line() throws {
+        let harness = makeStackedRowsHarness(width: branchInlineWidth() + 4)
+        harness.row.configure(with: makeBranchWrapSummary(), theme: ZenttyTheme.fallback(for: nil), animated: false)
+        harness.layout()
+        let inlineHeight = harness.row.frame.height
+
+        harness.setWidth(branchInlineWidth() - 4)
+        harness.layout()
+
+        XCTAssertGreaterThan(harness.row.frame.height, inlineHeight)
+        try assertRowFitsItsContent(harness)
+    }
+
+    func test_widening_row_shrinks_when_branch_moves_back_inline() throws {
+        let harness = makeStackedRowsHarness(width: branchInlineWidth() - 4)
+        harness.row.configure(with: makeBranchWrapSummary(), theme: ZenttyTheme.fallback(for: nil), animated: false)
+        harness.layout()
+        let adaptiveHeight = harness.row.frame.height
+
+        harness.setWidth(branchInlineWidth() + 4)
+        harness.layout()
+
+        XCTAssertLessThan(harness.row.frame.height, adaptiveHeight)
+        try assertRowFitsItsContent(harness)
+    }
+
+    func test_row_configured_before_it_has_width_takes_height_of_laid_out_width() throws {
+        let width = branchInlineWidth() - 4
+        let harness = makeStackedRowsHarness(width: width)
+        let summary = makeBranchWrapSummary()
+        harness.row.configure(with: summary, theme: ZenttyTheme.fallback(for: nil), animated: false)
+
+        harness.layout()
+
+        XCTAssertEqual(
+            harness.row.frame.height,
+            SidebarWorklaneRowLayout(summary: summary, availableWidth: width).rowHeight,
+            accuracy: 0.5
+        )
+        try assertRowFitsItsContent(harness)
+    }
+
+    func test_status_line_added_by_configure_grows_row() throws {
+        let harness = makeStackedRowsHarness(width: 300)
+        let theme = ZenttyTheme.fallback(for: nil)
+        harness.row.configure(with: makeBranchWrapSummary(), theme: theme, animated: false)
+        harness.layout()
+        let heightWithoutStatus = harness.row.frame.height
+
+        harness.row.configure(with: makeBranchWrapSummary(secondPaneStatusText: "Agent ready"), theme: theme, animated: false)
+        harness.layout()
+
+        XCTAssertGreaterThan(harness.row.frame.height, heightWithoutStatus)
+        try assertRowFitsItsContent(harness)
+    }
+
+    private struct StackedRowsHarness {
+        let window: NSWindow
+        let row: SidebarWorklaneRowButton
+        let next: SidebarWorklaneRowButton
+        let widthConstraint: NSLayoutConstraint
+
+        func setWidth(_ width: CGFloat) {
+            widthConstraint.constant = width
+        }
+
+        func layout() {
+            window.layoutIfNeeded()
+        }
+    }
+
+    /// Two worklane rows in a vertical stack, like the sidebar list, hosted in
+    /// a window so layout runs through the window's own pass. The window is
+    /// never ordered on screen.
+    private func makeStackedRowsHarness(width: CGFloat) -> StackedRowsHarness {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        ).prepareForAppKitTesting()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+        window.contentView = container
+        addTeardownBlock { @MainActor in
+            window.contentView = nil
+            window.close()
+        }
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(stack)
+
+        let row = SidebarWorklaneRowButton(worklaneID: WorklaneID("worklane-main"), reducedMotionProvider: { true })
+        let next = SidebarWorklaneRowButton(worklaneID: WorklaneID("worklane-next"), reducedMotionProvider: { true })
+        stack.addArrangedSubview(row)
+        stack.addArrangedSubview(next)
+        next.configure(with: makeSummary(primaryText: "Next worklane"), theme: ZenttyTheme.fallback(for: nil), animated: false)
+
+        let widthConstraint = stack.widthAnchor.constraint(equalToConstant: width)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            widthConstraint,
+            row.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+            next.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            next.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+        ])
+        return StackedRowsHarness(window: window, row: row, next: next, widthConstraint: widthConstraint)
+    }
+
+    private func assertRowFitsItsContent(
+        _ harness: StackedRowsHarness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let row = harness.row
+        let summary = try XCTUnwrap(row.debugAccessForTesting.currentSummary, file: file, line: line)
+        let expectedHeight = SidebarWorklaneRowLayout(summary: summary, availableWidth: row.bounds.width).rowHeight
+        XCTAssertEqual(row.frame.height, expectedHeight, accuracy: 0.5, "row frame keeps a stale height", file: file, line: line)
+
+        for container in row.debugAccessForTesting.paneRowContainers.prefix(summary.paneRows.count) {
+            let frameInRow = container.convert(container.bounds, to: row)
+            XCTAssertLessThanOrEqual(frameInRow.maxY, row.bounds.maxY + 0.5, "pane row spills out of its worklane", file: file, line: line)
+            XCTAssertGreaterThanOrEqual(frameInRow.minY, row.bounds.minY - 0.5, "pane row spills out of its worklane", file: file, line: line)
+        }
+        XCTAssertFalse(
+            row.frame.insetBy(dx: 0, dy: 0.5).intersects(harness.next.frame),
+            "worklane rows overlap",
+            file: file,
+            line: line
+        )
+    }
+
+    /// Smallest row width at which the first pane's title and branch still
+    /// share one line; one point narrower moves the branch to its own line.
+    private func branchInlineWidth() -> CGFloat {
+        let paneRow = makeBranchWrapSummary().paneRows[0]
+        var width: CGFloat = 120
+        while SidebarWorklaneRowLayout.paneRowPresentationMode(for: paneRow, availableWidth: width) == .adaptive {
+            width += 1
+        }
+        return width
+    }
+
+    private func makeBranchWrapSummary(secondPaneStatusText: String? = nil) -> WorklaneSidebarSummary {
+        makeSummary(
+            topLabel: "ESTATE ATLAS",
+            primaryText: "Spatial Trace Layered Floor Plan",
+            paneRows: [
+                WorklaneSidebarPaneRow(
+                    paneID: PaneID("worklane-main-floor-plan"),
+                    primaryText: "Spatial Trace Layered Floor Plan",
+                    trailingText: "main",
+                    detailText: "…/estate-atlas",
+                    statusText: nil,
+                    attentionState: nil,
+                    isFocused: true,
+                    isWorking: false
+                ),
+                WorklaneSidebarPaneRow(
+                    paneID: PaneID("worklane-main-security-audit"),
+                    primaryText: "Security Audit",
+                    trailingText: "main",
+                    detailText: "…/estate-atlas",
+                    statusText: secondPaneStatusText,
+                    attentionState: nil,
+                    isFocused: false,
+                    isWorking: false
+                ),
+            ]
+        )
+    }
+
     private func makeRow(
         width: CGFloat = 280,
         height: CGFloat = 72,
