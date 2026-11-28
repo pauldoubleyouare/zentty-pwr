@@ -24,7 +24,9 @@
 ## What's different here
 
 - **Worklane borders.** Each worklane group is outlined with a 2-3px border in its own color, so lane boundaries read at a glance instead of blending into one long list.
-- **Neon worklane palette.** Higher-chroma complementary colors, with saturation and luminance adjusted per light/dark appearance so they stay legible either way.
+- **Neon worklane palette.** 24 higher-chroma colors in a 6×4 picker, with saturation and luminance adjusted per light/dark appearance so they stay legible either way.
+- **Collapsible worklanes.** The chevron on a worklane title (or right-click → Collapse Worklane, or View → Collapse All Worklanes) folds the lane to one line, such as "4 panes · 1 working · 2 need you". A red count on a collapsed lane shows how many panes are waiting on you or have a reply you haven't seen.
+- **Pane rows show the latest activity.** Under each pane title is your last prompt ("You: …") or the agent's last reply (from Claude Code hooks). Within a worklane the most recently active pane sorts first, and the order holds still while the pointer is over the sidebar. The working-directory line, listening ports and scroll bar are gone; `show_server_ports = true` under `[sidebar]` brings the ports back.
 - **`--json` actually works on `list` commands.** Upstream accepts the flag but the parent command consumed it before the subcommand could see it, so the human table printed regardless. Fixed by sharing one options group instead of declaring the flag twice.
 - **Pane and worklane JSON carry stable identity.** Each object now includes its raw ID plus the full, untruncated title, so an external tool can resolve a pane ID to its current title. The human tables still truncate, as before.
 - **Distinct name and icon.** The app installs as `Zentty-PWR.app` and ships its own icon, so it is never confused with an upstream install. The bundle identifier is deliberately unchanged, which keeps existing worklane and session state intact.
