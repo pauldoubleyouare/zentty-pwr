@@ -418,6 +418,7 @@ Colors:
 
 ```text
 red orange amber yellow lime green teal cyan blue indigo purple pink
+crimson scarlet kelly emerald cerulean sapphire royal iris violet orchid magenta rose
 ```
 
 Examples:

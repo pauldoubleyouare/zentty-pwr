@@ -43,7 +43,7 @@ final class CommandPaletteWorklaneColorTests: XCTestCase {
         XCTAssertEqual(results.items.first?.item.id, .restoredCommand(paneID: paneID))
     }
 
-    func test_builder_emits_13_worklane_color_items() {
+    func test_builder_emits_one_item_per_color_plus_reset() {
         let items = CommandPaletteItemBuilder.buildWorklaneColorItems()
         XCTAssertEqual(items.count, WorklaneColor.allCases.count + 1)
         XCTAssertTrue(items.allSatisfy { $0.family == .worklaneColor })

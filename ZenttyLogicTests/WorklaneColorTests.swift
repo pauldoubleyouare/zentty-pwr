@@ -66,30 +66,49 @@ final class WorklaneColorTests: XCTestCase {
         }
     }
 
-    /// A picker of twelve is only useful if a user can tell which lane is which
-    /// at a glance, so no two hues may perceptually collapse together.
+    /// A picker of twenty-four is only useful if a user can tell which lane is
+    /// which at a glance, so no two hues may perceptually collapse together.
+    ///
+    /// Measured as OKLab ΔE (×100), where a just-noticeable difference is
+    /// about 2. The floor of 6.5 is roughly three JNDs. The old sRGB floor
+    /// (0.19) is not perceptually uniform and stopped working at 24 colors: it
+    /// rejects light green against emerald (0.18 sRGB) although the two sit
+    /// 7.9 OKLab ΔE apart.
     func test_no_two_hues_collapse_into_each_other() {
+        let minimumDistance = 6.5
+        // Lime and green shipped 3.7 apart on light before this check existed.
+        // Both are frozen originals (persisted raw values, known by sight), so
+        // that one pair is held to the shipped distance instead.
+        let grandfathered: [NSAppearance.Name: [Set<WorklaneColor>: Double]] = [
+            .aqua: [[.lime, .green]: 3.5],
+        ]
+
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             let tints = WorklaneColor.allCases.map {
                 ($0, resolvedTint($0, appearance: appearance))
             }
             for index in tints.indices {
                 for other in tints.indices where other > index {
-                    XCTAssertGreaterThan(
-                        tints[index].1.srgbDistance(to: tints[other].1),
-                        0.19,
-                        "\(tints[index].0.rawValue) and \(tints[other].0.rawValue) are too close "
-                            + "to tell apart on \(appearance.rawValue)"
+                    let pair: Set = [tints[index].0, tints[other].0]
+                    let required = grandfathered[appearance]?[pair] ?? minimumDistance
+                    let distance = oklabDistance(tints[index].1, tints[other].1)
+                    XCTAssertGreaterThanOrEqual(
+                        distance,
+                        required,
+                        "\(tints[index].0.rawValue) and \(tints[other].0.rawValue) are only "
+                            + String(format: "%.2f", distance)
+                            + " OKLab ΔE apart on \(appearance.rawValue)"
                     )
                 }
             }
         }
     }
 
-    /// The palette is twelve hues arranged as six complementary pairs, so any
+    /// The original twelve hues are arranged as six complementary pairs, so any
     /// two lanes a user picks off opposite sides of the wheel read as a
-    /// deliberate combination.
-    func test_palette_is_six_complementary_pairs() throws {
+    /// deliberate combination. The twelve additions separate on lightness and
+    /// chroma instead, so they are not paired.
+    func test_original_wheel_is_six_complementary_pairs() throws {
         let pairs: [(WorklaneColor, WorklaneColor)] = [
             (.red, .teal),
             (.orange, .cyan),
@@ -209,5 +228,37 @@ final class WorklaneColorTests: XCTestCase {
 
     private func hue(of color: NSColor) -> CGFloat? {
         hsb(of: color)?.hue
+    }
+
+    /// Euclidean distance in OKLab (Björn Ottosson, 2020), scaled by 100 so a
+    /// just-noticeable difference is about 2.
+    private func oklabDistance(_ lhs: NSColor, _ rhs: NSColor) -> Double {
+        let a = oklab(lhs)
+        let b = oklab(rhs)
+        let dL = a.l - b.l
+        let dA = a.a - b.a
+        let dB = a.b - b.b
+        return (dL * dL + dA * dA + dB * dB).squareRoot() * 100
+    }
+
+    private func oklab(_ color: NSColor) -> (l: Double, a: Double, b: Double) {
+        let srgb = color.srgbClamped
+        func linear(_ channel: CGFloat) -> Double {
+            let value = Double(channel)
+            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let r = linear(srgb.redComponent)
+        let g = linear(srgb.greenComponent)
+        let b = linear(srgb.blueComponent)
+
+        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+
+        return (
+            l: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        )
     }
 }
