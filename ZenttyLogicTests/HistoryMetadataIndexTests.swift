@@ -438,17 +438,21 @@ final class HistoryMetadataIndexTests: XCTestCase {
                      "flaky", "test", "sidebar", "render", "build", "index", "search", "worker"]
         let repos = (0..<40).map { "/nonexistent-zt/src/repo\($0)" }
         let sessions: [AgentHistorySessionSummary] = (0..<10_000).map { i in
-            let title = (0..<4).map { words[(i * 7 + $0 * 5 + i / 13) % words.count] }.joined(separator: " ")
+            let title: String = (0..<4).map { (j: Int) -> String in words[(i * 7 + j * 5 + i / 13) % words.count] }.joined(separator: " ")
+            let agent: AgentHistoryAgent = AgentHistoryAgent.allCases[i % AgentHistoryAgent.allCases.count]
+            let repo: String = repos[i % repos.count]
+            let branch: String = i % 3 == 0 ? "feature/\(words[i % words.count])-\(i)" : "main"
+            let openedDaysAgo: Double? = i % 11 == 0 ? nil : Double(i % 30)
             return session(
                 Int64(i + 1),
                 title: "\(title) \(i)",
-                agent: AgentHistoryAgent.allCases[i % AgentHistoryAgent.allCases.count],
-                cwd: repos[i % repos.count] + "/Sources",
-                mainRepoRoot: repos[i % repos.count],
-                branch: i % 3 == 0 ? "feature/\(words[i % words.count])-\(i)" : "main",
+                agent: agent,
+                cwd: repo + "/Sources",
+                mainRepoRoot: repo,
+                branch: branch,
                 updatedDaysAgo: Double(i % 365),
                 opens: i % 11,
-                openedDaysAgo: i % 11 == 0 ? nil : Double(i % 30)
+                openedDaysAgo: openedDaysAgo
             )
         }
         let index = makeIndex(sessions)
