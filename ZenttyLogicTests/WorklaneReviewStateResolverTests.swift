@@ -332,11 +332,11 @@ final class WorklaneReviewStateResolverTests: XCTestCase {
         ])
     }
 
-    func test_resolver_skips_github_commands_when_origin_is_not_github() async {
+    func test_resolver_skips_review_commands_when_remote_host_is_not_supported() async {
         let runner = StubGHRunner(
             gitRepositoryProbeResult: .stdout(".git\n"),
             gitBranchResult: .stdout("main\n"),
-            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            gitRemoteResult: .stdout("git@bitbucket.org:zenjoy/zentty.git\n"),
             prViewResult: .json(#"{"number":128,"url":"https://example.com/pr/128","isDraft":false,"state":"OPEN"}"#)
         )
         let resolver = WorklaneReviewStateResolver(runner: runner)
@@ -354,6 +354,285 @@ final class WorklaneReviewStateResolverTests: XCTestCase {
             .init(arguments: ["git", "remote", "get-url", "origin"], currentDirectoryPath: "/tmp/project"),
             .init(arguments: ["git", "remote"], currentDirectoryPath: "/tmp/project"),
         ])
+    }
+
+    func test_resolver_queries_glab_with_full_project_url_for_gitlab_com_remote() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            prViewResult: .json(#"{"iid":128,"web_url":"https://gitlab.com/zenjoy/zentty/-/merge_requests/128","state":"opened","draft":false,"has_conflicts":false,"detailed_merge_status":"mergeable","head_pipeline":{"status":"success"}}"#),
+            mrListResult: .json(#"[{"iid":128,"state":"opened","draft":false}]"#)
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.number, 128)
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.url?.absoluteString, "https://gitlab.com/zenjoy/zentty/-/merge_requests/128")
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.state, .open)
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.kind, .mergeRequest)
+        XCTAssertEqual(resolution.reviewState?.reviewChips.map(\.text), ["Checks passed"])
+        XCTAssertEqual(resolution.reviewState?.checksState, .passed)
+
+        let calls = await runner.calls
+        XCTAssertEqual(calls.last?.arguments, ["glab", "mr", "view", "128", "-R", "https://gitlab.com/zenjoy/zentty", "-F", "json"])
+    }
+
+    func test_resolver_keeps_subgroups_for_self_hosted_gitlab_remote() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("feature/x\n"),
+            gitRemoteResult: .stdout("git@gitlab.tools.example.com:products/platform/admin-ui.git\n"),
+            mrListResult: .json("[]")
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "feature/x")
+
+        XCTAssertEqual(
+            resolution.reviewState?.branchURL?.absoluteString,
+            "https://gitlab.tools.example.com/products/platform/admin-ui/-/tree/feature/x"
+        )
+        let calls = await runner.calls
+        XCTAssertEqual(calls.last?.arguments, ["glab", "mr", "list", "--all", "--source-branch", "feature/x", "-R", "https://gitlab.tools.example.com/products/platform/admin-ui", "-F", "json"])
+    }
+
+    func test_resolver_returns_branch_only_when_glab_lists_no_merge_request() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            mrListResult: .json("[]")
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(resolution.reviewState?.branch, "main")
+        XCTAssertNil(resolution.reviewState?.pullRequest)
+        XCTAssertEqual(resolution.reviewState?.reviewRefreshFailed, false)
+    }
+
+    func test_resolver_prefers_open_merge_request_over_newer_merged_one() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            prViewResult: .json(#"{"iid":4,"state":"opened","draft":false}"#),
+            mrListResult: .json(#"[{"iid":9,"state":"merged","draft":false},{"iid":4,"state":"opened","draft":false}]"#)
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.number, 4)
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.state, .open)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.last?.arguments.prefix(4), ["glab", "mr", "view", "4"])
+    }
+
+    func test_resolver_uses_most_recent_merge_request_when_none_is_open_without_viewing_it() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            mrListResult: .json(#"[{"iid":13,"state":"merged","draft":false},{"iid":11,"state":"closed","draft":false}]"#)
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.number, 13)
+        XCTAssertEqual(resolution.reviewState?.reviewChips.map(\.text), ["Merged"])
+        let calls = await runner.calls
+        XCTAssertEqual(calls.last?.arguments.prefix(3), ["glab", "mr", "list"])
+    }
+
+    func test_resolver_ignores_merge_request_opened_from_a_fork_with_the_same_branch_name() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            prViewResult: .json(#"{"iid":5,"state":"opened","draft":false}"#),
+            mrListResult: .json(#"[{"iid":5,"state":"opened","draft":false,"source_project_id":2,"target_project_id":1}]"#)
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(resolution.reviewState?.branch, "main")
+        XCTAssertNil(resolution.reviewState?.pullRequest)
+    }
+
+    func test_resolver_treats_numeric_branch_name_as_a_branch() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("123\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            prViewResult: .json(#"{"iid":7,"state":"opened","draft":false}"#),
+            mrListResult: .json(#"[{"iid":7,"state":"opened","draft":false}]"#)
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "123")
+
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.number, 7)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.dropLast().last?.arguments, ["glab", "mr", "list", "--source-branch", "123", "-R", "https://gitlab.com/zenjoy/zentty", "-F", "json"])
+        XCTAssertEqual(calls.last?.arguments, ["glab", "mr", "view", "7", "-R", "https://gitlab.com/zenjoy/zentty", "-F", "json"])
+    }
+
+    func test_resolver_searches_open_merge_requests_before_all_states() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            mrListResult: .json("[]")
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        _ = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        let listCalls = await runner.calls.map(\.arguments).filter { Array($0.prefix(3)) == ["glab", "mr", "list"] }
+        XCTAssertEqual(listCalls, [
+            ["glab", "mr", "list", "--source-branch", "main", "-R", "https://gitlab.com/zenjoy/zentty", "-F", "json"],
+            ["glab", "mr", "list", "--all", "--source-branch", "main", "-R", "https://gitlab.com/zenjoy/zentty", "-F", "json"],
+        ])
+    }
+
+    func test_git_remote_host_info_classifies_host_without_its_port() {
+        let info = GitRemoteHostInfo.parse(remoteURL: "https://bitbucket.org:443/team/repo.git")
+
+        XCTAssertEqual(info?.kind, .bitbucket)
+        XCTAssertEqual(info?.branchURL(branch: "main")?.absoluteString, "https://bitbucket.org:443/team/repo/src/main")
+    }
+
+    func test_git_remote_host_info_keeps_https_port_in_project_url() {
+        let info = GitRemoteHostInfo.parse(remoteURL: "https://gitlab.example.com:8443/group/sub/app.git")
+
+        XCTAssertEqual(info?.kind, .gitlab)
+        XCTAssertEqual(info?.projectURL, "https://gitlab.example.com:8443/group/sub/app")
+    }
+
+    func test_resolver_keeps_branch_link_when_glab_is_unavailable() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+            mrListResult: .failure(stderr: "Unable to locate executable for command: glab")
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(resolution.reviewState?.branch, "main")
+        XCTAssertEqual(resolution.reviewState?.branchURL?.absoluteString, "https://gitlab.com/zenjoy/zentty/-/tree/main")
+        XCTAssertNil(resolution.reviewState?.pullRequest)
+        XCTAssertEqual(resolution.reviewState?.reviewRefreshFailed, false)
+    }
+
+    func test_resolver_preserves_merge_request_when_glab_refresh_fails() async {
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("main\n")],
+            gitRemoteResults: [.stdout("git@gitlab.com:zenjoy/zentty.git\n")],
+            prViewResults: [
+                .json(#"{"iid":9,"web_url":"https://gitlab.com/zenjoy/zentty/-/merge_requests/9","state":"opened","draft":false}"#),
+                .failure(stderr: "502 Bad Gateway"),
+            ]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        _ = await resolver.resolve(path: "/tmp/project", branch: "main")
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main", forceReload: true)
+
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.number, 9)
+        XCTAssertEqual(resolution.reviewState?.reviewRefreshFailed, true)
+    }
+
+    func test_resolver_drops_merge_request_when_glab_no_longer_finds_one() async {
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("main\n")],
+            gitRemoteResults: [.stdout("git@gitlab.com:zenjoy/zentty.git\n")],
+            prViewResults: [.json(#"{"iid":1,"state":"opened","draft":false}"#)],
+            mrListResults: [
+                .json(#"[{"iid":1,"state":"opened","draft":false}]"#),
+                .json("[]"),
+            ]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        _ = await resolver.resolve(path: "/tmp/project", branch: "main")
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main", forceReload: true)
+
+        XCTAssertNil(resolution.reviewState?.pullRequest)
+        XCTAssertEqual(resolution.reviewState?.reviewRefreshFailed, false)
+    }
+
+    func test_resolver_flags_failed_refresh_when_glab_output_cannot_be_decoded() async {
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("main\n")],
+            gitRemoteResults: [.stdout("git@gitlab.com:zenjoy/zentty.git\n")],
+            prViewResults: [
+                .json(#"{"iid":9,"state":"opened","draft":false}"#),
+                .stdout("not json"),
+            ]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        _ = await resolver.resolve(path: "/tmp/project", branch: "main")
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main", forceReload: true)
+
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.number, 9)
+        XCTAssertEqual(resolution.reviewState?.reviewRefreshFailed, true)
+    }
+
+    func test_resolver_maps_merge_request_states_to_expected_chips() async {
+        let cases: [(json: String, state: WorklanePullRequestState, chips: [String], checks: WorklaneChecksState)] = [
+            (#"{"iid":1,"state":"opened","draft":true,"head_pipeline":{"status":"failed"}}"#, .draft, ["Draft", "1 failing"], .failing),
+            (#"{"iid":2,"state":"merged","draft":false,"head_pipeline":null}"#, .merged, ["Merged"], .none),
+            (#"{"iid":3,"state":"closed","draft":false,"head_pipeline":null}"#, .closed, ["Closed"], .none),
+            (#"{"iid":4,"state":"opened","draft":false,"has_conflicts":true,"detailed_merge_status":"not_approved","head_pipeline":{"status":"running"}}"#, .open, ["Review required", "Running", "Conflicts"], .running),
+            (#"{"iid":5,"state":"opened","draft":false,"detailed_merge_status":"requested_changes","head_pipeline":{"status":"canceled"}}"#, .open, ["Changes requested", "1 failing"], .failing),
+            (#"{"iid":6,"state":"opened","draft":false,"head_pipeline":{"status":"skipped"}}"#, .open, ["Ready"], .none),
+            (#"{"iid":7,"state":"opened","draft":false,"head_pipeline":{"status":"manual"}}"#, .open, ["Manual action"], .none),
+        ]
+
+        for testCase in cases {
+            let runner = StubGHRunner(
+                gitBranchResult: .stdout("main\n"),
+                gitRemoteResult: .stdout("git@gitlab.com:zenjoy/zentty.git\n"),
+                prViewResult: .json(testCase.json),
+                mrListResult: .json("[\(testCase.json)]")
+            )
+            let resolver = WorklaneReviewStateResolver(runner: runner)
+
+            let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+            XCTAssertEqual(resolution.reviewState?.pullRequest?.state, testCase.state)
+            XCTAssertEqual(resolution.reviewState?.reviewChips.map(\.text), testCase.chips)
+            XCTAssertEqual(resolution.reviewState?.checksState, testCase.checks)
+        }
+    }
+
+    func test_resolver_prefers_upstream_gitlab_remote_over_github_origin() async {
+        let runner = StubGHRunner(
+            gitBranchResult: .stdout("main\n"),
+            gitUpstreamRemoteResult: .stdout("corp\n"),
+            additionalGitRemoteResults: [
+                "corp": [.stdout("https://gitlab.example.com/group/app.git\n")],
+            ],
+            prViewResult: .json(#"{"iid":3,"state":"opened","draft":false}"#)
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner)
+
+        let resolution = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(resolution.reviewState?.pullRequest?.kind, .mergeRequest)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.last?.arguments.first, "glab")
+    }
+
+    func test_pull_request_summary_labels_follow_the_forge_vocabulary() {
+        let pullRequest = WorklanePullRequestSummary(number: 12, url: nil, state: .open)
+        let mergeRequest = WorklanePullRequestSummary(number: 12, url: nil, state: .open, kind: .mergeRequest)
+
+        XCTAssertEqual(pullRequest.shortLabel, "PR #12")
+        XCTAssertEqual(pullRequest.longLabel, "pull request #12")
+        XCTAssertEqual(mergeRequest.shortLabel, "MR !12")
+        XCTAssertEqual(mergeRequest.longLabel, "merge request !12")
+        XCTAssertEqual(mergeRequest.capitalizedLongLabel, "Merge request !12")
     }
 
     func test_resolver_uses_non_origin_github_remote_when_origin_is_not_github() async {
@@ -960,6 +1239,142 @@ final class WorklaneReviewStateResolverTests: XCTestCase {
         XCTAssertEqual(viewCalls.count, 2)
     }
 
+    // MARK: - Discovery TTL
+
+    private static let openPullRequest = #"{"number":1,"url":"https://example.com/pr/1","isDraft":false,"state":"OPEN"}"#
+
+    func test_remote_change_is_picked_up_after_discovery_ttl() async {
+        let clock = TestClock(start: Date(timeIntervalSince1970: 1_000_000))
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("main\n")],
+            gitRemoteResults: [
+                .stdout("git@github.com:acme/old.git\n"),
+                .stdout("git@github.com:acme/new.git\n"),
+            ],
+            prViewResults: [.json(Self.openPullRequest)]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner, now: { clock.now })
+
+        let first = await resolver.resolve(path: "/tmp/project", branch: "main")
+        XCTAssertEqual(first.reviewState?.branchURL?.absoluteString, "https://github.com/acme/old/tree/main")
+
+        clock.advance(by: 90)
+        let second = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(second.reviewState?.branchURL?.absoluteString, "https://github.com/acme/new/tree/main")
+        let repositories = await pullRequestViewRepositories(of: runner)
+        XCTAssertEqual(repositories, ["acme/old", "acme/new"])
+    }
+
+    func test_added_remote_replaces_cached_no_github_result() async {
+        let clock = TestClock(start: Date(timeIntervalSince1970: 1_000_000))
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("main\n")],
+            gitRemoteResults: [
+                .stdout("git@gitlab.com:acme/project.git\n"),
+                .stdout("git@github.com:acme/project.git\n"),
+            ],
+            prViewResults: [.json(Self.openPullRequest)]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner, now: { clock.now })
+
+        let first = await resolver.resolve(path: "/tmp/project", branch: "main")
+        XCTAssertNil(first.reviewState?.pullRequest)
+
+        clock.advance(by: 90)
+        let second = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(second.reviewState?.pullRequest?.number, 1)
+        let repositories = await pullRequestViewRepositories(of: runner)
+        XCTAssertEqual(repositories, ["acme/project"])
+    }
+
+    func test_forced_refresh_within_ttl_reuses_discovery() async {
+        let clock = TestClock(start: Date(timeIntervalSince1970: 1_000_000))
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("main\n")],
+            gitRemoteResults: [
+                .stdout("git@github.com:acme/old.git\n"),
+                .stdout("git@github.com:acme/new.git\n"),
+            ],
+            prViewResults: [.json(Self.openPullRequest)]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner, now: { clock.now })
+
+        for elapsed in [0, 89] as [TimeInterval] {
+            clock.advance(by: elapsed)
+            _ = await resolver.refreshPaneForTesting(
+                repoRoot: "/tmp/project",
+                branch: "main",
+                paneID: PaneID("pane-main"),
+                forceReload: true
+            )
+        }
+
+        let repositories = await pullRequestViewRepositories(of: runner)
+        XCTAssertEqual(repositories, ["acme/old", "acme/old"])
+    }
+
+    func test_branch_url_keeps_the_first_consulted_remote_after_rediscovery() async {
+        let clock = TestClock(start: Date(timeIntervalSince1970: 1_000_000))
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("main\n")],
+            gitRemoteListResults: [.stdout("origin\nmirror\n")],
+            gitRemoteResults: [.stdout("git@gitlab.com:acme/project.git\n")],
+            additionalGitRemoteResults: [
+                "mirror": [.stdout("git@bitbucket.org:acme/project.git\n")],
+            ],
+            prViewResults: [.failure(stderr: "unused")]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner, now: { clock.now })
+
+        _ = await resolver.resolve(path: "/tmp/project", branch: "main")
+        clock.advance(by: 90)
+        let second = await resolver.resolve(path: "/tmp/project", branch: "main")
+
+        XCTAssertEqual(second.reviewState?.branchURL?.host, "gitlab.com")
+    }
+
+    func test_branch_url_follows_each_branch_remote_while_discovery_is_cached() async {
+        let clock = TestClock(start: Date(timeIntervalSince1970: 1_000_000))
+        let runner = StubGHRunner(
+            gitBranchResults: [.stdout("feature\n")],
+            gitUpstreamRemoteResults: [.stdout("fork\n"), .stdout("upstream\n")],
+            additionalGitRemoteResults: [
+                "fork": [.stdout("git@github.com:me/project.git\n")],
+                "upstream": [.stdout("git@github.com:org/project.git\n")],
+            ],
+            prViewResults: [.json(Self.openPullRequest)]
+        )
+        let resolver = WorklaneReviewStateResolver(runner: runner, now: { clock.now })
+
+        let feature = await resolver.resolve(path: "/tmp/project", branch: "feature")
+        XCTAssertEqual(feature.reviewState?.branchURL?.absoluteString, "https://github.com/me/project/tree/feature")
+        let main = await resolver.resolve(path: "/tmp/project", branch: "main")
+        XCTAssertEqual(main.reviewState?.branchURL?.absoluteString, "https://github.com/org/project/tree/main")
+
+        // The poll bypasses the resolution cache but reuses discovery.
+        clock.advance(by: 10)
+        let refreshed = await resolver.refreshPaneForTesting(
+            repoRoot: "/tmp/project",
+            branch: "feature",
+            paneID: PaneID("pane-main"),
+            forceReload: true
+        )
+
+        XCTAssertEqual(refreshed?.reviewState?.branchURL?.absoluteString, "https://github.com/me/project/tree/feature")
+        let repositories = await pullRequestViewRepositories(of: runner)
+        XCTAssertEqual(repositories, ["me/project", "org/project", "me/project"])
+    }
+
+    private func pullRequestViewRepositories(of runner: StubGHRunner) async -> [String] {
+        await runner.calls
+            .filter { Array($0.arguments.prefix(3)) == ["gh", "pr", "view"] }
+            .compactMap { call in
+                call.arguments.firstIndex(of: "--repo").map { call.arguments[$0 + 1] }
+            }
+    }
+
     // MARK: - Failure visibility
 
     func test_resolver_flags_refresh_failed_and_preserves_data_on_transient_failure() async {
@@ -1099,6 +1514,7 @@ private actor StubGHRunner: WorklaneReviewCommandRunning {
     private var gitRemoteResults: [ResultFixture]
     private var additionalGitRemoteResults: [String: [ResultFixture]]
     private var prViewResults: [ResultFixture]
+    private var mrListResults: [ResultFixture]
     private(set) var calls: [Invocation] = []
     private var holdsPRView = false
     private var heldPRViewContinuations: [CheckedContinuation<Void, Never>] = []
@@ -1111,7 +1527,8 @@ private actor StubGHRunner: WorklaneReviewCommandRunning {
         gitRemoteListResult: ResultFixture = .stdout("origin\n"),
         gitRemoteResult: ResultFixture = .stdout("git@github.com:zenjoy/zentty.git\n"),
         additionalGitRemoteResults: [String: [ResultFixture]] = [:],
-        prViewResult: ResultFixture = .failure(stderr: "missing prViewResult fixture")
+        prViewResult: ResultFixture = .failure(stderr: "missing prViewResult fixture"),
+        mrListResult: ResultFixture = .json(#"[{"iid":1,"state":"opened","draft":false}]"#)
     ) {
         self.gitRepositoryProbeResults = [gitRepositoryProbeResult]
         self.gitBranchResults = [gitBranchResult]
@@ -1120,6 +1537,7 @@ private actor StubGHRunner: WorklaneReviewCommandRunning {
         self.gitRemoteResults = [gitRemoteResult]
         self.additionalGitRemoteResults = additionalGitRemoteResults
         self.prViewResults = [prViewResult]
+        self.mrListResults = [mrListResult]
     }
 
     init(
@@ -1129,7 +1547,8 @@ private actor StubGHRunner: WorklaneReviewCommandRunning {
         gitRemoteListResults: [ResultFixture] = [.stdout("origin\n")],
         gitRemoteResults: [ResultFixture] = [.stdout("git@github.com:zenjoy/zentty.git\n")],
         additionalGitRemoteResults: [String: [ResultFixture]] = [:],
-        prViewResults: [ResultFixture]
+        prViewResults: [ResultFixture],
+        mrListResults: [ResultFixture] = [.json(#"[{"iid":1,"state":"opened","draft":false}]"#)]
     ) {
         self.gitRepositoryProbeResults = gitRepositoryProbeResults
         self.gitBranchResults = gitBranchResults
@@ -1138,6 +1557,7 @@ private actor StubGHRunner: WorklaneReviewCommandRunning {
         self.gitRemoteResults = gitRemoteResults
         self.additionalGitRemoteResults = additionalGitRemoteResults
         self.prViewResults = prViewResults
+        self.mrListResults = mrListResults
     }
 
     func run(arguments: [String], currentDirectoryPath: String) async -> WorklaneReviewCommandResult {
@@ -1177,6 +1597,10 @@ private actor StubGHRunner: WorklaneReviewCommandRunning {
             let fixture = nextFixture(in: &fixtures)
             additionalGitRemoteResults[arguments[3]] = fixtures
             return makeCommandResult(from: fixture)
+        }
+
+        if Array(arguments.prefix(3)) == ["glab", "mr", "list"] {
+            return makeCommandResult(from: nextFixture(in: &mrListResults))
         }
 
         if arguments.contains("view") {

@@ -6,13 +6,21 @@ import Foundation
 /// and the server services — no responder chain or view geometry.
 @MainActor
 final class WindowServerCommandService {
+    /// The running detection loop and the snapshot it is working from.
+    private struct PassiveDetectionLoop {
+        let id: UUID
+        let task: Task<Void, Never>
+        var snapshot: PassiveServerDetectionSnapshot
+    }
+
     private let worklaneStore: WorklaneStore
     private let configStore: AppConfigStore
     private let serverOpenService: ServerOpening
     private let serverListenerScanner: ServerListenerScanner
     private let dockerServerDiscovery: DockerServerDiscovery
+    private let dockerContainerPoller: DockerContainerPoller
     private let serverProcessTerminator: ServerProcessTerminator
-    private var passiveServerDetectionTask: Task<Void, Never>?
+    private var passiveDetectionLoop: PassiveDetectionLoop?
 
     init(
         worklaneStore: WorklaneStore,
@@ -20,6 +28,7 @@ final class WindowServerCommandService {
         serverOpenService: ServerOpening,
         serverListenerScanner: ServerListenerScanner,
         dockerServerDiscovery: DockerServerDiscovery,
+        dockerContainerPoller: DockerContainerPoller = .shared,
         serverProcessTerminator: ServerProcessTerminator = ServerProcessTerminator()
     ) {
         self.worklaneStore = worklaneStore
@@ -27,12 +36,13 @@ final class WindowServerCommandService {
         self.serverOpenService = serverOpenService
         self.serverListenerScanner = serverListenerScanner
         self.dockerServerDiscovery = dockerServerDiscovery
+        self.dockerContainerPoller = dockerContainerPoller
         self.serverProcessTerminator = serverProcessTerminator
     }
 
     deinit {
         MainActorShim.assumeIsolated {
-            passiveServerDetectionTask?.cancel()
+            passiveDetectionLoop?.task.cancel()
         }
     }
 
@@ -117,9 +127,8 @@ final class WindowServerCommandService {
     }
 
     func schedulePassiveServerDetectionRefresh() {
-        passiveServerDetectionTask?.cancel()
-
         guard configStore.current.serverDetection.passiveDetectionEnabled else {
+            cancelPassiveDetection()
             worklaneStore.worklanes.forEach { worklane in
                 worklaneStore.replacePassiveServers(worklaneID: worklane.id, source: .scanner, servers: [])
                 worklaneStore.replacePassiveServers(worklaneID: worklane.id, source: .docker, servers: [])
@@ -129,13 +138,21 @@ final class WindowServerCommandService {
 
         let snapshot = PassiveServerDetectionSnapshot(worklanes: worklaneStore.worklanes)
         clearPassiveServersForWorklanesWithoutContexts(snapshot)
+        // Sidebar updates land here far more often than the loop's start delay;
+        // restarting on each one would starve the scan and reset its cadence.
+        if let passiveDetectionLoop, passiveDetectionLoop.snapshot == snapshot {
+            return
+        }
+        cancelPassiveDetection()
         guard !snapshot.contexts.isEmpty else {
             return
         }
 
+        let loopID = UUID()
         let scanner = serverListenerScanner
         let dockerDiscovery = dockerServerDiscovery
-        passiveServerDetectionTask = Task { [weak self, snapshot, scanner, dockerDiscovery] in
+        let dockerPoller = dockerContainerPoller
+        let task = Task { [weak self, snapshot, scanner, dockerDiscovery, dockerPoller] in
             try? await Task.sleep(nanoseconds: PassiveServerDetectionTiming.initialDelayNanoseconds)
             guard !Task.isCancelled else {
                 return
@@ -148,15 +165,18 @@ final class WindowServerCommandService {
             while !Task.isCancelled {
                 let shouldDiscoverDocker = dockerCadence.shouldDiscoverDocker()
                 let scanStartedAt = Date()
-                let results = await Task.detached(priority: .utility) { [contexts, scanner, dockerDiscovery, shouldDiscoverDocker] in
-                    contexts.map { context in
-                        PassiveServerDetectionResult(
-                            worklaneID: context.worklaneID,
-                            scannerServers: scanner.scan(context: context.scanner),
-                            dockerServers: shouldDiscoverDocker ? dockerDiscovery.discover(context: context.docker) : []
-                        )
-                    }
+                // Not cancelled with this loop, so rounds from a rescheduled loop
+                // can overlap; the shared poller keeps docker single-flight.
+                let round = await Task.detached(priority: .utility) { [contexts, scanner, dockerDiscovery, dockerPoller, shouldDiscoverDocker] in
+                    PassiveServerDetectionRound.scan(
+                        contexts: contexts,
+                        scanner: scanner,
+                        dockerDiscovery: dockerDiscovery,
+                        dockerPoller: shouldDiscoverDocker ? dockerPoller : nil
+                    )
                 }.value
+                let results = round.results
+                dockerCadence.recordDockerOutcome(round.dockerOutcome)
 
                 guard !Task.isCancelled, let self else {
                     return
@@ -172,6 +192,7 @@ final class WindowServerCommandService {
                         "scannerServerCount": scannerServerCount,
                         "dockerServerCount": dockerServerCount,
                         "dockerEnabled": shouldDiscoverDocker,
+                        "dockerOutcome": round.dockerOutcome?.breadcrumbValue ?? "notPolled",
                         "durationMs": Int(Date().timeIntervalSince(scanStartedAt) * 1000),
                     ]
                 )
@@ -190,7 +211,7 @@ final class WindowServerCommandService {
                             servers: result.scannerServers
                         )
                     }
-                    if shouldDiscoverDocker,
+                    if round.appliesDockerResults,
                            resultTracker.shouldApplyDockerResult(
                                worklaneID: result.worklaneID,
                                servers: result.dockerServers
@@ -215,19 +236,39 @@ final class WindowServerCommandService {
 
                 let nextSnapshot = PassiveServerDetectionSnapshot(worklanes: self.worklaneStore.worklanes)
                 self.clearPassiveServersForWorklanesWithoutContexts(nextSnapshot)
-                guard nextSnapshot.shouldContinuePolling, !nextSnapshot.contexts.isEmpty else {
+                // A docker poll that lost to an in-flight query keeps the loop
+                // alive (bounded) until it gets an answer of its own.
+                guard nextSnapshot.shouldContinuePolling || dockerCadence.needsDockerRetry,
+                      !nextSnapshot.contexts.isEmpty else {
+                    self.passiveDetectionLoopDidFinish(id: loopID)
                     return
                 }
 
+                self.passiveDetectionLoopDidAdvance(id: loopID, to: nextSnapshot)
                 contexts = nextSnapshot.contexts
                 try? await Task.sleep(nanoseconds: PassiveServerDetectionTiming.runningPollIntervalNanoseconds)
             }
         }
+        passiveDetectionLoop = PassiveDetectionLoop(id: loopID, task: task, snapshot: snapshot)
     }
 
     func cancelPassiveDetection() {
-        passiveServerDetectionTask?.cancel()
-        passiveServerDetectionTask = nil
+        passiveDetectionLoop?.task.cancel()
+        passiveDetectionLoop = nil
+    }
+
+    private func passiveDetectionLoopDidAdvance(id: UUID, to snapshot: PassiveServerDetectionSnapshot) {
+        guard passiveDetectionLoop?.id == id else {
+            return
+        }
+        passiveDetectionLoop?.snapshot = snapshot
+    }
+
+    private func passiveDetectionLoopDidFinish(id: UUID) {
+        guard passiveDetectionLoop?.id == id else {
+            return
+        }
+        passiveDetectionLoop = nil
     }
 
     private func clearPassiveServersForWorklanesWithoutContexts(_ snapshot: PassiveServerDetectionSnapshot) {
@@ -262,6 +303,9 @@ final class WindowServerCommandService {
 
         switch serverProcessTerminator.stop(server, shellPID: shellPID) {
         case .stopped, .notRunning:
+            // The snapshot is unchanged, but a round already in flight may have
+            // read the socket list from before the stop, so scan afresh.
+            cancelPassiveDetection()
             schedulePassiveServerDetectionRefresh()
         case .notOwned, .failed:
             break
@@ -329,6 +373,12 @@ final class WindowServerCommandService {
     static func formatServerDate(_ date: Date) -> String {
         ISO8601DateFormatter().string(from: date)
     }
+
+#if DEBUG
+    var isPassiveDetectionLoopActiveForTesting: Bool {
+        passiveDetectionLoop != nil
+    }
+#endif
 
     private func serverRecordID(
         worklaneID: WorklaneID,

@@ -32,6 +32,7 @@ final class PaneCommandExecutor {
         var presentClosePaneConfirmation: (PaneCloseConfirmationContext, @escaping () -> Void) -> Void
         var showToast: (String) -> Void
         var requestWindowClose: () -> Void
+        var runningQuickActionsClosingWithPane: (PaneID) -> [RunningQuickAction] = { _ in [] }
     }
 
     private let worklaneStore: WorklaneStore
@@ -147,10 +148,13 @@ final class PaneCommandExecutor {
         case .resetLayout:
             worklaneStore.resetActiveWorklaneLayout()
         case .closeFocusedPane:
-            let focusedPaneID = worklaneStore.activeWorklane?.paneStripState.focusedPaneID
+            let focusedPaneID = worklaneStore.activeWorklane?.focusedPaneID
             if configStore.current.confirmations.confirmBeforeClosingPane,
                 let focusedPaneID,
-                let context = worklaneStore.paneCloseConfirmationContext(focusedPaneID)
+                let context = worklaneStore.paneCloseConfirmationContext(
+                    focusedPaneID,
+                    runningQuickActions: hooks.runningQuickActionsClosingWithPane(focusedPaneID)
+                )
             {
                 // Close the pane the prompt was raised for: focus can move on
                 // to another pane while the sheet is up.
@@ -162,6 +166,8 @@ final class PaneCommandExecutor {
             }
         case .restoreClosedPane:
             performRestoreClosedPane()
+        case .forkAgentConversation:
+            performForkAgentConversation()
         default:
             worklaneStore.send(command)
         }
@@ -177,6 +183,57 @@ final class PaneCommandExecutor {
         } else {
             showRestoreToast(message: "No recently closed pane to restore")
         }
+    }
+
+    private func performForkAgentConversation() {
+        guard let paneID = worklaneStore.activeWorklane?.focusedPaneID else {
+            return
+        }
+        do {
+            try forkAgentConversation(paneID: paneID)
+        } catch {
+            hooks.showToast(error.localizedDescription)
+        }
+    }
+
+    /// Forks the agent in `paneID`, or the session in `sessionOverride`. A
+    /// nil destination uses the configured `agents.fork_destination`.
+    @discardableResult
+    func forkAgentConversation(
+        paneID: PaneID,
+        destination: AgentForkDestination? = nil,
+        sessionOverride: AgentForkSessionOverride? = nil
+    ) throws -> WorklaneStore.AgentForkResult {
+        canvas.settlePaneStripPresentationNow()
+        return try worklaneStore.forkAgentConversation(
+            paneID: paneID,
+            destination: destination ?? configStore.current.agents.forkDestination,
+            sessionOverride: sessionOverride
+        )
+    }
+
+    /// Opens `request` in a new worklane placed per the new-worklane setting relative to the
+    /// active one (Agent History resume).
+    @discardableResult
+    func launchInNewWorklane(_ request: PaneLaunchRequest) -> WorklaneStore.LaunchedPane {
+        canvas.settlePaneStripPresentationNow()
+        return worklaneStore.openWorklane(request, anchorWorklaneID: worklaneStore.activeWorklane?.id)
+    }
+
+    /// Opens `request` in a split to the right of the active worklane's focused pane; nil when
+    /// there is no worklane to split.
+    @discardableResult
+    func launchInSplitRight(_ request: PaneLaunchRequest) -> WorklaneStore.LaunchedPane? {
+        guard let worklane = worklaneStore.activeWorklane else {
+            return nil
+        }
+        canvas.settlePaneStripPresentationNow()
+        return worklaneStore.openSplit(
+            in: worklane.id,
+            targetPaneID: worklane.paneStripState.focusedPaneID,
+            isHorizontal: true,
+            request
+        )
     }
 
     private func showRestoreToast(message: String) {
@@ -454,37 +511,41 @@ final class PaneCommandExecutor {
         worklaneStore.equalizeFocusedColumnPaneHeights()
     }
 
+    /// Strip panes in strip order (1-based index, real column), then floats
+    /// in `allPanes` order with column 0 and their mode. `resolvePaneID`
+    /// uses the same numbering.
     func paneListEntries(for worklaneID: WorklaneID) -> [PaneListEntry] {
         guard let worklane = worklaneStore.worklanes.first(where: { $0.id == worklaneID }) else {
             return []
         }
 
-        var entries: [PaneListEntry] = []
-        var index = 1
+        let focusedPaneID = worklane.focusedPaneID
+        var columnByPaneID: [PaneID: Int] = [:]
         for (columnIndex, column) in worklane.paneStripState.columns.enumerated() {
             for pane in column.panes {
-                let auxiliaryState = worklane.auxiliaryStateByPaneID[pane.id]
-                let isFocused = worklane.paneStripState.focusedPaneID == pane.id
-                entries.append(
-                    PaneListEntry(
-                        index: index,
-                        id: pane.id.rawValue,
-                        column: columnIndex + 1,
-                        title: WorklaneContextFormatter.trimmed(pane.customTitle) ?? pane.title,
-                        workingDirectory: auxiliaryState?.shellContext?.path,
-                        isFocused: isFocused,
-                        agentTool: auxiliaryState?.agentStatus?.tool.displayName,
-                        agentStatus: auxiliaryState?.agentStatus?.state.rawValue
-                    ))
-                index += 1
+                columnByPaneID[pane.id] = columnIndex + 1
             }
         }
-        return entries
+
+        return worklane.allPanes.enumerated().map { offset, pane in
+            let auxiliaryState = worklane.auxiliaryStateByPaneID[pane.id]
+            return PaneListEntry(
+                index: offset + 1,
+                id: pane.id.rawValue,
+                column: columnByPaneID[pane.id] ?? 0,
+                title: WorklaneContextFormatter.trimmed(pane.customTitle) ?? pane.title,
+                workingDirectory: auxiliaryState?.shellContext?.path,
+                isFocused: focusedPaneID == pane.id,
+                agentTool: auxiliaryState?.agentStatus?.tool.displayName,
+                agentStatus: auxiliaryState?.agentStatus?.state.rawValue,
+                mode: worklane.floatingPane(id: pane.id)?.mode.wireName
+            )
+        }
     }
 
     func taskManagerPaneSources(windowID: WindowID, windowTitle: String) -> [TaskManagerPaneSource] {
         worklaneStore.worklanes.enumerated().flatMap { worklaneIndex, worklane in
-            worklane.paneStripState.panes.map { pane in
+            worklane.allPanes.map { pane in
                 let auxiliaryState = worklane.auxiliaryStateByPaneID[pane.id]
                 return TaskManagerPaneSource(
                     windowID: windowID,
@@ -530,16 +591,17 @@ final class PaneCommandExecutor {
 
         if target.hasPrefix("pn_") {
             let paneID = PaneID(target)
-            if worklane.paneStripState.panes.contains(where: { $0.id == paneID }) {
+            if worklane.containsPane(id: paneID) {
                 return paneID
             }
             return nil
         }
 
+        // Same numbering as `paneListEntries`: strip panes, then floats.
         if let displayIndex = Int(target), displayIndex >= 1 {
-            let allPanes = worklane.paneStripState.columns.flatMap(\.panes)
-            if displayIndex <= allPanes.count {
-                return allPanes[displayIndex - 1].id
+            let panes = worklane.allPanes
+            if displayIndex <= panes.count {
+                return panes[displayIndex - 1].id
             }
         }
 

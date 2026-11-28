@@ -18,6 +18,10 @@ struct TerminalSessionRequest: Equatable, Sendable {
     var configInheritanceSourcePaneID: PaneID?
     var surfaceContext: TerminalSurfaceContext
     var environmentVariables: [String: String]
+    /// False for a one-shot startup command that a closed-pane restore must
+    /// not run again, such as an agent fork: replaying it would branch the
+    /// source conversation a second time.
+    var replaysCommandOnRestore = true
 
     init(workingDirectory: String?) {
         self.init(workingDirectory: workingDirectory, inheritFromPaneID: nil)
@@ -91,7 +95,16 @@ struct TerminalDesktopNotification: Equatable, Sendable {
     var body: String?
 }
 
+/// A user paste that was accepted but hasn't reached the terminal, such as one waiting on paste
+/// protection or on a remote upload. It ends however the paste turns out; one that arrives reports
+/// `.userEditedInput` first.
+enum TerminalUserPasteHold: Equatable, Sendable {
+    case began
+    case ended
+}
+
 enum TerminalEvent: Equatable, Sendable {
+    case openURL(String, kind: TerminalOpenURLKind)
     case shellReady
     case progressReport(TerminalProgressReport)
     case commandFinished(exitCode: Int?, durationNanoseconds: UInt64)
@@ -99,6 +112,7 @@ enum TerminalEvent: Equatable, Sendable {
     case userInterrupted
     case userEditedInput
     case userSubmittedInput
+    case userPasteHold(TerminalUserPasteHold)
     case surfaceClosed
 }
 
@@ -191,6 +205,8 @@ protocol TerminalAdapter: AnyObject {
     func cancelPromptInput()
     func submitCommand(_ command: String)
     func close()
+    /// True while closing the session would kill a running foreground process.
+    var needsConfirmQuit: Bool { get }
     var metadataDidChange: ((TerminalMetadata) -> Void)? { get set }
     var eventDidOccur: ((TerminalEvent) -> Void)? { get set }
 }
@@ -198,6 +214,8 @@ protocol TerminalAdapter: AnyObject {
 @MainActor
 extension TerminalAdapter {
     func cancelPromptInput() {}
+
+    var needsConfirmQuit: Bool { false }
 
     // Default for non-Libghostty adapters (mocks, tests). The Libghostty adapter
     // overrides this to send a synthetic Return key event *outside* bracketed-paste
@@ -211,6 +229,8 @@ extension TerminalAdapter {
 @MainActor
 protocol TerminalTextReading: AnyObject {
     func readText(includeScrollback: Bool, lineLimit: Int?) -> String?
+    /// Same text with colors and attributes kept as SGR sequences.
+    func readStyledText(includeScrollback: Bool, lineLimit: Int?) -> String?
 }
 
 @MainActor
@@ -252,6 +272,22 @@ protocol TerminalSmoothScrollConfiguring: AnyObject {
 @MainActor
 protocol TerminalMouseInteractionSuppressionControlling: AnyObject {
     func setMouseInteractionSuppressionRects(_ rects: [CGRect])
+}
+
+/// Terminal views that leave rects out of their own cursor rects without
+/// ignoring the pointer there: another view's cursor rects own them (a
+/// float's resize zones), and overlapping cursor rects have no defined
+/// winner.
+@MainActor
+protocol TerminalCursorExclusionControlling: AnyObject {
+    func setCursorExclusionRects(_ rects: [CGRect])
+}
+
+/// Terminal views whose content fades out under the pane's top border
+/// (the legends sit on it). `topFadeHeight` 0 disables the fade.
+@MainActor
+protocol TerminalTopFadeConfiguring: AnyObject {
+    var topFadeHeight: CGFloat { get set }
 }
 
 @MainActor

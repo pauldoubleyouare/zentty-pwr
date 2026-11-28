@@ -74,6 +74,7 @@ final class WindowChromeView: NSView {
     private let openWithPrimaryButton = WindowChromeSegmentButton()
     private let openWithMenuButton = WindowChromeSegmentButton()
     private let openWithDividerView = NSView()
+    private let floatVisibilityCapsule = FloatVisibilityCapsuleView()
     private var animatesNextRowLayout = false
 #if DEBUG
     private(set) var lastRowLayoutWasAnimatedForTesting = false
@@ -116,6 +117,7 @@ final class WindowChromeView: NSView {
     )
     private var currentServerState: WindowChromeServerState?
     private var currentOpenWithState: WindowChromeOpenWithState?
+    private var currentFloatVisibilityState: FloatVisibilityCapsuleState?
     private var currentPanesConfig: AppConfig.Panes = .default
     private var displayedReviewChips: [WorklaneReviewChip] = []
     private var reviewChipViews: [WindowChromeReviewChipView] = []
@@ -128,6 +130,8 @@ final class WindowChromeView: NSView {
     var onOpenWithMenuAction: (() -> Void)?
     var onServerPrimaryAction: (() -> Void)?
     var onServerMenuAction: (() -> Void)?
+    /// The hide-all capsule was clicked.
+    var onFloatVisibilityToggle: (() -> Void)?
     /// Invoked by the PR badge's right-click "Refresh PR Status" item.
     var onRefreshPullRequestStatus: (() -> Void)?
 
@@ -181,6 +185,7 @@ final class WindowChromeView: NSView {
         animatesNextRowLayout = false
         layoutOpenWithControl()
         layoutServerControl()
+        layoutFloatVisibilityControl()
         syncVisibleRowContent(forceChipRefresh: false)
         layoutRowContent(animated: animatesRowLayout)
         syncFocusedSpinnerFrameAndVisibility()
@@ -325,6 +330,11 @@ final class WindowChromeView: NSView {
         addSubview(rowContainerView)
         addSubview(serverContainerView)
         addSubview(openWithContainerView)
+        floatVisibilityCapsule.isHidden = true
+        floatVisibilityCapsule.onToggle = { [weak self] in
+            self?.onFloatVisibilityToggle?()
+        }
+        addSubview(floatVisibilityCapsule)
         serverContainerView.addSubview(serverDividerView)
         serverContainerView.addSubview(serverPrimaryButton)
         serverContainerView.addSubview(serverMenuButton)
@@ -386,7 +396,7 @@ final class WindowChromeView: NSView {
         branchLabel.isInteractive = isBranchClickable
         branchLabel.toolTip = branchToolTip(isClickable: isBranchClickable)
 
-        pullRequestButton.title = summary.pullRequest.map { "PR #\($0.number)" } ?? ""
+        pullRequestButton.title = summary.pullRequest?.shortLabel ?? ""
         pullRequestButton.isHidden = summary.pullRequest == nil
         updatePullRequestInteraction()
         updatePullRequestAppearance(animated: false)
@@ -408,6 +418,7 @@ final class WindowChromeView: NSView {
         reviewChipViews.forEach { $0.apply(theme: theme, animated: animated) }
         updateServerAppearance(animated: animated)
         updateOpenWithAppearance(animated: animated)
+        floatVisibilityCapsule.apply(theme: theme, animated: animated)
 
         performThemeAnimation(animated: animated) {
             self.layer?.backgroundColor = theme.topChromeBackground.cgColor
@@ -442,6 +453,17 @@ final class WindowChromeView: NSView {
             && !focusedLabel.isHidden
             && !rowContainerView.isHidden
             && focusedLabel.frame.width > 0.5
+    }
+
+    /// The hide-all capsule; nil (no floats or PiPs) hides it.
+    func render(floatVisibility state: FloatVisibilityCapsuleState?) {
+        guard state != currentFloatVisibilityState else { return }
+        currentFloatVisibilityState = state
+        floatVisibilityCapsule.isHidden = state == nil
+        if let state {
+            floatVisibilityCapsule.render(state)
+        }
+        needsLayout = true
     }
 
     func render(server state: WindowChromeServerState?) {
@@ -509,6 +531,7 @@ final class WindowChromeView: NSView {
     func updateShortcutTooltips(_ shortcutManager: ShortcutManager) {
         self.shortcutManager = shortcutManager
         branchLabel.toolTip = branchToolTip(isClickable: branchLabel.isInteractive)
+        floatVisibilityCapsule.updateShortcutTooltip(shortcutManager)
     }
 
     @objc
@@ -582,23 +605,23 @@ final class WindowChromeView: NSView {
         let isClickable = pullRequest.url != nil
         pullRequestButton.isEnabled = isClickable
         pullRequestButton.isInteractive = isClickable
-        pullRequestButton.toolTip = pullRequestToolTip(number: pullRequest.number, isClickable: isClickable)
-        pullRequestButton.setAccessibilityLabel("Pull request #\(pullRequest.number)")
+        pullRequestButton.toolTip = pullRequestToolTip(label: pullRequest.longLabel, isClickable: isClickable)
+        pullRequestButton.setAccessibilityLabel(pullRequest.capitalizedLongLabel)
         pullRequestButton.setAccessibilityHelp(
             isClickable
-                ? "Opens pull request #\(pullRequest.number) in browser"
-                : "Pull request link unavailable"
+                ? "Opens \(pullRequest.longLabel) in browser"
+                : "\(pullRequest.capitalizedLongLabel) link unavailable"
         )
     }
 
     private func presentPullRequestMenu(with event: NSEvent) {
-        guard currentSummary.pullRequest != nil else {
+        guard let pullRequest = currentSummary.pullRequest else {
             return
         }
 
         let menu = NSMenu(title: "")
         let title = CommandTooltipFormatter.title(
-            "Refresh PR Status",
+            pullRequest.kind == .mergeRequest ? "Refresh MR Status" : "Refresh PR Status",
             commandID: .refreshPullRequestStatus,
             shortcutManager: shortcutManager
         )
@@ -621,10 +644,10 @@ final class WindowChromeView: NSView {
 
     /// Tooltip for the PR badge: the interaction hint plus a freshness line, and a failure line
     /// when the last refresh failed. The failure line is the primary "why is this stale" signal.
-    private func pullRequestToolTip(number: Int, isClickable: Bool) -> String? {
+    private func pullRequestToolTip(label: String, isClickable: Bool) -> String? {
         var lines: [String] = []
         if isClickable {
-            lines.append("Open pull request #\(number) in browser")
+            lines.append("Open \(label) in browser")
         }
         if let fetchedAt = currentSummary.reviewFetchedAt {
             lines.append("Updated \(ReviewAgeFormatter.string(since: fetchedAt, now: Date()))")
@@ -696,7 +719,7 @@ final class WindowChromeView: NSView {
         // recheck timer fades a badge whose tooltip still reports the age computed at render time.
         if let pullRequest = currentSummary.pullRequest {
             pullRequestButton.toolTip = pullRequestToolTip(
-                number: pullRequest.number,
+                label: pullRequest.longLabel,
                 isClickable: pullRequest.url != nil
             )
         }
@@ -1049,6 +1072,30 @@ final class WindowChromeView: NSView {
         )
     }
 
+    /// Left of the server capsule (else Open With, else the trailing edge).
+    private func layoutFloatVisibilityControl() {
+        guard currentFloatVisibilityState != nil else {
+            floatVisibilityCapsule.isHidden = true
+            floatVisibilityCapsule.frame = .zero
+            return
+        }
+
+        let width = FloatVisibilityCapsuleView.width
+        let height = FloatVisibilityCapsuleView.height
+        let trailingControlMinX: CGFloat
+        if currentServerState != nil, serverContainerView.frame.width > 0.5 {
+            trailingControlMinX = serverContainerView.frame.minX - Self.openWithSectionSpacing - width
+        } else if currentOpenWithState != nil, openWithContainerView.frame.width > 0.5 {
+            trailingControlMinX = openWithContainerView.frame.minX - Self.openWithSectionSpacing - width
+        } else {
+            trailingControlMinX = bounds.width - ChromeGeometry.headerHorizontalInset - width - 2
+        }
+        let originX = max(ChromeGeometry.headerHorizontalInset, trailingControlMinX)
+        let originY = floor((bounds.height - height) / 2) - 2
+        floatVisibilityCapsule.isHidden = false
+        floatVisibilityCapsule.frame = NSRect(x: originX, y: originY, width: width, height: height)
+    }
+
     private func makeLayoutPlan(
         leadingViews: [NSView],
         chipViews: [WindowChromeReviewChipView],
@@ -1266,6 +1313,10 @@ final class WindowChromeView: NSView {
     }
 
     private var trailingControlLaneMaxX: CGFloat? {
+        if currentFloatVisibilityState != nil, floatVisibilityCapsule.frame.width > 0.5 {
+            return floatVisibilityCapsule.frame.minX - Self.trailingControlGap
+        }
+
         if currentServerState != nil, serverContainerView.frame.width > 0.5 {
             return serverContainerView.frame.minX - Self.trailingControlGap
         }
@@ -1290,6 +1341,10 @@ final class WindowChromeView: NSView {
 
         if currentServerState != nil {
             width += Self.openWithControlWidth + Self.openWithSectionSpacing
+        }
+
+        if currentFloatVisibilityState != nil {
+            width += FloatVisibilityCapsuleView.width + Self.openWithSectionSpacing
         }
 
         return width
@@ -1386,6 +1441,8 @@ final class WindowChromeView: NSView {
     var isFocusedProxyIconUsingPopupMenu: Bool { focusedProxyIconView.usesPopupMenuForTesting }
     var focusedProxyIconFrame: NSRect { focusedProxyIconView.frame }
     var currentPanesConfigForTesting: AppConfig.Panes { currentPanesConfig }
+
+    var openWithStateForTesting: WindowChromeOpenWithState? { currentOpenWithState }
     var focusedProxyIconImage: NSImage? { focusedProxyIconView.image }
     var focusedLabelText: String { focusedLabel.stringValue }
     var focusedLabelFrame: NSRect { focusedLabel.frame }
@@ -1480,6 +1537,8 @@ final class WindowChromeView: NSView {
     var serverMenuFrame: NSRect { serverMenuButton.frame }
     var serverMenuAnchorRect: NSRect { serverContainerView.frame }
     var openWithControlFrame: NSRect { openWithContainerView.frame }
+    var floatVisibilityControlFrame: NSRect { floatVisibilityCapsule.isHidden ? .zero : floatVisibilityCapsule.frame }
+    var floatVisibilityCapsuleForTesting: FloatVisibilityCapsuleView { floatVisibilityCapsule }
     var openWithPrimaryFrame: NSRect { openWithPrimaryButton.frame }
     var openWithMenuFrame: NSRect { openWithMenuButton.frame }
     var openWithMenuAnchorRect: NSRect { openWithContainerView.frame }
@@ -1604,6 +1663,26 @@ final class WindowChromeView: NSView {
         focusedProxyIconView.setDragSessionActiveForTesting(active)
     }
 
+    func releaseFocusedProxyIconMouseUpForTesting() {
+        focusedProxyIconView.restoreWindowDragSuppressionIfNeeded()
+    }
+
+    func endFocusedProxyIconDragSessionForTesting() {
+        focusedProxyIconView.finishDragSession()
+    }
+
+#if DEBUG
+    var focusedProxyIconImageAlphaValueForTesting: CGFloat { focusedProxyIconView.imageAlphaValueForTesting }
+
+    func beginFocusedProxyIconPendingResolveForTesting() -> UUID {
+        focusedProxyIconView.beginPendingResolveForTesting()
+    }
+
+    func finishFocusedProxyIconCrossfadeFadeOutForTesting(to image: NSImage, token: UUID) {
+        focusedProxyIconView.finishCrossfadeFadeOutForTesting(to: image, token: token)
+    }
+#endif
+
     func acceptsWindowDragForTesting(at point: NSPoint) -> Bool {
         guard let hitView = hitTest(point) else {
             return false
@@ -1676,6 +1755,8 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
     private var currentRenderSize: NSSize = .zero
     private(set) var contentTintColor: NSColor?
     private var suppressedWindow: NSWindow?
+    private var heldSuppressionHolders: Set<WindowDragSuppressionHolder> = []
+    /// Only for plain NSWindows; `ProxyWindowDragSuppressionControlling` windows own their baseline.
     private var previousWindowMovableState: Bool?
     private var isDragSessionActive = false
     private var didArmWindowDragSuppression = false
@@ -1747,10 +1828,8 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard currentDirectoryURL != nil, let window, window.isMovable else { return }
-        previousWindowMovableState = window.isMovable
-        suppressedWindow = window
-        window.isMovable = false
+        guard currentDirectoryURL != nil, let window, !heldSuppressionHolders.contains(.proxyHover) else { return }
+        holdWindowDragging(.proxyHover, on: window)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1857,7 +1936,7 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
                       self.cwdPath == trimmedPath else {
                     return
                 }
-                self.crossfade(to: image)
+                self.crossfade(to: image, token: token)
             }
         }
     }
@@ -1879,21 +1958,43 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
         needsLayout = true
     }
 
-    private func crossfade(to image: NSImage) {
+    private func crossfade(to image: NSImage, token: UUID) {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = Self.crossfadeHalfDuration
             iconView.animator().alphaValue = 0
         } completionHandler: { [weak self] in
-            guard let self else { return }
-            self.applyProjectIcon(image)
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = Self.crossfadeHalfDuration
-                self.iconView.animator().alphaValue = 1
-            }
+            self?.finishCrossfadeFadeOut(to: image, token: token)
+        }
+    }
+
+    private func finishCrossfadeFadeOut(to image: NSImage, token: UUID) {
+        guard pendingResolveToken == token else {
+            iconView.alphaValue = 1
+            return
+        }
+
+        applyProjectIcon(image)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.crossfadeHalfDuration
+            iconView.animator().alphaValue = 1
         }
     }
 
     var image: NSImage? { iconView.image }
+
+#if DEBUG
+    var imageAlphaValueForTesting: CGFloat { iconView.alphaValue }
+
+    func beginPendingResolveForTesting() -> UUID {
+        let token = UUID()
+        pendingResolveToken = token
+        return token
+    }
+
+    func finishCrossfadeFadeOutForTesting(to image: NSImage, token: UUID) {
+        finishCrossfadeFadeOut(to: image, token: token)
+    }
+#endif
 
     func contextMenuPathsForTesting() -> [String] {
         pathMenuItems().map(\.url.path)
@@ -2001,11 +2102,23 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
             return
         }
 
-        suppressedWindow = window
-        previousWindowMovableState = window.isMovable
-        if window.isMovable {
-            window.isMovable = false
+        holdWindowDragging(.proxyPress, on: window)
+    }
+
+    private func holdWindowDragging(_ holder: WindowDragSuppressionHolder, on window: NSWindow) {
+        if let controller = window as? ProxyWindowDragSuppressionControlling {
+            controller.acquireWindowDragSuppression(holder)
+        } else {
+            if heldSuppressionHolders.isEmpty {
+                previousWindowMovableState = window.isMovable
+            }
+            if window.isMovable {
+                window.isMovable = false
+            }
         }
+
+        suppressedWindow = window
+        heldSuppressionHolders.insert(holder)
     }
 
     private func maybeDisableWindowDraggingEarly() {
@@ -2031,11 +2144,14 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
             return
         }
 
-        if let previousWindowMovableState, suppressedWindow.isMovable != previousWindowMovableState {
+        if let controller = suppressedWindow as? ProxyWindowDragSuppressionControlling {
+            heldSuppressionHolders.forEach(controller.releaseWindowDragSuppression)
+        } else if let previousWindowMovableState, suppressedWindow.isMovable != previousWindowMovableState {
             suppressedWindow.isMovable = previousWindowMovableState
         }
 
         self.suppressedWindow = nil
+        heldSuppressionHolders.removeAll()
         previousWindowMovableState = nil
         didArmWindowDragSuppression = false
     }
@@ -2087,6 +2203,10 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
         endedAt _: NSPoint,
         operation _: NSDragOperation
     ) {
+        finishDragSession()
+    }
+
+    func finishDragSession() {
         isDragSessionActive = false
         restoreWindowDraggingIfNeeded()
         (window as? ProxyWindowDragSuppressionControlling)?.restoreProxySuppression()
@@ -2099,11 +2219,7 @@ private final class WindowChromeProxyIconView: NSView, NSDraggingSource {
     var isWindowDragSuppressedForTesting: Bool { suppressedWindow != nil }
 
     func seedWindowDragSuppressionForTesting(window: NSWindow) {
-        suppressedWindow = window
-        previousWindowMovableState = true
-        if window.isMovable {
-            window.isMovable = false
-        }
+        holdWindowDragging(.proxyHover, on: window)
     }
 
     func setDragSessionActiveForTesting(_ active: Bool) {

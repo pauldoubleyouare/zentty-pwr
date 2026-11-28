@@ -14,7 +14,7 @@ enum FocusedTerminalInterruptBridge {
         guard matchesInterrupt,
               isFocusedPaneTerminalFocused,
               let activeWorklane,
-              let paneID = activeWorklane.paneStripState.focusedPaneID,
+              let paneID = activeWorklane.focusedPaneID,
               let status = activeWorklane.auxiliaryStateByPaneID[paneID]?.agentStatus,
               status.tool == .kimi,
               status.source == .explicit,
@@ -123,6 +123,7 @@ final class RootViewController: NSViewController {
     private let sidebarOuterResizeHandleView = SidebarResizeHandleView()
     private let sidebarHoverRailView = SidebarHoverRailView()
     private let sidebarToggleButton = SidebarToggleButton()
+    private let historyToolbarButton = HistoryToolbarButton()
     private let runtimeRegistry: PaneRuntimeRegistry
     private let agentStatusCenter = AgentStatusCenter()
     private let agentCaffeinationController = AgentCaffeinationController.shared
@@ -135,9 +136,12 @@ final class RootViewController: NSViewController {
     private var bookmarksPopover: NSPopover?
     private var bookmarksPopoverObserverToken: NSObjectProtocol?
     private lazy var bookmarkStore: BookmarkStore = {
-        let store = BookmarkStore(fileURL: AppConfigStore.bookmarksFileURL())
-        store.onPersistError = { [weak self] error in
-            self?.presentBookmarkPersistError(error)
+        let store = BookmarkStore.shared
+        // Shared by every window, so the alert can't belong to this one (it
+        // may have closed by the time a later save fails).
+        store.onPersistError = { error in
+            // Not keyWindow: that's often the bookmarks popover, which closes.
+            RootViewController.presentBookmarkPersistError(error, in: NSApp.mainWindow ?? NSApp.keyWindow)
         }
         return store
     }()
@@ -155,7 +159,10 @@ final class RootViewController: NSViewController {
                 self?.showClosePaneConfirmation(context: context, highlighting: {}, onConfirm: onConfirm)
             },
             showToast: { [weak self] message in self?.showToast(message: message) },
-            requestWindowClose: { [weak self] in self?.requestContainingWindowClose() }
+            requestWindowClose: { [weak self] in self?.requestContainingWindowClose() },
+            runningQuickActionsClosingWithPane: { [weak self] paneID in
+                self?.runningQuickActionsClosingWithPane?(paneID) ?? []
+            }
         )
     )
     private let commandPaletteBackdropView = CommandPaletteBackdropView()
@@ -178,6 +185,7 @@ final class RootViewController: NSViewController {
     /// The sidebar section of the config as this window last observed it. Used to
     /// tell a real on-disk sidebar edit apart from an unrelated external change.
     private var lastObservedConfigSidebar: AppConfig.Sidebar
+    private var floatNeedsInputAnnouncer = FloatNeedsInputAnnouncer()
     private var currentPaneLayoutContext: PaneLayoutContext
     private var sidebarWidthConstraint: NSLayoutConstraint?
     private var sidebarLeadingConstraint: NSLayoutConstraint?
@@ -203,19 +211,20 @@ final class RootViewController: NSViewController {
         toggle: sidebarToggleButton,
         layoutMenu: paneLayoutMenuCoordinator.menuButton,
         navigation: paneNavigationButtons,
-        inbox: notificationCoordinator.inboxButton
+        inbox: notificationCoordinator.inboxButton,
+        history: historyToolbarButton
     )
     private lazy var globalSearchCoordinator = GlobalSearchCoordinator(
         orderedTargetsProvider: { [weak self] in
             self?.worklaneStore.worklanes.flatMap { worklane in
-                worklane.paneStripState.panes.map { pane in
+                worklane.allPanes.map { pane in
                     GlobalSearchTarget(worklaneID: worklane.id, paneID: pane.id)
                 }
             } ?? []
         },
         currentTargetProvider: { [weak self] in
             guard let worklane = self?.worklaneStore.activeWorklane,
-                  let paneID = worklane.paneStripState.focusedPaneID
+                  let paneID = worklane.focusedPaneID
             else {
                 return nil
             }
@@ -251,6 +260,7 @@ final class RootViewController: NSViewController {
     )
     private var currentTheme: ZenttyTheme { themeCoordinator.currentTheme }
     private let commandPaletteController = CommandPaletteController()
+    private lazy var agentHistoryCoordinator = AgentHistoryPaletteCoordinator(host: self)
     private var appUpdateObserverID: UUID?
     private var configObserverID: UUID?
     private var isUpdateAvailable = false
@@ -263,6 +273,12 @@ final class RootViewController: NSViewController {
     var onShowSettingsSectionRequested: ((SettingsSection) -> Void)?
     var onCheckForUpdatesRequested: (() -> Void)?
     var onCloseWindowRequested: (() -> Void)?
+    /// The Close Window command, which unlike a pane-driven close still has to
+    /// pass the close confirmation.
+    var onCloseWindowCommandRequested: (() -> Void)?
+    /// Running overlay floats a close would terminate, for the close prompts.
+    var runningQuickActionsClosingWithPane: ((PaneID) -> [RunningQuickAction])?
+    var runningQuickActionsClosingWithWorklane: ((WorklaneID) -> [RunningQuickAction])?
     var onNavigateToNotificationRequested: ((WindowID, WorklaneID, PaneID) -> Void)?
     var onMovePaneToNewWindowRequested: ((PaneID?) -> Void)?
     var moveToWorklaneCatalogProvider: ((PaneID) -> WorklaneDestinationCatalog?)?
@@ -282,7 +298,8 @@ final class RootViewController: NSViewController {
         reviewStateResolver: WorklaneReviewStateResolver = WorklaneReviewStateResolver(),
         gitContextResolver: any PaneGitContextResolving = WorklaneGitContextResolver(),
         initialLayoutContext: PaneLayoutContext = .fallback,
-        initialWorkspaceState: WindowWorkspaceState? = nil
+        initialWorkspaceState: WindowWorkspaceState? = nil,
+        initialWorkingDirectory: String? = nil
     ) {
         self.windowID = windowID
         self.runtimeRegistry = runtimeRegistry
@@ -317,6 +334,7 @@ final class RootViewController: NSViewController {
         self.worklaneStore = WorklaneStore(
             windowID: windowID,
             worklanes: initialWorkspaceState?.worklanes ?? [],
+            initialWorkingDirectory: initialWorkingDirectory,
             layoutContext: initialLayoutContext,
             activeWorklaneID: initialWorkspaceState?.activeWorklaneID,
             gitContextResolver: gitContextResolver,
@@ -328,6 +346,12 @@ final class RootViewController: NSViewController {
             },
             serverDetectionProvider: { [weak configStore] in
                 configStore?.current.serverDetection ?? .default
+            },
+            programStatusEnabledProvider: { [weak configStore] in
+                configStore?.current.panes.programStatusEnabled ?? true
+            },
+            autoPopNeedsInputProvider: { [weak configStore] in
+                configStore?.current.floats.autoPopNeedsInput ?? true
             },
             claudeHookSessionStoreProvider: { ClaudeHookSessionStore() }
         )
@@ -404,12 +428,21 @@ final class RootViewController: NSViewController {
             else { return nil }
             return reader.readText(includeScrollback: true, lineLimit: 5_000)
         }
+        worklaneStore.styledScrollbackProvider = { [weak self] paneID in
+            guard let self else { return nil }
+            guard let runtime = self.runtimeRegistry.runtime(for: paneID),
+                  let reader = runtime.adapter as? TerminalTextReading
+            else { return nil }
+            return reader.readStyledText(includeScrollback: true, lineLimit: 5_000)
+        }
         ClosedPaneScrollbackArchive.purgeStale()
         preloadOpenWithIcons()
         preloadProjectIcons()
         _ = worklaneStore.subscribe { [weak self] _ in
             self?.preloadProjectIcons()
+            self?.announceFloatNeedsInputChanges()
         }
+        _ = floatNeedsInputAnnouncer.update(worklane: worklaneStore.activeWorklane)
         wirePeek()
     }
 
@@ -480,7 +513,8 @@ final class RootViewController: NSViewController {
         sidebarVisibilityDefaults: UserDefaults = .standard,
         paneLayoutDefaults: UserDefaults = .standard,
         initialLayoutContext: PaneLayoutContext = .fallback,
-        initialWorkspaceState: WindowWorkspaceState? = nil
+        initialWorkspaceState: WindowWorkspaceState? = nil,
+        initialWorkingDirectory: String? = nil
     ) {
         self.init(
             windowID: windowID,
@@ -501,7 +535,8 @@ final class RootViewController: NSViewController {
             reviewStateResolver: reviewStateResolver,
             gitContextResolver: gitContextResolver,
             initialLayoutContext: initialLayoutContext,
-            initialWorkspaceState: initialWorkspaceState
+            initialWorkspaceState: initialWorkspaceState,
+            initialWorkingDirectory: initialWorkingDirectory
         )
     }
 
@@ -717,6 +752,13 @@ final class RootViewController: NSViewController {
             }
 
             switch change {
+            case .paneStructure, .worklaneListChanged, .activeWorklaneChanged, .floats:
+                self.updateFloatVisibilityChromeState()
+            default:
+                break
+            }
+
+            switch change {
             case .paneStructure, .worklaneListChanged:
                 self.remotePaste.cancelUploadsForRemovedPanes()
                 if self.isGlobalSearchSessionActive {
@@ -729,7 +771,9 @@ final class RootViewController: NSViewController {
                 self.updateServerChromeState()
                 self.updatePaneNavigationButtonState()
                 self.serverCommands.schedulePassiveServerDetectionRefresh()
-            case .focusChanged, .activeWorklaneChanged:
+            case .focusChanged, .activeWorklaneChanged, .floats:
+                // `.floats` covers float focus and float-only structure
+                // changes: chrome follows the float-aware focused pane.
                 self.globalSearchCoordinator.reconcileTargets(with: self.worklaneStore.worklanes)
                 self.updateOpenWithChromeState()
                 self.updateServerChromeState()
@@ -786,8 +830,132 @@ final class RootViewController: NSViewController {
             self?.navigateToNotification(notification)
         }
 
+        historyToolbarButton.onClick = { [weak self] in
+            self?.toggleAgentHistory(entryPoint: .toolbar)
+        }
+        historyToolbarButton.configure(theme: currentTheme, animated: false)
+
         appCanvasView.paneStripView.onPaneBorderContextClicked = { [weak self] paneID in
             self?.copyPath(forPaneID: paneID)
+        }
+    }
+
+    private func requestPaneClose(_ paneID: PaneID) {
+        if configStore.current.confirmations.confirmBeforeClosingPane,
+            let context = paneCloseConfirmationContext(paneID)
+        {
+            showClosePaneConfirmation(
+                context: context,
+                highlighting: { self.worklaneStore.focusPane(id: paneID) }
+            ) {
+                self.paneCommands.closePane(id: paneID)
+            }
+        } else {
+            paneCommands.closePane(id: paneID)
+        }
+    }
+
+    private func setupFloatLayerCallbacks() {
+        let floatLayer = appCanvasView.floatLayerView
+        floatLayer.pipWidth = FloatLayout.pipWidth(for: configStore.current.floats.pipSize)
+        floatLayer.shouldSuppressProgrammaticTerminalFocus = { [weak self] in
+            self?.globalSearchChoreographer.shouldRetainFocus ?? false
+        }
+        floatLayer.onFloatSelected = { [weak self] paneID in
+            self?.appCanvasView.cancelPendingPaneStripScrollSwitchGesture()
+            self?.worklaneStore.focusPane(id: paneID)
+        }
+        floatLayer.onFloatCloseRequested = { [weak self] paneID in
+            self?.requestPaneClose(paneID)
+        }
+        floatLayer.onPipClicked = { [weak self] paneID in
+            self?.worklaneStore.restoreFloat(paneID)
+        }
+        floatLayer.onPipMoveRequested = { [weak self] paneID, corner in
+            self?.worklaneStore.movePip(paneID, to: corner)
+        }
+        floatLayer.onPipTouched = { [weak self] paneID in
+            self?.worklaneStore.markFloatTouched(paneID)
+        }
+        floatLayer.onFloatActionRequested = { [weak self] paneID, action in
+            self?.handlePaneBorderAction(action, paneID: paneID)
+        }
+        floatLayer.onFloatGestureEnded = { [weak self] paneID, outcome, canvas in
+            self?.commitFloatGesture(paneID, outcome: outcome, canvas: canvas)
+        }
+        floatLayer.containerConfigurator = { [weak self] container, _ in
+            self?.configureFloatContainer(container)
+        }
+        appCanvasView.paneStripView.onPaneBorderActionRequested = { [weak self] paneID, action in
+            self?.handlePaneBorderAction(action, paneID: paneID)
+        }
+        setupPillBarCallbacks()
+    }
+
+    private func setupPillBarCallbacks() {
+        let pillBar = appCanvasView.pillBarView
+        pillBar.onPillClicked = { [weak self] paneID in
+            guard let self, !self.isFloatCommandBlocked else { return }
+            self.appCanvasView.pillPeekView.hide()
+            self.worklaneStore.restoreFloat(paneID)
+        }
+        pillBar.onPillActionRequested = { [weak self] paneID, action in
+            guard let self, !self.isFloatCommandBlocked else { return }
+            self.appCanvasView.pillPeekView.hide()
+            self.handlePaneBorderAction(action, paneID: paneID)
+        }
+        pillBar.onPillPromoted = { [weak self] paneID, pointInBar in
+            guard let self, !self.isFloatCommandBlocked else { return }
+            let floatLayer = self.appCanvasView.floatLayerView
+            let point = floatLayer.convert(pointInBar, from: self.appCanvasView.pillBarView)
+            self.worklaneStore.pipPane(paneID, corner: FloatLayout.nearestCorner(to: point, in: floatLayer.bounds))
+        }
+        // The peeked pane draws live: un-occlude it while the peek shows.
+        renderCoordinator.pillPeekedPaneIDsProvider = { [weak self] in
+            self?.appCanvasView.pillPeekedPaneIDs ?? []
+        }
+        appCanvasView.onPillPeekChanged = { [weak self] in
+            self?.renderCoordinator.updateSurfaceActivities()
+        }
+        appCanvasView.onPaneViewportHeightChanged = { [weak self] in
+            self?.updatePaneViewportHeight()
+        }
+    }
+
+    /// Gives a float container what strip panes get from `PaneStripView`:
+    /// copy-path on the legend and the context-menu providers.
+    private func configureFloatContainer(_ container: PaneContainerView) {
+        container.onBorderContextClicked = { [weak self] paneID in
+            self?.copyPath(forPaneID: paneID)
+        }
+        container.rightPaneCommandPresentationProvider = { [weak self] in
+            self?.currentPaneLayoutContext.rightPaneCommandPresentation ?? .addsToWorklane
+        }
+        container.moveToWorklaneCatalogProvider = { [weak self] paneID in
+            self?.moveToWorklaneCatalogProvider?(paneID)
+        }
+        container.restoredRerunnableCommandProvider = { [weak self] paneID in
+            self?.worklaneStore.restoredRerunnableCommand(for: paneID)
+        }
+        container.agentForkAvailabilityProvider = { [weak self] paneID in
+            self?.worklaneStore.agentForkAvailability(for: paneID)
+        }
+    }
+
+    func handlePaneBorderAction(_ action: PaneBorderAction, paneID: PaneID) {
+        switch action {
+        case .float:
+            routeFloatPane(paneID)
+        case .pip:
+            worklaneStore.pipPane(paneID)
+        case .minimize:
+            worklaneStore.minimizePane(paneID)
+        case .dock:
+            dockFloat(paneID)
+        case .restore:
+            worklaneStore.restoreFloat(paneID)
+        case .close:
+            requestPaneClose(paneID)
         }
     }
 
@@ -809,20 +977,9 @@ final class RootViewController: NSViewController {
             self?.worklaneStore.focusPane(id: paneID)
         }
         appCanvasView.paneStripView.onPaneCloseRequested = { [weak self] paneID in
-            guard let self else { return }
-            if self.configStore.current.confirmations.confirmBeforeClosingPane,
-                let context = self.worklaneStore.paneCloseConfirmationContext(paneID)
-            {
-                self.showClosePaneConfirmation(
-                    context: context,
-                    highlighting: { self.worklaneStore.focusPane(id: paneID) }
-                ) {
-                    self.paneCommands.closePane(id: paneID)
-                }
-            } else {
-                self.paneCommands.closePane(id: paneID)
-            }
+            self?.requestPaneClose(paneID)
         }
+        setupFloatLayerCallbacks()
         appCanvasView.paneStripView.onDividerInteraction = { [weak self] divider in
             self?.worklaneStore.markDividerInteraction(divider)
         }
@@ -833,7 +990,7 @@ final class RootViewController: NSViewController {
             return self.worklaneStore.resize(
                 target,
                 delta: delta,
-                availableSize: self.appCanvasView.bounds.size,
+                availableSize: self.appCanvasView.paneStripView.bounds.size,
                 leadingVisibleInset: self.appCanvasView.leadingVisibleInset,
                 minimumSizeByPaneID: self.paneCommands.paneMinimumSizesByPaneID()
             )
@@ -843,7 +1000,7 @@ final class RootViewController: NSViewController {
                 return
             }
             self.worklaneStore.equalizeDivider(
-                divider, availableSize: self.appCanvasView.bounds.size)
+                divider, availableSize: self.appCanvasView.paneStripView.bounds.size)
         }
         appCanvasView.paneStripView.onPaneStripStateRestoreRequested = { [weak self] state in
             self?.worklaneStore.restorePaneLayout(state)
@@ -898,6 +1055,7 @@ final class RootViewController: NSViewController {
             if !active {
                 self.sidebarMotionCoordinator.handle(.hoverRailExited)
                 self.syncSidebarVisibilityControls(animated: true)
+                self.renderCoordinator.flushCanvasRenderDeferredByDrag()
             }
         }
         appCanvasView.paneStripView.activeWorklaneIDProvider = { [weak self] in
@@ -919,6 +1077,9 @@ final class RootViewController: NSViewController {
         }
         appCanvasView.paneStripView.restoredRerunnableCommandProvider = { [weak self] paneID in
             self?.worklaneStore.restoredRerunnableCommand(for: paneID)
+        }
+        appCanvasView.paneStripView.agentForkAvailabilityProvider = { [weak self] paneID in
+            self?.worklaneStore.agentForkAvailability(for: paneID)
         }
         appCanvasView.paneStripView.sidebarWidthProvider = { [weak self] in
             self?.sidebarMotionCoordinator.currentSidebarWidth ?? 0
@@ -952,7 +1113,7 @@ final class RootViewController: NSViewController {
                     paneID: paneID,
                     toColumnID: columnID,
                     atPaneIndex: paneIndex,
-                    availableHeight: appCanvasView.bounds.height,
+                    availableHeight: appCanvasView.paneViewportHeight,
                     singleColumnWidth: singleColumnWidth
                 )
             } else {
@@ -971,7 +1132,7 @@ final class RootViewController: NSViewController {
                     ontoTargetPaneID: targetPaneID,
                     axis: axis,
                     leading: leading,
-                    availableHeight: appCanvasView.bounds.height,
+                    availableHeight: appCanvasView.paneViewportHeight,
                     singleColumnWidth: singleColumnWidth
                 )
             } else {
@@ -980,7 +1141,7 @@ final class RootViewController: NSViewController {
                     ontoTargetPaneID: targetPaneID,
                     axis: axis,
                     leading: leading,
-                    availableHeight: appCanvasView.bounds.height,
+                    availableHeight: appCanvasView.paneViewportHeight,
                     singleColumnWidth: singleColumnWidth
                 )
             }
@@ -1059,7 +1220,10 @@ final class RootViewController: NSViewController {
         sidebarView.onCloseWorklaneRequested = { [weak self] worklaneID in
             guard let self else { return }
             if self.configStore.current.confirmations.confirmBeforeClosingPane,
-               let context = self.worklaneStore.worklaneCloseConfirmationContext(worklaneID)
+               let context = self.worklaneStore.worklaneCloseConfirmationContext(
+                   worklaneID,
+                   runningQuickActions: self.runningQuickActionsClosingWithWorklane?(worklaneID) ?? []
+               )
             {
                 self.showCloseWorklaneConfirmation(
                     context: context,
@@ -1081,7 +1245,7 @@ final class RootViewController: NSViewController {
         sidebarView.onClosePaneRequested = { [weak self] worklaneID, paneID in
             guard let self else { return }
             if self.configStore.current.confirmations.confirmBeforeClosingPane,
-                let context = self.worklaneStore.paneCloseConfirmationContext(paneID)
+                let context = self.paneCloseConfirmationContext(paneID)
             {
                 self.showClosePaneConfirmation(
                     context: context,
@@ -1134,6 +1298,14 @@ final class RootViewController: NSViewController {
         sidebarView.restoredRerunnableCommandProvider = { [weak self] paneID in
             self?.worklaneStore.restoredRerunnableCommand(for: paneID)
         }
+        sidebarView.unreadToggleProvider = { [weak self] paneID in
+            self?.worklaneStore.unreadToggle(for: paneID)
+        }
+        // Deliberately does not focus the pane: marking from the sidebar must
+        // not count as visiting it.
+        sidebarView.onToggleUnreadRequested = { [weak self] paneID in
+            self?.worklaneStore.toggleUnread(paneID: paneID)
+        }
         sidebarView.onMovePaneToNewWindowRequested = { [weak self] worklaneID, paneID in
             self?.worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
             self?.onMovePaneToNewWindowRequested?(paneID)
@@ -1184,6 +1356,11 @@ final class RootViewController: NSViewController {
         }
         sidebarView.onBookmarkAction = { [weak self] worklaneID, action in
             self?.handleSidebarBookmarkAction(worklaneID: worklaneID, action: action)
+        }
+        // Same placeholder seam as the shortcut, menu and toolbar; the palette
+        // coordinator (UI5) opens scoped to this worklane's project instead.
+        sidebarView.onAgentHistoryRequested = { [weak self] worklaneID in
+            self?.routeShowAgentHistory(forWorklaneID: worklaneID)
         }
         sidebarView.bookmarkNameLookup = { [weak self] id in
             self?.bookmarkStore.template(withID: id)?.name
@@ -1310,11 +1487,15 @@ final class RootViewController: NSViewController {
         windowChromeView.onServerMenuAction = { [weak self] in
             self?.onServerMenuRequested?()
         }
+        windowChromeView.onFloatVisibilityToggle = { [weak self] in
+            self?.routeFloatVisibilityCapsule()
+        }
         windowChromeView.onRefreshPullRequestStatus = { [weak self] in
             self?.handle(.refreshPullRequestStatus, syncingFocusWith: nil)
         }
         updateOpenWithChromeState()
         updateServerChromeState()
+        updateFloatVisibilityChromeState()
         serverCommands.schedulePassiveServerDetectionRefresh()
     }
 
@@ -1324,6 +1505,14 @@ final class RootViewController: NSViewController {
         _ = updatePaneLayoutContextIfNeeded()
         updatePaneViewportHeight()
         updateWindowChromeLeadingControlsInset()
+    }
+
+    /// Where an overlay float for `ownerID` opens: the float layer's bounds,
+    /// and the owner's tile frame in them when the owner is on screen.
+    func overlayFloatPlacement(owner ownerID: PaneID) -> (canvas: CGRect, ownerFrame: CGRect?) {
+        let canvas = appCanvasView.floatLayerView.bounds
+        let ownerIsTileOnScreen = worklaneStore.activeWorklane?.paneStripState.panes.contains { $0.id == ownerID } == true
+        return (canvas, ownerIsTileOnScreen ? appCanvasView.tileFrameInFloatLayer(for: ownerID) : nil)
     }
 
     func activateWindowBindingsIfNeeded() {
@@ -1538,6 +1727,13 @@ final class RootViewController: NSViewController {
     }
 
     private func handleTerminalEvent(paneID: PaneID, event: TerminalEvent) {
+        if case .openURL(let target, let kind) = event {
+            if let decision = worklaneStore.terminalOpenURLDecision(paneID: paneID, target: target, kind: kind) {
+                TerminalOpenURLAlert.perform(decision, window: runtimeRegistry.runtime(for: paneID)?.hostView.window)
+            }
+            return
+        }
+
         if event == .surfaceClosed {
             paneCommands.handlePaneCloseResult(worklaneStore.closePaneFromShellExit(id: paneID))
             return
@@ -1565,6 +1761,13 @@ final class RootViewController: NSViewController {
     }
 
     private var isShowingCloseConfirmation = false
+
+    private func paneCloseConfirmationContext(_ paneID: PaneID) -> PaneCloseConfirmationContext? {
+        worklaneStore.paneCloseConfirmationContext(
+            paneID,
+            runningQuickActions: runningQuickActionsClosingWithPane?(paneID) ?? []
+        )
+    }
 
     /// - Parameter highlighting: moves the selection onto the pane or worklane the
     ///   sheet is about to name, so the prompt matches what is on screen. Runs only
@@ -1662,9 +1865,18 @@ final class RootViewController: NSViewController {
         showToast(message: "1Password request from \(processName) in this pane", duration: 4)
     }
 
+    /// Reverse of `revealPaneForOnePasswordPrompt`, once the prompt has closed.
+    func restoreFocusAfterOnePasswordPrompt(worklaneID: WorklaneID, paneID: PaneID) {
+        worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
+        view.layoutSubtreeIfNeeded()
+        runtimeRegistry.runtime(for: paneID)?.forceViewportSync()
+        showToast(message: "Back to your previous pane", duration: 2)
+    }
+
     private func navigateToNotification(_ notification: AppNotification) {
         if notification.windowID == windowID {
             navigateToPane(worklaneID: notification.worklaneID, paneID: notification.paneID)
+            worklaneStore.revealOverlayFloatAwaitingNavigation(on: notification.paneID)
             return
         }
 
@@ -1674,7 +1886,7 @@ final class RootViewController: NSViewController {
 
     private func endAllLocalSearches() {
         for worklane in worklaneStore.worklanes {
-            for pane in worklane.paneStripState.panes {
+            for pane in worklane.allPanes {
                 runtimeRegistry.runtime(for: pane.id)?.endSearch()
             }
         }
@@ -1694,6 +1906,7 @@ final class RootViewController: NSViewController {
     }
 
     private func showCommandPalette() {
+        agentHistoryCoordinator.close(restoreFocus: false)
         guard let window = view.window else { return }
 
         let activeWorklane = worklaneStore.activeWorklane
@@ -1702,16 +1915,16 @@ final class RootViewController: NSViewController {
             activeWorklane?.focusedPaneContext?.presentation.branchDisplayText
         )
         let focusedPanePath: String? = {
-            guard let paneID = activeWorklane?.paneStripState.focusedPaneID else { return nil }
+            guard let paneID = activeWorklane?.focusedPaneID else { return nil }
             return activeWorklane?.auxiliaryStateByPaneID[paneID]?.shellContext?.path
         }()
         let focusedPaneCopyTarget: PaneCopyTarget? = {
-            guard let paneID = activeWorklane?.paneStripState.focusedPaneID,
+            guard let paneID = activeWorklane?.focusedPaneID,
                   let auxiliaryState = activeWorklane?.auxiliaryStateByPaneID[paneID] else { return nil }
             return PaneCopyTargetResolver.target(for: auxiliaryState)
         }()
         let focusedRestoredCommand: String? = {
-            guard let paneID = activeWorklane?.paneStripState.focusedPaneID else { return nil }
+            guard let paneID = activeWorklane?.focusedPaneID else { return nil }
             return worklaneStore.restoredRerunnableCommand(for: paneID)
         }()
 
@@ -1767,7 +1980,7 @@ final class RootViewController: NSViewController {
 
     @discardableResult
     func runLastCommandAgain(in requestedPaneID: PaneID? = nil) -> Bool {
-        guard let paneID = requestedPaneID ?? worklaneStore.activeWorklane?.paneStripState.focusedPaneID,
+        guard let paneID = requestedPaneID ?? worklaneStore.activeWorklane?.focusedPaneID,
               let command = worklaneStore.restoredRerunnableCommand(for: paneID),
               let runtime = runtimeRegistry.runtime(for: paneID)
         else {
@@ -1847,7 +2060,7 @@ final class RootViewController: NSViewController {
         guard
             action.environment.isEmpty,
             let activeWorklane = worklaneStore.activeWorklane,
-            let focusedPaneID = activeWorklane.paneStripState.focusedPaneID,
+            let focusedPaneID = activeWorklane.focusedPaneID,
             runtimeRegistry.runtime(for: focusedPaneID) != nil,
             let auxiliaryState = activeWorklane.auxiliaryStateByPaneID[focusedPaneID],
             auxiliaryState.shellActivityState == .promptIdle,
@@ -1863,7 +2076,7 @@ final class RootViewController: NSViewController {
         let request = TerminalSessionRequest(
             workingDirectory: action.workingDirectory,
             command: action.executionCommand,
-            inheritFromPaneID: worklaneStore.activeWorklane?.paneStripState.focusedPaneID,
+            inheritFromPaneID: worklaneStore.activeWorklane?.focusedPaneID,
             environmentVariables: action.environment
         )
         guard let paneID = paneCommands.splitWithLayout(
@@ -1891,7 +2104,7 @@ final class RootViewController: NSViewController {
 
     private func copyFocusedPanePath() {
         guard
-            let focusedPaneID = worklaneStore.activeWorklane?.paneStripState.focusedPaneID
+            let focusedPaneID = worklaneStore.activeWorklane?.focusedPaneID
         else {
             return
         }
@@ -1905,9 +2118,20 @@ final class RootViewController: NSViewController {
         else {
             return
         }
+        copyToPasteboard(target)
+    }
 
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(target.pasteboardString, forType: .string)
+    /// Replaces the system pasteboard for copy-path in tests (never touch the
+    /// user's clipboard from a test run).
+    var pasteboardStringWriterForTesting: ((String) -> Void)?
+
+    private func copyToPasteboard(_ target: PaneCopyTarget) {
+        if let pasteboardStringWriterForTesting {
+            pasteboardStringWriterForTesting(target.pasteboardString)
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(target.pasteboardString, forType: .string)
+        }
         showToast(message: target.copiedToastMessage)
     }
 
@@ -1935,24 +2159,16 @@ final class RootViewController: NSViewController {
     }
 
     private func performCopyMarkdown() {
+        let pasteboard = NSPasteboard.general
+        let changeCount = pasteboard.changeCount
         CleanCopyPipeline.suppressCallbackCleaning = true
         NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
         CleanCopyPipeline.suppressCallbackCleaning = false
 
-        let pasteboard = NSPasteboard.general
-        guard let raw = pasteboard.string(forType: .string) else {
-            showCopyToast(message: "Copied")
-            return
-        }
-        if MarkdownReformatter.isLikelyMarkdown(raw) {
-            let formatted = MarkdownReformatter.reformat(raw)
-            if formatted != raw {
-                pasteboard.setString(formatted, forType: .string)
-            }
-            showCopyToast(message: "Copied (markdown)")
-        } else {
-            showCopyToast(message: "Copied")
-        }
+        guard pasteboard.changeCount != changeCount,
+              let isMarkdown = TerminalClipboard.reformatMarkdown(in: pasteboard)
+        else { return }
+        showCopyToast(message: isMarkdown ? "Copied (markdown)" : "Copied")
     }
 
     @objc private func handleCleanCopyDidModifyPasteboard() {
@@ -1967,32 +2183,37 @@ final class RootViewController: NSViewController {
         remotePaste.cancelAll()
     }
 
-    private func showToast(
+    func showToast(
         message: String,
         duration: TimeInterval? = nil
     ) {
         toasts.show(message: message, duration: duration)
     }
 
+    func showFailureToast(message: String, staysFor displayDuration: TimeInterval) {
+        toasts.showFailure(message: message, staysFor: displayDuration)
+    }
+
     private func commandAvailabilityContext() -> CommandAvailabilityContext {
-        let activeWorklane = worklaneStore.activeWorklane
-        let paneStripState = activeWorklane?.paneStripState
-        let totalPaneCount = worklaneStore.worklanes.reduce(0) { partialResult, worklane in
-            partialResult + worklane.paneStripState.panes.count
-        }
-        return CommandAvailabilityContext(
-            worklaneCount: worklaneStore.worklanes.count,
-            activePaneCount: paneStripState?.panes.count ?? 0,
-            totalPaneCount: totalPaneCount,
-            activeColumnCount: paneStripState?.columns.count ?? 0,
-            focusedColumnPaneCount: paneStripState?.focusedColumn?.panes.count ?? 0,
+        CommandAvailabilityContext(
+            counts: PaneAvailabilityCounts(worklaneStore: worklaneStore),
             focusedPaneHasRememberedSearch: focusedPaneHasRememberedSearch,
             globalSearchHasRememberedSearch: globalSearchHasRememberedSearch,
             activeWorklaneHasBranchURL: activeWorklaneHasBranchRemoteURL,
             focusedPaneCanOpenWithPrimary: focusedOpenWithContext != nil && primaryOpenWithTarget != nil,
             activeWorklaneHasPrimaryServer: activeServerContext.primaryServer != nil,
-            activeWorklaneHasReviewLookup: activeWorklaneHasReviewLookup
+            activeWorklaneHasReviewLookup: activeWorklaneHasReviewLookup,
+            focusedPaneUnreadToggle: focusedPaneUnreadToggle,
+            focusedPaneAgentFork: focusedPaneAgentForkAvailability
         )
+    }
+
+    var focusedPaneAgentForkAvailability: AgentForkAvailability? {
+        worklaneStore.activeWorklane?.focusedPaneID.flatMap(worklaneStore.agentForkAvailability(for:))
+    }
+
+    var focusedPaneUnreadToggle: PaneUnreadToggle? {
+        worklaneStore.activeWorklane?.focusedPaneID.flatMap(worklaneStore.unreadToggle(for:))
     }
 
     private var activeWorklaneHasReviewLookup: Bool {
@@ -2063,6 +2284,15 @@ final class RootViewController: NSViewController {
         postWorklaneMoveAccessibilityAnnouncement()
     }
 
+    /// VoiceOver: a pill or PiP of the active worklane started needing input.
+    private func announceFloatNeedsInputChanges() {
+        let messages = floatNeedsInputAnnouncer.update(worklane: worklaneStore.activeWorklane)
+        guard isViewLoaded else { return }
+        for message in messages {
+            FloatNeedsInputAnnouncer.post(message, from: view)
+        }
+    }
+
     private func postWorklaneMoveAccessibilityAnnouncement() {
         guard let index = worklaneStore.worklanes.firstIndex(where: { $0.id == worklaneStore.activeWorklaneID }) else {
             return
@@ -2083,7 +2313,7 @@ final class RootViewController: NSViewController {
 
     private func syncFocusedPaneWithResponderIfNeeded(_ responder: NSResponder?) {
         guard let paneID = paneID(containing: responder),
-            worklaneStore.activeWorklane?.paneStripState.focusedPaneID != paneID
+            worklaneStore.activeWorklane?.focusedPaneID != paneID
         else {
             return
         }
@@ -2132,6 +2362,13 @@ final class RootViewController: NSViewController {
                 self?.renderCoordinator.refreshFocusedReviewStateOnWindowFocus()
             }
         }
+        observerBag.addObserver(forName: NSWindow.didResignKeyNotification, object: window) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // The local key monitor never sees a Ctrl release in another
+                // app, so abort now rather than leave peek holding the mouse.
+                self?.peekController.handleEscape()
+            }
+        }
         observerBag.addObserver(forName: NSWindow.didChangeScreenNotification, object: window) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleWindowStateDidChange(forceViewportSync: true)
@@ -2173,7 +2410,7 @@ final class RootViewController: NSViewController {
         guard let worklane = worklaneStore.activeWorklane else {
             return
         }
-        for pane in worklane.paneStripState.panes {
+        for pane in worklane.allPanes {
             runtimeRegistry.runtime(for: pane.id)?.forceViewportSync()
         }
     }
@@ -2219,11 +2456,15 @@ final class RootViewController: NSViewController {
         paneLayoutMenuCoordinator.applyTheme(theme, animated: animated)
         paneNavigationButtons.configure(theme: theme, animated: animated)
         notificationCoordinator.applyTheme(theme, animated: animated)
+        historyToolbarButton.configure(theme: theme, animated: animated)
         updatePaneNavigationButtonState()
         windowChromeView.apply(theme: theme, animated: animated)
         appCanvasView.apply(theme: theme, animated: animated)
         if commandPaletteController.isShown {
             commandPaletteController.updateTheme(theme)
+        }
+        if agentHistoryCoordinator.isShown {
+            agentHistoryCoordinator.updateTheme(theme)
         }
         applySidebarMotionState(
             sidebarMotionCoordinator.currentMotionState,
@@ -2523,37 +2764,43 @@ final class RootViewController: NSViewController {
     }
 
     func focusedPaneID(in worklaneID: WorklaneID) -> PaneID? {
-        worklaneStore.worklanes.first { $0.id == worklaneID }?.paneStripState.focusedPaneID
+        worklaneStore.worklanes.first { $0.id == worklaneID }?.focusedPaneID
     }
 
     func isPaneFocused(worklaneID: WorklaneID, paneID: PaneID) -> Bool {
         guard let active = worklaneStore.activeWorklane, active.id == worklaneID else {
             return false
         }
-        return active.paneStripState.focusedPaneID == paneID
+        return active.focusedPaneID == paneID
     }
 
     func containsPane(worklaneID: WorklaneID, paneID: PaneID) -> Bool {
         worklaneStore.worklanes.contains { worklane in
-            worklane.id == worklaneID
-                && worklane.paneStripState.panes.contains(where: { $0.id == paneID })
+            worklane.id == worklaneID && worklane.containsPane(id: paneID)
         }
     }
 
     func containsPane(_ paneID: PaneID) -> Bool {
-        worklaneStore.worklanes.contains { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == paneID })
-        }
+        worklaneStore.worklaneIndex(containingPane: paneID) != nil
     }
 
     func worklaneID(containing paneID: PaneID) -> WorklaneID? {
-        worklaneStore.worklanes.first { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == paneID })
-        }?.id
+        worklaneStore.worklaneIndex(containingPane: paneID).map { worklaneStore.worklanes[$0].id }
+    }
+
+    /// Token of the pane's current attention, as carried by the notification
+    /// raised for it. A reply is only typed while the two still match.
+    func notificationReplyToken(worklaneID: WorklaneID, paneID: PaneID) -> String? {
+        renderCoordinator.notificationReplyToken(worklaneID: worklaneID, paneID: paneID)
+    }
+
+    /// The worklane's live state, not the last render.
+    func currentWorklane(id worklaneID: WorklaneID) -> WorklaneState? {
+        worklaneStore.worklanes.first { $0.id == worklaneID }
     }
 
     func focusedPaneID() -> PaneID? {
-        worklaneStore.activeWorklane?.paneStripState.focusedPaneID
+        worklaneStore.activeWorklane?.focusedPaneID
     }
 
     func canSplitOutPaneToNewWindow(paneID: PaneID) -> Bool {
@@ -2583,15 +2830,19 @@ final class RootViewController: NSViewController {
     }
 
     var activePaneTitles: [String] {
-        worklaneStore.activeWorklane?.paneStripState.panes.map(\.title) ?? []
+        worklaneStore.activeWorklane?.allPanes.map(\.title) ?? []
     }
 
     var focusedPaneTitle: String? {
-        worklaneStore.activeWorklane?.paneStripState.focusedPane?.title
+        worklaneStore.activeWorklane?.focusedPane?.title
     }
 
     var focusedOpenWithContext: WorklaneOpenWithContext? {
         worklaneStore.focusedOpenWithContext
+    }
+
+    var openWithChromeStateForTesting: WindowChromeOpenWithState? {
+        windowChromeView.openWithStateForTesting
     }
 
     var focusedPaneHasRememberedSearch: Bool {
@@ -2608,7 +2859,7 @@ final class RootViewController: NSViewController {
     }
 
     var focusedPaneIDForTesting: PaneID? {
-        worklaneStore.activeWorklane?.paneStripState.focusedPaneID
+        worklaneStore.activeWorklane?.focusedPaneID
     }
 
     var focusedPaneSearchStateForTesting: PaneSearchState? {
@@ -2620,7 +2871,7 @@ final class RootViewController: NSViewController {
     }
 
     private func focusedPaneRuntime() -> PaneRuntime? {
-        guard let paneID = worklaneStore.activeWorklane?.paneStripState.focusedPaneID else {
+        guard let paneID = worklaneStore.activeWorklane?.focusedPaneID else {
             return nil
         }
 
@@ -2644,7 +2895,7 @@ final class RootViewController: NSViewController {
     }
 
     private func updatePaneViewportHeight() {
-        worklaneStore.updatePaneViewportHeight(appCanvasView.bounds.height)
+        worklaneStore.updatePaneViewportHeight(appCanvasView.paneViewportHeight)
     }
 
     var chromeView: WindowChromeView {
@@ -2657,7 +2908,7 @@ final class RootViewController: NSViewController {
         }
 
         var focusedPaneEnvironmentForTesting: [String: String]? {
-            worklaneStore.activeWorklane?.paneStripState.focusedPane?.sessionRequest
+            worklaneStore.activeWorklane?.focusedPane?.sessionRequest
                 .environmentVariables
         }
 
@@ -2667,6 +2918,14 @@ final class RootViewController: NSViewController {
 
         var appCanvasViewForTesting: AppCanvasView {
             appCanvasView
+        }
+
+        var windowChromeViewForTesting: WindowChromeView {
+            windowChromeView
+        }
+
+        var peekControllerForTesting: WorklanePeekController {
+            peekController
         }
 
         var pathCopiedToastViewForTesting: PathCopiedToastView? {
@@ -2825,6 +3084,14 @@ final class RootViewController: NSViewController {
                 .filter { !$0.isSeparatorItem }
                 .map(\.title) ?? []
         }
+
+        var agentHistoryCoordinatorForTesting: AgentHistoryPaletteCoordinator {
+            agentHistoryCoordinator
+        }
+
+        var isCommandPaletteShownForTesting: Bool {
+            commandPaletteController.isShown
+        }
     #endif
 
     var workspaceState: WindowWorkspaceState {
@@ -2932,6 +3199,7 @@ final class RootViewController: NSViewController {
 
     private func refreshShortcutTooltips() {
         sidebarToggleButton.updateShortcutTooltip(shortcutManager)
+        historyToolbarButton.updateShortcutTooltip(shortcutManager)
         paneNavigationButtons.updateShortcutTooltips(shortcutManager)
         sidebarView.updateShortcutTooltips(shortcutManager)
         windowChromeView.updateShortcutTooltips(shortcutManager)
@@ -2948,6 +3216,8 @@ final class RootViewController: NSViewController {
         refreshShortcutTooltips()
         preloadOpenWithIcons()
         windowChromeView.apply(panes: config.panes)
+        appCanvasView.floatLayerView.pipWidth = FloatLayout.pipWidth(for: config.floats.pipSize)
+        worklaneStore.clearProgramStatusesIfDisabled()
         preloadProjectIcons()
         // Sidebar visibility and width are per-window state. The config store only
         // holds the most recently changed value so that new windows can seed from
@@ -3010,6 +3280,11 @@ final class RootViewController: NSViewController {
             ))
     }
 
+    /// Title-bar hide-all capsule: floats + PiPs of the active worklane.
+    private func updateFloatVisibilityChromeState() {
+        windowChromeView.render(floatVisibility: FloatVisibilityCapsuleState(worklane: worklaneStore.activeWorklane))
+    }
+
     private func updateServerChromeState() {
         guard let server = activeServerContext.primaryServer else {
             windowChromeView.render(server: nil)
@@ -3033,7 +3308,7 @@ final class RootViewController: NSViewController {
     private func preloadProjectIcons() {
         guard configStore.current.panes.showProjectIcons else { return }
         for worklane in worklaneStore.worklanes {
-            for pane in worklane.paneStripState.panes {
+            for pane in worklane.allPanes {
                 guard let cwd = worklane.auxiliaryStateByPaneID[pane.id]?.presentation.cwd else {
                     continue
                 }
@@ -3124,11 +3399,22 @@ extension RootViewController: AppActionRouterEnvironment {
     }
 
     func routeNextWorklane() {
-        peekController.handleTab(forward: true)
+        routePeekTab(forward: true)
     }
 
     func routePreviousWorklane() {
-        peekController.handleTab(forward: false)
+        routePeekTab(forward: false)
+    }
+
+    /// Ctrl-Tab does nothing during a pointer gesture: from arming onward the
+    /// peek monitor swallows the gesture's mouse-up, and peek's zoom would take
+    /// over the strip's drag zoom. An armed or open peek is unaffected, since
+    /// it swallows mouse input and so no gesture can start under it.
+    private func routePeekTab(forward: Bool) {
+        if peekController.phase == .idle, isPointerGestureActive {
+            return
+        }
+        peekController.handleTab(forward: forward)
     }
 
     func routeSelectWorklane(position: Int) {
@@ -3146,7 +3432,11 @@ extension RootViewController: AppActionRouterEnvironment {
     private func selectWorklaneFromNavigation(id worklaneID: WorklaneID) {
         if case .peeking = peekController.phase,
            let worklane = worklaneStore.worklanes.first(where: { $0.id == worklaneID }),
-           let paneID = worklane.paneStripState.focusedPaneID ?? worklane.paneStripState.panes.first?.id {
+           // Peek thumbnails are the strip; a float-only lane falls back to a live pane.
+           let paneID = worklane.paneStripState.focusedPaneID
+               ?? worklane.paneStripState.panes.first?.id
+               ?? worklane.focusedPaneID
+               ?? worklane.allPanes.first?.id {
             peekController.handleClick(at: .init(worklaneID: worklaneID, paneID: paneID))
             return
         }
@@ -3206,12 +3496,219 @@ extension RootViewController: AppActionRouterEnvironment {
         }
     }
 
+    func routeToggleFocusedPaneUnread() {
+        guard let paneID = worklaneStore.activeWorklane?.focusedPaneID else { return }
+        worklaneStore.toggleUnread(paneID: paneID)
+    }
+
     func routePaneCommand(_ command: PaneCommand) {
         paneCommands.handlePaneCommand(command)
     }
 
     func routeMoveFocusedPaneToNewWindow() {
-        onMovePaneToNewWindowRequested?(worklaneStore.activeWorklane?.paneStripState.focusedPaneID)
+        onMovePaneToNewWindowRequested?(worklaneStore.activeWorklane?.focusedPaneID)
+    }
+
+    func routeToggleFloat() {
+        guard let paneID = worklaneStore.activeWorklane?.focusedPaneID else { return }
+        routeFloatPane(paneID)
+    }
+
+    func routeMinimizeFloat() {
+        guard !isFloatCommandBlocked, let paneID = focusedFloatID else { return }
+        worklaneStore.minimizePane(paneID)
+    }
+
+    func routePipFloat() {
+        guard !isFloatCommandBlocked, let paneID = focusedFloatID else { return }
+        worklaneStore.pipPane(paneID)
+    }
+
+    func routeToggleFloatingPanes() {
+        guard !isFloatCommandBlocked else { return }
+        worklaneStore.toggleFloatingPanes(canvas: appCanvasView.floatLayerView.bounds)
+    }
+
+    /// The title-bar eye capsule: a pure hide/show toggle.
+    func routeFloatVisibilityCapsule() {
+        guard !isFloatCommandBlocked else { return }
+        worklaneStore.toggleFloatsHidden()
+    }
+
+    func routeNewFloat() {
+        guard !isFloatCommandBlocked else { return }
+        worklaneStore.newFloatFromFocus(canvas: appCanvasView.floatLayerView.bounds)
+    }
+
+    func routeCycleFloatFocus() {
+        guard !isFloatCommandBlocked else { return }
+        worklaneStore.cycleFloatFocus()
+    }
+
+    /// Whether the active worklane's floats are hidden (View menu title).
+    var floatsAreHidden: Bool {
+        worklaneStore.activeWorklane?.floatsHidden ?? false
+    }
+
+    /// The float that owns keyboard focus, if any.
+    private var focusedFloatID: PaneID? {
+        guard let worklane = worklaneStore.activeWorklane, worklane.floatOwnsFocus else { return nil }
+        return worklane.focusedFloatID
+    }
+
+    /// Float commands wait while a drag owns the canvas: mid strip drag the
+    /// canvas render bails out (the store would change without the UI
+    /// following), a divider drag's cancel restores the strip from before
+    /// the command, peek hides the float layer, and a float gesture commits
+    /// its own store change on mouse-up.
+    private var isFloatCommandBlocked: Bool {
+        isWorklanePeekActive || isPointerGestureActive
+    }
+
+    /// A strip drag, divider drag or float gesture owns the mouse until its
+    /// mouse-up.
+    private var isPointerGestureActive: Bool {
+        let paneStripView = appCanvasView.paneStripView
+        return paneStripView.isDragActive
+            || paneStripView.isDividerDragActive
+            || appCanvasView.floatLayerView.isGestureActive
+    }
+
+    /// Floats tile `paneID` in place, or docks it when it already floats.
+    func routeFloatPane(_ paneID: PaneID) {
+        guard !isFloatCommandBlocked else { return }
+        if worklaneStore.activeWorklane?.isFloating(paneID) == true {
+            dockFloat(paneID)
+            return
+        }
+        appCanvasView.cancelPendingPaneStripScrollSwitchGesture()
+        let floatLayer = appCanvasView.floatLayerView
+        let motion = FloatMotion.reflowMotion
+        renderCoordinator.withCanvasMotion(duration: motion.duration, timing: motion.timing) {
+            worklaneStore.toggleFloat(paneID, canvas: floatLayer.bounds) { [appCanvasView] paneID in
+                guard let tileFrame = appCanvasView.tileFrameInFloatLayer(for: paneID) else {
+                    return nil
+                }
+                // The float mounts at the tile's slot and grows to its frame
+                // in the same motion as the strip reflow.
+                floatLayer.prepareLift(paneID: paneID, fromTileFrame: tileFrame)
+                return tileFrame
+            }
+        }
+    }
+
+    // MARK: - `zentty pane float|…`, `zentty float …`
+
+    /// `zentty pane <action>`: floating a tile on screen lifts it in place
+    /// like the legend button; everything else (and any pane of a worklane
+    /// that is not on screen) goes straight to the store. Refused while a
+    /// drag owns the canvas.
+    func applyFloatAction(_ action: PaneFloatAction, to paneID: PaneID, corner: FloatCorner?) throws {
+        let activeWorklane = worklaneStore.activeWorklane
+        let isOnScreen = activeWorklane?.containsPane(id: paneID) == true
+        guard !isOnScreen || !isFloatCommandBlocked else {
+            throw FloatControlIPCError.busy
+        }
+        let isTile = activeWorklane?.paneStripState.panes.contains { $0.id == paneID } == true
+        if isTile, let activeWorklane {
+            try WorklaneStore.refuseFloatingSoleTile(action, paneID: paneID, in: activeWorklane)
+        }
+        if action == .float, isTile {
+            routeFloatPane(paneID)
+            return
+        }
+        if action == .dock, isOnScreen, activeWorklane?.isFloating(paneID) == true {
+            dockFloat(paneID)
+            return
+        }
+        try worklaneStore.applyFloatAction(
+            action,
+            to: paneID,
+            corner: corner,
+            canvas: appCanvasView.floatLayerView.bounds,
+            tileFrame: isTile ? appCanvasView.tileFrameInFloatLayer(for: paneID) : nil
+        )
+    }
+
+    /// `zentty float new`, in `sourcePaneID`'s worklane.
+    func openFloatFromCLI(
+        from sourcePaneID: PaneID,
+        workingDirectory: String?,
+        command: String?,
+        temporary: Bool
+    ) throws -> PaneID {
+        try refuseFloatCommandWhileBlocked(in: worklaneStore.worklaneIndex(containingPane: sourcePaneID))
+        return try worklaneStore.newFloat(
+            from: sourcePaneID,
+            workingDirectory: workingDirectory,
+            command: command,
+            temporary: temporary,
+            canvas: appCanvasView.floatLayerView.bounds
+        )
+    }
+
+    /// `zentty float hide|show`.
+    func setFloatsHiddenFromCLI(_ hidden: Bool, in worklaneID: WorklaneID) throws {
+        try refuseFloatCommandWhileBlocked(in: worklaneStore.worklanes.firstIndex { $0.id == worklaneID })
+        worklaneStore.setFloatsHidden(hidden, in: worklaneID)
+    }
+
+    private func refuseFloatCommandWhileBlocked(in worklaneIndex: Int?) throws {
+        if let worklaneIndex, worklaneStore.worklanes[worklaneIndex].id == worklaneStore.activeWorklaneID,
+           isFloatCommandBlocked {
+            throw FloatControlIPCError.busy
+        }
+    }
+
+    /// Commits a finished float gesture: one store change per gesture.
+    private func commitFloatGesture(_ paneID: PaneID, outcome: FloatGestureOutcome, canvas: CGRect) {
+        switch outcome {
+        case .click:
+            break
+        case .move(let frame), .resize(let frame):
+            worklaneStore.moveFloat(paneID, frame: NormalizedRect(rect: frame, in: canvas))
+        case .throwToPip(let corner):
+            worklaneStore.pipPane(paneID, corner: corner)
+        case .dock(let target, let frame):
+            handleFloatDock(paneID, target: target, dropFrame: frame, canvas: canvas)
+        }
+    }
+
+    /// Docks a float released over `target`. The pane lands from its float
+    /// frame into the new slot while the strip reflows; a refused dock (the
+    /// target went away) leaves it a float at `dropFrame`.
+    private func handleFloatDock(_ paneID: PaneID, target: FloatDockTarget, dropFrame: CGRect, canvas: CGRect) {
+        if !dockFloat(paneID, target: target, fromFrame: dropFrame) {
+            worklaneStore.moveFloat(paneID, frame: NormalizedRect(rect: dropFrame, in: canvas))
+        }
+    }
+
+    /// Docks float, PiP or pill `paneID` (dock button, ⌥⌘F, `zentty pane
+    /// dock`): the tile flies from where the pane is drawn (`fromFrame`,
+    /// float-layer coordinates; nil reads it off the canvas) into its slot
+    /// while the strip reflows. Returns false when the store refused.
+    @discardableResult
+    func dockFloat(_ paneID: PaneID, target: FloatDockTarget = .origin, fromFrame: CGRect? = nil) -> Bool {
+        appCanvasView.cancelPendingPaneStripScrollSwitchGesture()
+        let paneStripView = appCanvasView.paneStripView
+        let floatLayer = appCanvasView.floatLayerView
+        let isOnScreen = worklaneStore.activeWorklane?.isFloating(paneID) == true
+        let startFrame = isOnScreen ? fromFrame ?? appCanvasView.floatPictureFrame(for: paneID) : nil
+        if let startFrame {
+            paneStripView.beginDropSettle(paneID: nil) { [weak paneStripView, weak floatLayer] in
+                guard let paneStripView, let floatLayer else { return }
+                paneStripView.settleDockedPane(paneID, fromFrame: startFrame, in: floatLayer) {}
+            }
+        }
+        let motion = FloatMotion.reflowMotion
+        var docked = false
+        renderCoordinator.withCanvasMotion(duration: motion.duration, timing: motion.timing) {
+            docked = worklaneStore.dockPane(paneID, target: target)
+        }
+        if !docked, startFrame != nil {
+            paneStripView.endDropSettle()
+        }
+        return docked
     }
 
     func routeNavigateBack() {
@@ -3224,6 +3721,10 @@ extension RootViewController: AppActionRouterEnvironment {
 
     func routeShowCommandPalette() {
         showCommandPalette()
+    }
+
+    var isWorklanePeekActive: Bool {
+        peekController.phase != .idle
     }
 
     func routeShowTaskManager() {
@@ -3259,7 +3760,12 @@ extension RootViewController: AppActionRouterEnvironment {
     }
 
     func routeCloseWindow() {
-        view.window?.close()
+        if let onCloseWindowCommandRequested {
+            onCloseWindowCommandRequested()
+            return
+        }
+
+        view.window?.performClose(nil)
     }
 
     func routeReloadConfig() {
@@ -3268,6 +3774,61 @@ extension RootViewController: AppActionRouterEnvironment {
 
     func routeOpenBookmarksPopover() {
         toggleBookmarksPopover(anchorView: sidebarView.bookmarksButtonAnchor)
+    }
+
+    /// The shortcut, View menu and command palette entry: toggles the palette.
+    func routeShowAgentHistory() {
+        toggleAgentHistory(entryPoint: .shortcutOrMenu)
+    }
+
+    /// Worklane context-menu entry: opens the palette on the worklane's project.
+    func routeShowAgentHistory(forWorklaneID worklaneID: WorklaneID) {
+        commandPaletteController.close()
+        agentHistoryCoordinator.show(entryPoint: .worklaneContextMenu(worklaneID))
+    }
+
+    private func toggleAgentHistory(entryPoint: AgentHistoryEntryPoint) {
+        commandPaletteController.close()
+        agentHistoryCoordinator.toggle(entryPoint: entryPoint)
+    }
+
+    /// Injected per window by the services adapter (UI10).
+    var agentHistoryServices: AgentHistoryPaletteServices? {
+        get { agentHistoryCoordinator.services }
+        set { agentHistoryCoordinator.services = newValue }
+    }
+}
+
+extension RootViewController: AgentHistoryPaletteHost {
+    var agentHistoryWindow: NSWindow? { view.window }
+    var agentHistoryBackdropView: CommandPaletteBackdropView { commandPaletteBackdropView }
+    var agentHistoryTheme: ZenttyTheme { currentTheme }
+    var agentHistoryWindowID: WindowID { windowID }
+
+    func agentHistoryCurrentPane() -> AgentHistoryPaneLocation? {
+        AgentHistoryPaneLocation(presentation: worklaneStore.activeWorklane?.focusedPaneContext?.presentation)
+    }
+
+    func agentHistoryPane(forWorklane id: WorklaneID) -> AgentHistoryPaneLocation? {
+        let worklane = worklaneStore.worklanes.first { $0.id == id }
+        return AgentHistoryPaneLocation(presentation: worklane?.focusedPaneContext?.presentation)
+    }
+
+    func agentHistoryShowSettings() {
+        onShowSettingsSectionRequested?(.agentHistory)
+    }
+
+    func agentHistoryRestoreFocus() {
+        view.window?.makeKey()
+        appCanvasView.focusCurrentPaneIfNeeded()
+    }
+
+    func agentHistorySetToolbarPresented(_ presented: Bool) {
+        historyToolbarButton.setPalettePresented(presented)
+    }
+
+    func agentHistoryExemptClickViews() -> [NSView] {
+        [historyToolbarButton]
     }
 }
 
@@ -3438,7 +3999,7 @@ private extension RootViewController {
     }
 
     private func beginRenameActivePane() {
-        guard let paneID = worklaneStore.activeWorklane?.paneStripState.focusedPaneID else {
+        guard let paneID = worklaneStore.activeWorklane?.focusedPaneID else {
             return
         }
         beginRenamePane(id: paneID)
@@ -3449,7 +4010,7 @@ private extension RootViewController {
             return
         }
         let pane = worklaneStore.worklanes
-            .flatMap(\.paneStripState.panes)
+            .flatMap(\.allPanes)
             .first(where: { $0.id == paneID })
         let alert = NSAlert()
         alert.messageText = "Rename Pane"
@@ -3549,13 +4110,14 @@ private extension RootViewController {
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
-    private func presentBookmarkPersistError(_ error: Error) {
+    private static func presentBookmarkPersistError(_ error: Error, in window: NSWindow?) {
         let alert = NSAlert()
         alert.messageText = "Couldn't save bookmarks"
-        alert.informativeText = "Zentty couldn't write to ~/.config/zentty/bookmarks.json: \(error.localizedDescription)"
+        let bookmarksPath = (AppConfigStore.bookmarksFileURL().path as NSString).abbreviatingWithTildeInPath
+        alert.informativeText = "Zentty couldn't write to \(bookmarksPath): \(error.localizedDescription)"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
-        if let window = view.window {
+        if let window {
             alert.beginSheetModal(for: window)
         } else {
             alert.runModal()
@@ -3803,6 +4365,9 @@ extension RootViewController: WorklanePeekControllerDelegate {
         )
         peekView.attach(paneStripView: appCanvasView.paneStripView)
         peekView.isHidden = false
+        appCanvasView.floatLayerView.isHidden = true
+        appCanvasView.pillBarView.alphaValue = 0
+        appCanvasView.pillPeekView.hide()
         // Force layout so the overlay's bounds reflect AppCanvasView's frame
         // before we compute the HUD position from those bounds.
         peekView.layoutSubtreeIfNeeded()
@@ -3900,6 +4465,8 @@ extension RootViewController: WorklanePeekControllerDelegate {
             centerOnPaneID: committedPaneID
         )
         peekView.isHidden = true
+        appCanvasView.floatLayerView.isHidden = false
+        appCanvasView.pillBarView.alphaValue = 1
         peekView.detach()
         peekKeyMonitor.uninstall()
     }

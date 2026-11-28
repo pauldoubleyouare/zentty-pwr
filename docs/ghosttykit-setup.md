@@ -33,6 +33,15 @@ After the framework build succeeds, confirm the app builds:
 xcodebuild -project Zentty.xcodeproj -scheme Zentty -destination 'platform=macOS' build
 ```
 
+## Lock Stamp
+
+`scripts/build_ghosttykit.sh` writes `FrameworksLocal/GhosttyKit.xcframework/.ghosttykit-inputs`, a fingerprint of `scripts/ghosttykit.lock` plus any `scripts/patches/ghostty-*.patch` (computed by `scripts/ghosttykit-inputs`). The stamp lives inside the xcframework so it travels with every copy, including the `wtp` post-create hook.
+
+The app's "Verify GhosttyKit" build phase compares the stamp with the checkout's lock:
+
+- `error: GhosttyKit.xcframework was built for a different scripts/ghosttykit.lock`: the framework is for another revision. Run `./scripts/build_ghosttykit.sh` in that checkout.
+- `warning: GhosttyKit.xcframework has no build stamp`: the framework predates the stamp and can't be checked. Rebuild it when convenient.
+
 ## Recovery Steps
 
 If the locked Zig version is missing (currently `0.16.0`):
@@ -89,10 +98,20 @@ Then update `scripts/ghosttykit.lock`:
 - `upstream_revision` is the official Ghostty commit used as the base.
 - `repo` stays `https://github.com/dedene/ghostty.git`.
 
+Smooth-scroll guard rows are captured as `RenderState` overscan rows (upstream #14400), so render row `y` is viewport row `y - viewportStart()`. The fork maps cursor, preedit and hyperlink coordinates accordingly; link underlines used to need a separate build-time patch for this. To run the fork's smooth-scroll regressions, including the link mapping:
+
+```bash
+zig build test -Dtest-filter='smooth scroll' -Demit-macos-app=false
+```
+
+To reproduce visually, run `scripts/repro-hyperlink-underline` inside Zentty. It prints ordinary URLs and OSC 8 links into scrollback. Scroll by a fraction of a text row, then hold Cmd while hovering each link. The underline must follow the link's text row; repeat with smooth scrolling disabled for comparison.
+
 The downstream audit range should stay small:
 
 ```bash
 git log --oneline <upstream_revision>..zentty/smooth-scroll
 ```
 
-It should contain only Zentty's smooth-scroll patch stack and any direct conflict-resolution commits.
+It should contain only Zentty's smooth-scroll patch stack, the embedder-vsync patch, and any direct conflict-resolution commits.
+
+The embedder-vsync patch (`feat(zentty): let the embedder drive vsync instead of CVDisplayLink`) adds the `vsync_request_cb` runtime callback and `ghostty_surface_vsync_tick`. On macOS 14+ Zentty sets the callback and drives each surface from an `NSView.displayLink` (`LibghosttyVsyncDriver`), so libghostty never creates a CVDisplayLink. CoreVideo stops running CVDisplayLinks from its display-reconfiguration callback on the main thread, and that stop can hang forever (issue #131, ghostty-org/ghostty#14150). Keep this patch when rebasing until upstream stops using CVDisplayLink.

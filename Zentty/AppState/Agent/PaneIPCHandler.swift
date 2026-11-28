@@ -111,6 +111,10 @@ enum WorklaneRenameIPCParser {
 enum PaneIPCSubcommand: String {
     case split
     case grid
+    case overlayOpen = "overlay-open"
+    case overlayList = "overlay-list"
+    case overlayShow = "overlay-show"
+    case overlayClose = "overlay-close"
     case list
     case focus
     case close
@@ -120,7 +124,60 @@ enum PaneIPCSubcommand: String {
     case worklaneColor = "worklane-color"
     case worklaneRename = "worklane-rename"
     case paneRename = "pane-rename"
+    case paneFork = "pane-fork"
     case theme
+    case send
+    case sendKey = "send-key"
+    case read
+    case paneFloat = "pane-float"
+    case paneDock = "pane-dock"
+    case panePip = "pane-pip"
+    case paneMinimize = "pane-minimize"
+    case paneRestore = "pane-restore"
+    case floatNew = "float-new"
+    case floatList = "float-list"
+    case floatHide = "float-hide"
+    case floatShow = "float-show"
+
+    /// The mode change a `pane float|dock|pip|minimize|restore` request asks for.
+    var floatAction: PaneFloatAction? {
+        switch self {
+        case .paneFloat: .float
+        case .paneDock: .dock
+        case .panePip: .pip
+        case .paneMinimize: .minimize
+        case .paneRestore: .restore
+        default: nil
+        }
+    }
+
+    /// Commands that act on the targeted pane by focusing it first. Reads,
+    /// renames, notifications, and scripted input leave focus alone.
+    var focusesTarget: Bool {
+        switch self {
+        case .split, .grid, .focus, .close, .resize, .layout, .paneFork:
+            return true
+        case .overlayOpen, .overlayList, .overlayShow, .overlayClose, .list, .notify,
+             .worklaneColor, .worklaneRename, .paneRename, .theme, .send, .sendKey, .read,
+             .paneFloat, .paneDock, .panePip, .paneMinimize, .paneRestore,
+             .floatNew, .floatList, .floatHide, .floatShow:
+            return false
+        }
+    }
+
+    /// Commands that fail loudly when the target cannot be resolved instead
+    /// of reporting success without doing anything.
+    var requiresResolvedTarget: Bool {
+        switch self {
+        case .notify, .overlayOpen, .overlayList, .overlayShow, .overlayClose, .paneFork, .send, .sendKey, .read,
+             .paneFloat, .paneDock, .panePip, .paneMinimize, .paneRestore,
+             .floatNew, .floatList, .floatHide, .floatShow:
+            return true
+        case .split, .grid, .list, .focus, .close, .resize, .layout,
+             .worklaneColor, .worklaneRename, .paneRename, .theme:
+            return false
+        }
+    }
 }
 
 enum WorklaneCommandIPCError: LocalizedError {
@@ -284,6 +341,32 @@ private struct PaneGridIPCOptions {
     }
 }
 
+enum SplitIPCError: LocalizedError {
+    case missingValue(String)
+    case invalidCommandJSON
+
+    var errorDescription: String? {
+        switch self {
+        case .missingValue(let option):
+            return "Missing value for \(option)."
+        case .invalidCommandJSON:
+            return "Invalid split command payload."
+        }
+    }
+}
+
+func parseSplitStartupCommand(from arguments: [String]) throws -> String? {
+    guard let jsonIndex = arguments.firstIndex(of: "--command-json") else { return nil }
+    let valueIndex = jsonIndex + 1
+    guard arguments.indices.contains(valueIndex) else {
+        throw SplitIPCError.missingValue("--command-json")
+    }
+    guard let tokens = try? JSONDecoder().decode([String].self, from: Data(arguments[valueIndex].utf8)) else {
+        throw SplitIPCError.invalidCommandJSON
+    }
+    return tokens.isEmpty ? nil : try GridLaunchCommandBuilder.command(from: tokens)
+}
+
 enum PaneNotificationIPCError: LocalizedError {
     case missingValue(String)
     case missingTitle
@@ -380,6 +463,12 @@ enum PaneIPCHandler {
             throw AgentIPCError.unsupportedSubcommand(request.subcommand ?? "<nil>")
         }
 
+        if subcommand == .send {
+            // Hops to the main thread itself so the pause before Enter is
+            // spent on this IPC thread.
+            return try PaneControlIPCHandler.handleSend(request: request, target: target)
+        }
+
         if Thread.isMainThread {
             return try MainActorShim.assumeIsolated {
                 try Self.dispatch(subcommand: subcommand, request: request, target: target)
@@ -405,27 +494,37 @@ enum PaneIPCHandler {
     ) throws -> AgentIPCResponseResult {
         guard let appDelegate = NSApp.delegate as? AppDelegate,
               let resolved = resolveTarget(target, appDelegate: appDelegate) else {
-            if subcommand == .notify {
+            if subcommand.requiresResolvedTarget {
                 throw PaneRoutingError.paneNotFound
             }
             return AgentIPCResponseResult()
         }
         let windowController = resolved.windowController
         let target = resolved.target
+        return try dispatch(subcommand: subcommand, request: request, target: target,
+                            windowController: windowController, appDelegate: appDelegate)
+    }
 
+    @MainActor
+    static func dispatch(
+        subcommand: PaneIPCSubcommand,
+        request: AgentIPCRequest,
+        target: AgentIPCTarget,
+        windowController: MainWindowController,
+        appDelegate: AppDelegate
+    ) throws -> AgentIPCResponseResult {
         if subcommand == .notify,
            !windowController.containsPane(worklaneID: target.worklaneID, paneID: target.paneID) {
             throw PaneRoutingError.paneNotFound
         }
 
-        if subcommand != .list && subcommand != .worklaneColor && subcommand != .worklaneRename
-            && subcommand != .paneRename && subcommand != .notify && subcommand != .theme {
+        if subcommand.focusesTarget {
             windowController.focusPane(id: target.paneID, in: target.worklaneID)
         }
 
         switch subcommand {
         case .split:
-            return handleSplit(arguments: request.arguments, windowController: windowController)
+            return try handleSplit(arguments: request.arguments, windowController: windowController)
         case .grid:
             return try handleGrid(
                 arguments: request.arguments,
@@ -433,6 +532,30 @@ enum PaneIPCHandler {
                 windowController: windowController,
                 appDelegate: appDelegate
             )
+        case .overlayOpen:
+            let options = try PaneOverlayIPCOptions.parse(arguments: request.arguments)
+            let opened = try windowController.openOverlay(on: target.paneID, options: options)
+            if opened.isNew, options.notify, let windowID = target.windowID {
+                appDelegate.deliverPaneNotification(PaneNotificationRequest(
+                    title: "Quick action opened",
+                    subtitle: nil,
+                    body: "Open the overlay to view its output.",
+                    includeInbox: true,
+                    isSilent: false,
+                    windowID: windowID,
+                    worklaneID: target.worklaneID,
+                    paneID: target.paneID
+                ))
+            }
+            return AgentIPCResponseResult(stdout: "\(opened.id.rawValue)\n")
+        case .overlayList:
+            return AgentIPCResponseResult(stdout: try windowController.overlayListJSON(on: target.paneID))
+        case .overlayShow:
+            try windowController.showOverlay(on: target.paneID)
+            return AgentIPCResponseResult()
+        case .overlayClose:
+            try windowController.closeOverlay(on: target.paneID)
+            return AgentIPCResponseResult()
         case .list:
             return handleList(target: target, windowController: windowController)
         case .focus:
@@ -466,9 +589,48 @@ enum PaneIPCHandler {
                 windowController: windowController,
                 appDelegate: appDelegate
             )
+        case .paneFork:
+            return try handlePaneFork(arguments: request.arguments, target: target, windowController: windowController)
         case .theme:
             return try handleTheme(arguments: request.arguments, windowController: windowController)
+        case .send:
+            return try PaneControlIPCHandler.handleSend(request: request, target: target)
+        case .sendKey:
+            return try PaneControlIPCHandler.handleSendKey(request: request, target: target)
+        case .read:
+            return try PaneControlIPCHandler.handleRead(request: request, target: target)
+        case .paneFloat, .paneDock, .panePip, .paneMinimize, .paneRestore,
+             .floatNew, .floatList, .floatHide, .floatShow:
+            return try FloatIPCHandler.handle(
+                subcommand,
+                request: request,
+                target: target,
+                windowController: windowController
+            )
         }
+    }
+
+    @MainActor
+    private static func handlePaneFork(
+        arguments: [String],
+        target: AgentIPCTarget,
+        windowController: MainWindowController
+    ) throws -> AgentIPCResponseResult {
+        let parsed = try AgentForkIPCArguments.parse(arguments)
+        let sourcePaneID: PaneID
+        if let forkTarget = parsed.target {
+            guard let resolvedPaneID = windowController.resolvePaneID(forkTarget, in: target.worklaneID) else {
+                throw PaneRoutingError.paneNotFound
+            }
+            sourcePaneID = resolvedPaneID
+        } else {
+            sourcePaneID = target.paneID
+        }
+        let result = try windowController.forkAgentConversation(
+            paneID: sourcePaneID,
+            destination: parsed.destination
+        )
+        return AgentIPCResponseResult(stdout: "\(result.paneID.rawValue)\n")
     }
 
     @MainActor
@@ -564,7 +726,7 @@ enum PaneIPCHandler {
     }
 
     @MainActor
-    private static func resolveTarget(
+    static func resolveTarget(
         _ target: AgentIPCTarget,
         appDelegate: AppDelegate
     ) -> (windowController: MainWindowController, target: AgentIPCTarget)? {
@@ -725,7 +887,7 @@ enum PaneIPCHandler {
     private static func handleSplit(
         arguments: [String],
         windowController: MainWindowController
-    ) -> AgentIPCResponseResult {
+    ) throws -> AgentIPCResponseResult {
         let direction = arguments.first ?? "right"
         let placement: PanePlacement
         let isHorizontal: Bool
@@ -747,14 +909,20 @@ enum PaneIPCHandler {
         }
 
         let layout = parseSplitLayout(from: arguments)
+        let startupCommand = try parseSplitStartupCommand(from: arguments)
 
-        if layout == .none {
+        if layout == .none, startupCommand == nil {
             let command: PaneCommand = isHorizontal
                 ? (placement == .afterFocused ? .splitAfterFocusedPane : .splitBeforeFocusedPane)
                 : (placement == .afterFocused ? .splitVertically : .splitVerticallyBefore)
             windowController.handlePaneIPCCommand(command)
         } else {
-            windowController.splitWithLayout(placement: placement, isHorizontal: isHorizontal, layout: layout)
+            windowController.splitWithLayout(
+                placement: placement,
+                isHorizontal: isHorizontal,
+                layout: layout,
+                sessionRequest: startupCommand.map { TerminalSessionRequest(command: $0) }
+            )
         }
 
         return AgentIPCResponseResult()

@@ -107,6 +107,25 @@ final class LibghosttySurfaceActionCoalescer {
         return true
     }
 
+    /// Drops queued search events. Everything queued when a search ends belongs
+    /// to that session, so it must not reach whoever owns the next one.
+    func discardSearchEvents() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        state.sequence.removeAll { entry in
+            guard case .ordered(let payload) = entry else {
+                return false
+            }
+            switch payload {
+            case .startSearch, .endSearch, .searchTotal, .searchSelected:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     func drain() -> LibghosttySurfaceActionDrainBatch {
         lock.lock()
         defer { lock.unlock() }
@@ -132,10 +151,61 @@ final class LibghosttySurfaceActionCoalescer {
     }
 }
 
+/// Ties a user paste to the moment its text reaches the terminal. Ghostty decides
+/// inside the call that starts the paste: it either delivers the text there, or
+/// passes the request to the confirm callback, which then owns reporting it.
+struct LibghosttyUserPasteTracker {
+    typealias Delivered = @MainActor () -> Void
+
+    private var starting: Delivered?
+
+    mutating func begin(delivered: @escaping Delivered) {
+        starting = delivered
+    }
+
+    mutating func holdForConfirmation() -> Delivered? {
+        defer { starting = nil }
+        return starting
+    }
+
+    /// What to report now that the starting call returned: nothing if the paste
+    /// never began or went to confirmation.
+    mutating func finish(started: Bool) -> Delivered? {
+        defer { starting = nil }
+        return started ? starting : nil
+    }
+}
+
+/// A user paste waiting on its confirmation prompt. The runtime keeps startup text out of the
+/// terminal until this settles, so every way out of the prompt has to settle it.
+struct LibghosttyHeldUserPaste: Sendable {
+    private let delivered: LibghosttyUserPasteTracker.Delivered
+    private let holdEnded: @MainActor () -> Void
+
+    @MainActor
+    init(
+        delivered: @escaping LibghosttyUserPasteTracker.Delivered,
+        report: @escaping (TerminalEvent) -> Void
+    ) {
+        self.delivered = delivered
+        holdEnded = { report(.userPasteHold(.ended)) }
+        report(.userPasteHold(.began))
+    }
+
+    @MainActor
+    func settle(delivered wasDelivered: Bool) {
+        if wasDelivered {
+            delivered()
+        }
+        holdEnded()
+    }
+}
+
 @MainActor
 final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTextReading {
     nonisolated(unsafe) var surface: ghostty_surface_t?
     nonisolated(unsafe) private let actionCoalescer = LibghosttySurfaceActionCoalescer()
+    nonisolated let vsyncDriver: LibghosttyVsyncDriver?
     nonisolated let paneID: PaneID
     nonisolated let diagnostics: TerminalDiagnostics
     private var metadata = TerminalMetadata()
@@ -144,11 +214,22 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
     private weak var hostView: LibghosttyView?
     private(set) var hasScrollback = false
     private var hasEmittedShellReady = false
+    private var userPasteTracker = LibghosttyUserPasteTracker()
     var searchDidChange: ((TerminalSearchEvent) -> Void)?
+
+    /// The window this pane is shown in, for sheets such as clipboard prompts.
+    var hostWindow: NSWindow? {
+        hostView?.window
+    }
 
     var mouseCaptured: Bool {
         guard let surface else { return false }
         return ghostty_surface_mouse_captured(surface)
+    }
+
+    var needsConfirmQuit: Bool {
+        guard let surface, !ghostty_surface_process_exited(surface) else { return false }
+        return ghostty_surface_needs_confirm_quit(surface)
     }
 
     var mouseScrollIsTerminalInput: Bool {
@@ -189,6 +270,11 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
         self.diagnostics = diagnostics
         self.metadataDidChange = metadataDidChange
         self.eventDidOccur = eventDidOccur
+        // Must exist before the surface: libghostty's renderer thread can ask
+        // for vsync ticks as soon as it starts.
+        self.vsyncDriver = LibghosttyVsyncDriver.isSupported
+            ? LibghosttyVsyncDriver(view: hostView)
+            : nil
 
         var config = configTemplate ?? ghostty_surface_config_new()
         config.platform_tag = GHOSTTY_PLATFORM_MACOS
@@ -257,6 +343,9 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
 
         self.surface = surface
         self.hostView = hostView
+        vsyncDriver?.attach {
+            ghostty_surface_vsync_tick(surface)
+        }
         metadata.currentWorkingDirectory = request.workingDirectory
         let initialViewportSize = hostView.normalizedBackingViewportSize
         var initialViewportContext = hostView.viewportDiagnosticsContextForSurface
@@ -275,12 +364,16 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
 
     func close() {
         guard let surface else { return }
+        vsyncDriver?.invalidate()
         ghostty_surface_request_close(surface)
         ghostty_surface_free(surface)
         self.surface = nil
     }
 
     deinit {
+        MainActorShim.assumeIsolated {
+            vsyncDriver?.invalidate()
+        }
         if let surface {
             ghostty_surface_free(surface)
         }
@@ -407,6 +500,32 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
         }
     }
 
+    func pasteText(_ text: String) {
+        guard let surface, !text.isEmpty else {
+            return
+        }
+
+        text.utf8CString.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else {
+                return
+            }
+            ghostty_surface_paste_text(surface, baseAddress, UInt(buffer.count - 1))
+        }
+    }
+
+    func trackUserPaste(start: () -> Bool, delivered: @escaping @MainActor () -> Void) {
+        userPasteTracker.begin(delivered: delivered)
+        let started = start()
+        userPasteTracker.finish(started: started)?()
+    }
+
+    /// The confirm callback takes over reporting the paste being started.
+    func holdUserPasteForConfirmation() -> LibghosttyHeldUserPaste? {
+        userPasteTracker.holdForConfirmation().map {
+            LibghosttyHeldUserPaste(delivered: $0, report: eventDidOccur)
+        }
+    }
+
     func setPreedit(_ text: String) {
         guard let surface else {
             return
@@ -501,6 +620,15 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
     }
 
     func readText(includeScrollback: Bool, lineLimit: Int?) -> String? {
+        readText(includeScrollback: includeScrollback, lineLimit: lineLimit, styled: false)
+    }
+
+    /// Like `readText`, but keeps colors and text attributes as SGR sequences.
+    func readStyledText(includeScrollback: Bool, lineLimit: Int?) -> String? {
+        readText(includeScrollback: includeScrollback, lineLimit: lineLimit, styled: true)
+    }
+
+    private func readText(includeScrollback: Bool, lineLimit: Int?, styled: Bool) -> String? {
         guard let surface else {
             return nil
         }
@@ -525,7 +653,10 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
             )
 
             var text = ghostty_text_s()
-            guard ghostty_surface_read_text(surface, selection, &text) else {
+            let didRead = styled
+                ? ghostty_surface_read_text_vt(surface, selection, &text)
+                : ghostty_surface_read_text(surface, selection, &text)
+            guard didRead else {
                 return nil
             }
             defer {
@@ -576,7 +707,7 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
         }
 
         if let lineLimit {
-            return TmuxCompatIPCHandler.tailTerminalLines(output, maxLines: lineLimit)
+            return PaneTextLines.tail(output, maxLines: lineLimit)
         }
         return output
     }
@@ -662,6 +793,10 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
 
     nonisolated func enqueue(payload: LibghosttySurfaceActionPayload) -> Bool {
         actionCoalescer.enqueue(payload)
+    }
+
+    func discardQueuedSearchEvents() {
+        actionCoalescer.discardSearchEvents()
     }
 
     @MainActor
@@ -765,13 +900,8 @@ final class LibghosttySurface: LibghosttySurfaceControlling, LibghosttySurfaceTe
             hasScrollback = total > len
         case .cellSize(let width, let height):
             hostView?.applyCellSizeUpdate(width: CGFloat(width), height: CGFloat(height))
-        case .openURL(let urlString):
-            if let url = URL(string: urlString), url.scheme != nil {
-                NSWorkspace.shared.open(url)
-            } else {
-                let expanded = NSString(string: urlString).standardizingPath
-                NSWorkspace.shared.open(URL(filePath: expanded))
-            }
+        case .openURL(let urlString, let kind):
+            eventDidOccur(.openURL(urlString, kind: kind))
         case .mouseShape(let shape):
             hostView?.setMouseCursorShape(shape)
         }

@@ -128,11 +128,7 @@ struct AgentToolLauncher {
             if environment["ZENTTY_CLAUDE_HOOKS_DISABLED"] == "1" {
                 return "ZENTTY_CLAUDE_HOOKS_DISABLED=1"
             }
-            let passthroughSubcommands: Set<String> = ["mcp", "config", "api-key"]
-            if let subcommand = arguments.first, passthroughSubcommands.contains(subcommand) {
-                return "claude passthrough subcommand: \(subcommand)"
-            }
-            return nil
+            return ClaudeLaunchPolicy.passthroughReason(in: arguments)
         case .copilot:
             if environment["ZENTTY_COPILOT_HOOKS_DISABLED"] == "1" {
                 return "ZENTTY_COPILOT_HOOKS_DISABLED=1"
@@ -224,6 +220,20 @@ struct AgentToolLauncher {
             // mode too, so bootstrapping gives pane status for one-shot runs.
             if let flag = arguments.first(where: { Self.devinEarlyExitFlags.contains(Self.optionName($0)) }) {
                 return "devin early-exit flag: \(flag)"
+            }
+            return nil
+        case .muse:
+            if environment["ZENTTY_MUSE_HOOKS_DISABLED"] == "1" {
+                return "ZENTTY_MUSE_HOOKS_DISABLED=1"
+            }
+            // Only the TUI, `resume` and `exec` run sessions (and fire hooks);
+            // every management subcommand passes straight through.
+            if let subcommand = arguments.first, !subcommand.hasPrefix("-"),
+               Self.musePassthroughSubcommands.contains(subcommand) {
+                return "muse passthrough subcommand: \(subcommand)"
+            }
+            if let flag = arguments.first(where: { Self.museEarlyExitFlags.contains(Self.optionName($0)) }) {
+                return "muse early-exit flag: \(flag)"
             }
             return nil
         case .smallHarness:
@@ -334,6 +344,16 @@ struct AgentToolLauncher {
         "--help", "-h", "--version", "-V",
     ]
 
+    static let musePassthroughSubcommands: Set<String> = [
+        "config", "export", "trace", "model-profile", "skills", "voice",
+        "plugins", "sandbox", "schema", "serve", "session-message", "mcp",
+        "auth", "login", "logout", "init", "help",
+    ]
+
+    static let museEarlyExitFlags: Set<String> = [
+        "--help", "-h", "--version", "-V",
+    ]
+
     static let smallHarnessPassthroughSubcommands: Set<String> = [
         "completions",
     ]
@@ -368,7 +388,13 @@ struct AgentToolLauncher {
 
         let cliDirectory = environment["ZENTTY_CLI_BIN"]
             .map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
-        let excludedDirectories = Set(wrapperDirectories + [cliDirectory].compactMap { $0 })
+        // Manifest wrappers re-export their own dir on every hop, so it is
+        // still present when a helper process stripped the markers above.
+        let manifestWrapperDirectory = environment["ZENTTY_AGENT_WRAPPER_DIR"]?.nonEmpty
+        let excludedDirectories = Set(
+            (wrapperDirectories + [cliDirectory, manifestWrapperDirectory].compactMap { $0 })
+                .map(Self.normalizedDirectory)
+        )
 
         if tool == .kimi {
             let pin = KimiVariant(rawPin: environment["ZENTTY_KIMI_VARIANT"])
@@ -419,7 +445,9 @@ struct AgentToolLauncher {
         var seen = Set<String>()
 
         for entry in environmentPathEntries(forKeys: ["PATH"]) {
-            guard !excludedDirectories.contains(entry) else {
+            let directory = Self.normalizedDirectory(entry)
+            guard !excludedDirectories.contains(directory),
+                  !Self.isBundledWrapperDirectory(directory) else {
                 continue
             }
             for wrappedToolName in wrappedToolNames {
@@ -437,6 +465,24 @@ struct AgentToolLauncher {
                 }
             }
         }
+    }
+
+    private static func normalizedDirectory(_ path: String) -> String {
+        URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+    }
+
+    /// Recognizes a bundled `Resources/bin/<tool>/` wrapper dir by its
+    /// `../shared/zentty-agent-wrapper` sibling, independent of the ZENTTY_*
+    /// markers. A helper process that inherits PATH but not those markers
+    /// would otherwise resolve the wrapper as the real binary and re-exec it
+    /// forever (#129). Also covers other Zentty installs on PATH.
+    private static func isBundledWrapperDirectory(_ directory: String) -> Bool {
+        let sharedWrapper = URL(fileURLWithPath: directory, isDirectory: true)
+            .deletingLastPathComponent()
+            .appendingPathComponent("shared", isDirectory: true)
+            .appendingPathComponent("zentty-agent-wrapper", isDirectory: false)
+            .path
+        return FileManager.default.isExecutableFile(atPath: sharedWrapper)
     }
 
     private func resolveMiseShimIfNeeded(_ executablePath: String) -> Result<String, LaunchFailureDiagnostic>? {
@@ -474,20 +520,18 @@ struct AgentToolLauncher {
     }
 
     private func runMiseWhich(binaryName: String) -> ProcessOutput {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["mise", "which", binaryName]
-        process.environment = environment
-        process.standardInput = Pipe()
-
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-
         do {
-            try process.run()
-            process.waitUntilExit()
+            let result = try SubprocessRunner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/env"),
+                arguments: ["mise", "which", binaryName],
+                environment: environment,
+                timeout: 10
+            )
+            return ProcessOutput(
+                exitCode: result.terminationStatus,
+                stdout: String(data: result.stdout, encoding: .utf8) ?? "",
+                stderr: String(data: result.stderr, encoding: .utf8) ?? ""
+            )
         } catch {
             return ProcessOutput(
                 exitCode: 127,
@@ -495,12 +539,6 @@ struct AgentToolLauncher {
                 stderr: "mise which \(binaryName) failed: \(error.localizedDescription)"
             )
         }
-
-        return ProcessOutput(
-            exitCode: process.terminationStatus,
-            stdout: String(data: stdout.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "",
-            stderr: String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        )
     }
 
     private func failLaunch(with diagnostic: LaunchFailureDiagnostic) -> Never {
@@ -568,6 +606,8 @@ struct AgentToolLauncher {
             return "Mistral Vibe"
         case .devin:
             return "Devin"
+        case .muse:
+            return "Muse Code"
         case .smallHarness:
             return "Small Harness"
         case .manifest(let id):
@@ -603,14 +643,20 @@ struct AgentToolLauncher {
             "ZENTTY_HERMES_HOOKS_DISABLED",
             "ZENTTY_VIBE_HOOKS_DISABLED",
             "ZENTTY_DEVIN_HOOKS_DISABLED",
+            "ZENTTY_MUSE_HOOKS_DISABLED",
             "ZENTTY_SMALL_HARNESS_HOOKS_DISABLED",
             "ZENTTY_CODEX_NOTIFY_DISABLED",
+            // Agent-teams panes: the Claude plan repeats the teams switch in
+            // its settings overlay so user settings cannot turn it off.
+            "ZENTTY_TMUX_SHIM",
+            "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
             "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
             "CODEX_HOME",
             "COPILOT_HOME",
             "HERMES_HOME",
             "KIMI_CODE_HOME",
             "KIMI_SHARE_DIR",
+            "TBH_MANAGED_HOOKS_PATH",
             "XDG_CONFIG_HOME",
             "XDG_STATE_HOME",
             "OPENCODE_CONFIG",
@@ -675,6 +721,14 @@ struct AgentToolLauncher {
             return EnvironmentPatch(set: [:], unset: ["CLAUDECODE"])
         case .smallHarness:
             return EnvironmentPatch(set: [:], unset: ["SMALL_HARNESS_MANAGED_HOOKS_FILE", "SMALL_HARNESS_MANAGED_HOOKS_JSON"])
+        case .muse:
+            // A bypassed launch inside a Zentty-launched muse would otherwise
+            // inherit the parent's managed-hooks overlay; a user-set path stays.
+            if let inherited = environment["TBH_MANAGED_HOOKS_PATH"]?.nonEmpty,
+               ZenttyRuntimePaths.isRuntimeOverlayPath(inherited) {
+                return EnvironmentPatch(set: [:], unset: ["TBH_MANAGED_HOOKS_PATH"])
+            }
+            return EnvironmentPatch()
         case .amp, .codex, .copilot, .cursor, .droid, .gemini, .kimi, .opencode, .pi, .omp, .grok, .agy, .hermes, .vibe, .devin, .manifest:
             return EnvironmentPatch()
         }
@@ -718,6 +772,10 @@ struct AgentToolLauncher {
             environmentPatch.set["VIBE_ENABLE_EXPERIMENTAL_HOOKS"] = "true"
         case .devin:
             environmentPatch.set["ZENTTY_DEVIN_PID"] = "\(getpid())"
+        case .muse:
+            // The `muse` launcher script execs its versioned binary in place,
+            // so this PID stays the agent process.
+            environmentPatch.set["ZENTTY_MUSE_PID"] = "\(getpid())"
         case .smallHarness:
             environmentPatch.set["ZENTTY_SMALL_HARNESS_PID"] = "\(getpid())"
         case .opencode, .pi, .omp, .manifest:
@@ -780,6 +838,7 @@ struct AgentToolLauncher {
             "ZENTTY_HERMES_PID",
             "ZENTTY_VIBE_PID",
             "ZENTTY_DEVIN_PID",
+            "ZENTTY_MUSE_PID",
             "ZENTTY_SMALL_HARNESS_PID",
         ]
         return Dictionary(uniqueKeysWithValues: keys.compactMap { key in

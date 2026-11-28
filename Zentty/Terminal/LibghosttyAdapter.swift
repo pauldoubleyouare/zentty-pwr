@@ -58,6 +58,13 @@ protocol LibghosttySurfaceControlling: AnyObject {
         modifiers: NSEvent.ModifierFlags
     ) -> Bool
     func sendText(_ text: String)
+    /// Pastes text as if it came from the clipboard. Unlike `sendText`, this applies paste
+    /// protection, so text from outside the terminal (such as a drop) can't run commands unasked.
+    func pasteText(_ text: String)
+    /// Runs `start`, which begins a user paste, and calls `delivered` once the text has reached
+    /// the terminal. A paste held for confirmation reports after the user allows it, and never if
+    /// they refuse. `start` returns whether a paste actually began.
+    func trackUserPaste(start: () -> Bool, delivered: @escaping @MainActor () -> Void)
     /// Hands the in-progress IME composition to the terminal so it renders inline at the caret.
     /// Passing an empty string clears it.
     func setPreedit(_ text: String)
@@ -67,18 +74,28 @@ protocol LibghosttySurfaceControlling: AnyObject {
     func cancelPromptInput()
     func submitReturn()
     func performBindingAction(_ action: String) -> Bool
+    func discardQueuedSearchEvents()
     func scroll(toOffset offset: Double)
     func hasSelection() -> Bool
     func close()
     func inheritedConfig(for context: ghostty_surface_context_e) -> ghostty_surface_config_s?
+    var needsConfirmQuit: Bool { get }
 }
 
 extension LibghosttySurfaceControlling {
+    var needsConfirmQuit: Bool { false }
     var mouseCaptured: Bool { false }
     var mouseScrollIsTerminalInput: Bool { mouseCaptured }
+    func pasteText(_ text: String) {}
+    func trackUserPaste(start: () -> Bool, delivered: @escaping @MainActor () -> Void) {
+        if start() {
+            delivered()
+        }
+    }
     func setPreedit(_ text: String) {}
     func imeRect() -> CGRect? { nil }
     func cancelPromptInput() {}
+    func discardQueuedSearchEvents() {}
     func translatedKeyEvent(for event: NSEvent) -> NSEvent { event }
     func setSmoothScrollingEnabled(_ enabled: Bool) {}
     func scroll(toOffset offset: Double) {
@@ -89,10 +106,11 @@ extension LibghosttySurfaceControlling {
 @MainActor
 protocol LibghosttySurfaceTextReading: AnyObject {
     func readText(includeScrollback: Bool, lineLimit: Int?) -> String?
+    func readStyledText(includeScrollback: Bool, lineLimit: Int?) -> String?
 }
 
 @MainActor
-final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, TerminalTextReading {
+final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, TerminalTextReading, TerminalPaneInputDriving {
     private let runtime: any LibghosttyRuntimeProviding
     private let paneID: PaneID
     private let diagnostics: TerminalDiagnostics
@@ -106,8 +124,10 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
     private var lastSurfaceActivity = TerminalSurfaceActivity(isVisible: false, isFocused: false)
     private var hasAppliedSurfaceActivity = false
     private var inheritedConfigTemplate: ghostty_surface_config_s?
+    private var hasRequestedClose = false
 
     var hasScrollback: Bool { surfaceController?.hasScrollback ?? false }
+    var needsConfirmQuit: Bool { surfaceController?.needsConfirmQuit ?? false }
     var cellWidth: CGFloat { surfaceController?.cellWidth ?? 0 }
     var cellHeight: CGFloat { surfaceController?.cellHeight ?? 0 }
     var metadataDidChange: ((TerminalMetadata) -> Void)?
@@ -136,6 +156,7 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
             return
         }
 
+        hasRequestedClose = false
         try ZenttyPerformanceSignposts.interval("LibghosttyAdapterStartSession") {
             let surfaceController = try runtime.makeSurface(
                 for: hostView,
@@ -146,7 +167,12 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
                     self?.metadataDidChange?(metadata)
                 },
                 eventDidOccur: { [weak self] event in
-                    self?.eventDidOccur?(event)
+                    guard let self else { return }
+                    // A close we asked for is not the shell exiting.
+                    if event == .surfaceClosed, self.hasRequestedClose {
+                        return
+                    }
+                    self.eventDidOccur?(event)
                 }
             )
 
@@ -161,6 +187,7 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
     }
 
     func close() {
+        hasRequestedClose = true
         surfaceController?.close()
         surfaceController = nil
     }
@@ -184,8 +211,33 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
         surfaceController?.submitReturn()
     }
 
+    var acceptsInput: Bool { surfaceController != nil }
+
+    func typeText(_ text: String) -> Bool {
+        surfaceController?.performBindingAction(TerminalPaneInputEncoding.ghosttyTextAction(text)) ?? false
+    }
+
+    func sendKeyStroke(_ stroke: PaneKeyStroke) -> Bool {
+        guard let surfaceController else { return false }
+        guard let event = TerminalPaneInputEncoding.keyEvent(for: stroke) else {
+            return typeText(stroke.legacyText)
+        }
+        return surfaceController.sendKey(event: event, action: .press, text: nil, composing: false)
+    }
+
+    var terminalGridSize: TerminalGridSize? {
+        (surfaceController as? LibghosttySurfaceGridReporting)?.terminalGridSize
+    }
+
     func readText(includeScrollback: Bool, lineLimit: Int?) -> String? {
         (surfaceController as? LibghosttySurfaceTextReading)?.readText(
+            includeScrollback: includeScrollback,
+            lineLimit: lineLimit
+        )
+    }
+
+    func readStyledText(includeScrollback: Bool, lineLimit: Int?) -> String? {
+        (surfaceController as? LibghosttySurfaceTextReading)?.readStyledText(
             includeScrollback: includeScrollback,
             lineLimit: lineLimit
         )
@@ -210,7 +262,7 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
             hasAppliedSurfaceActivity = true
 
             if isFirstApplication || previouslyAppliedActivity.isFocused != activity.isFocused {
-                surfaceController.setFocused(activity.isFocused)
+                surfaceController.setFocused(activity.isFocused && responderAllowsFocus)
             }
 
             if isFirstApplication || previouslyAppliedActivity.isVisible != activity.isVisible {
@@ -223,6 +275,16 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
                 surfaceController.refresh()
             }
         }
+    }
+
+    /// Model focus alone must not focus the surface while keys go elsewhere, such
+    /// as the search field. becomeFirstResponder reports the surface focused itself.
+    private var responderAllowsFocus: Bool {
+        guard let window = hostView.window else {
+            return true
+        }
+
+        return window.firstResponder === hostView
     }
 
     func showSearch() {
@@ -246,7 +308,10 @@ final class LibghosttyAdapter: TerminalAdapter, TerminalSearchControlling, Termi
     }
 
     func endSearch() {
+        // end_search queues its own .ended for a later drain. By then a new search
+        // may own this pane, and that .ended would clear it.
         _ = surfaceController?.performBindingAction("end_search")
+        surfaceController?.discardQueuedSearchEvents()
     }
 }
 
@@ -265,7 +330,7 @@ extension LibghosttyAdapter: TerminalSessionInheritanceConfiguring {
                 for: context.libghosttyValue
             )
         else {
-            inheritedConfigTemplate = nil
+            // The source pane may be gone by now; keep what it already gave us.
             return
         }
 

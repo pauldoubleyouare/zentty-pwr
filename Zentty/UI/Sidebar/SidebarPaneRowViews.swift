@@ -105,10 +105,10 @@ final class SidebarTaskProgressIndicatorView: NSView {
         (Arc.startAngle, Arc.endAngle, Arc.clockwise)
     }
 
-    /// "n/m tasks" plus a click hint when the pane carries an item list the
+    /// "n/m tasks" (or "42%") plus a click hint when the pane carries an item list the
     /// ring can reveal; counts-only progress stays a plain readout.
     static func tooltipText(for taskProgress: PaneAgentTaskProgress) -> String {
-        var text = "\(taskProgress.doneCount)/\(taskProgress.totalCount) tasks"
+        var text = taskProgress.readoutText
         if taskProgress.items.isEmpty == false {
             text += "\nClick for details"
         }
@@ -132,10 +132,10 @@ final class SidebarTaskProgressIndicatorView: NSView {
 
         isHidden = false
         progressColor = color
-        let progressText = "\(taskProgress.doneCount)/\(taskProgress.totalCount) tasks"
+        let progressText = taskProgress.readoutText
         tooltipText = Self.tooltipText(for: taskProgress)
         toolTip = tooltipText.isEmpty ? nil : tooltipText
-        setAccessibilityLabel("Task progress")
+        setAccessibilityLabel(taskProgress.unit == .percent ? "Progress" : "Task progress")
         setAccessibilityValue(progressText)
 
         trackLayer.strokeColor = color.withAlphaComponent(0.22).cgColor
@@ -271,7 +271,7 @@ final class SidebarTaskProgressRevealView: NSView {
             return
         }
 
-        let nextRevealText = "\(taskProgress.doneCount)/\(taskProgress.totalCount) tasks ・"
+        let nextRevealText = "\(taskProgress.readoutText) ・"
         let nextMeasuredExpandedWidth = Self.measuredWidth(for: nextRevealText, font: font) + Layout.leadingPadding
         let shouldSyncPresentation =
             isHidden
@@ -657,7 +657,10 @@ final class SidebarPanePrimaryRowView: NSView {
     private static let remoteIconSide: CGFloat = 13
     private static let remoteAccessibilityLabel = "Remote session"
 
+    private let floatIconView = NSImageView()
+    private var floatMode: WorklaneSidebarFloatMode?
     private let remoteIconView = NSImageView()
+    private var iconSymbolName = SidebarPanePrimaryRowView.remoteSymbolName
     private let textContainer = SidebarPrimaryTextContainerView()
     private let baseLabel = SidebarStaticLabel()
     private let shimmerLabel = SidebarShimmerTextView()
@@ -705,11 +708,19 @@ final class SidebarPanePrimaryRowView: NSView {
     }
 
     var remoteIconSymbolNameForTesting: String? {
-        remoteIconView.image == nil ? nil : Self.remoteSymbolName
+        remoteIconView.image == nil ? nil : iconSymbolName
     }
 
     var remoteIconTintColorForTesting: NSColor? {
         remoteIconView.contentTintColor
+    }
+
+    var floatIconSymbolNameForTesting: String? {
+        floatIconView.isHidden ? nil : floatMode?.symbolName
+    }
+
+    var floatIconAccessibilityLabelForTesting: String {
+        floatIconView.accessibilityLabel() ?? ""
     }
 
     override var intrinsicContentSize: NSSize {
@@ -740,17 +751,19 @@ final class SidebarPanePrimaryRowView: NSView {
         setContentCompressionResistancePriority(.required, for: .vertical)
 
         remoteIconView.translatesAutoresizingMaskIntoConstraints = false
-        remoteIconView.image = NSImage(
-            systemSymbolName: Self.remoteSymbolName,
-            accessibilityDescription: Self.remoteAccessibilityLabel
-        )?.withSymbolConfiguration(
-            .init(pointSize: Self.remoteSymbolPointSize, weight: .semibold, scale: .medium)
-        )
+        setIconSymbol(Self.remoteSymbolName, accessibilityDescription: Self.remoteAccessibilityLabel)
         remoteIconView.imageScaling = .scaleProportionallyDown
         remoteIconView.isHidden = true
         remoteIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
         remoteIconView.setContentHuggingPriority(.required, for: .horizontal)
         remoteIconView.setAccessibilityRole(.image)
+
+        floatIconView.translatesAutoresizingMaskIntoConstraints = false
+        floatIconView.imageScaling = .scaleProportionallyDown
+        floatIconView.isHidden = true
+        floatIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        floatIconView.setContentHuggingPriority(.required, for: .horizontal)
+        floatIconView.setAccessibilityRole(.image)
 
         textContainer.translatesAutoresizingMaskIntoConstraints = false
         textContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -780,6 +793,7 @@ final class SidebarPanePrimaryRowView: NSView {
         stack.alignment = .top
         stack.spacing = SidebarPaneRowPresentationMode.inlineSpacing
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(floatIconView)
         stack.addArrangedSubview(remoteIconView)
         stack.addArrangedSubview(textContainer)
         stack.addArrangedSubview(trailingLabelView)
@@ -791,6 +805,8 @@ final class SidebarPanePrimaryRowView: NSView {
         NSLayoutConstraint.activate([
             remoteIconView.widthAnchor.constraint(equalToConstant: Self.remoteIconSide),
             remoteIconView.heightAnchor.constraint(equalToConstant: Self.remoteIconSide),
+            floatIconView.widthAnchor.constraint(equalToConstant: Self.remoteIconSide),
+            floatIconView.heightAnchor.constraint(equalToConstant: Self.remoteIconSide),
             baseLabel.topAnchor.constraint(equalTo: textContainer.topAnchor),
             baseLabel.leadingAnchor.constraint(equalTo: textContainer.leadingAnchor),
             baseLabel.trailingAnchor.constraint(equalTo: textContainer.trailingAnchor),
@@ -835,11 +851,37 @@ final class SidebarPanePrimaryRowView: NSView {
     }
 
     func configureRemoteIndicator(isRemote: Bool, label: String?) {
+        setIconSymbol(Self.remoteSymbolName, accessibilityDescription: Self.remoteAccessibilityLabel)
         remoteIconView.isHidden = isRemote == false
 
         let accessibilityText = Self.remoteAccessibilityText(label: label)
         remoteIconView.toolTip = isRemote ? accessibilityText : nil
         remoteIconView.setAccessibilityLabel(isRemote ? accessibilityText : "")
+    }
+
+    /// Marks a floated pane with its mode glyph (float, PiP or minimized);
+    /// nil hides it. Sits before the remote indicator, which a float keeps.
+    func configureFloatIndicator(_ mode: WorklaneSidebarFloatMode?) {
+        floatIconView.isHidden = mode == nil
+        guard mode != floatMode else { return }
+        floatMode = mode
+        floatIconView.image = mode.flatMap { mode in
+            NSImage(systemSymbolName: mode.symbolName, accessibilityDescription: mode.accessibilityLabel)?
+                .withSymbolConfiguration(.init(pointSize: Self.remoteSymbolPointSize, weight: .semibold, scale: .medium))
+        }
+        floatIconView.toolTip = mode?.accessibilityLabel
+        floatIconView.setAccessibilityLabel(mode?.accessibilityLabel ?? "")
+    }
+
+    private func setIconSymbol(_ name: String, accessibilityDescription: String) {
+        guard iconSymbolName != name || remoteIconView.image == nil else { return }
+        iconSymbolName = name
+        remoteIconView.image = NSImage(
+            systemSymbolName: name,
+            accessibilityDescription: accessibilityDescription
+        )?.withSymbolConfiguration(
+            .init(pointSize: Self.remoteSymbolPointSize, weight: .semibold, scale: .medium)
+        )
     }
 
     func applyColors(
@@ -854,6 +896,7 @@ final class SidebarPanePrimaryRowView: NSView {
         self.trailingColor = trailingColor
         trailingLabelView.textColor = trailingColor
         remoteIconView.contentTintColor = trailingColor
+        floatIconView.contentTintColor = trailingColor
         // The pane row primary stays single-line with tail truncation (see
         // `applyPresentationMode`) so the shimmer overlay always has a line
         // to clip against — hiding it on wrap would kill the shimmer on

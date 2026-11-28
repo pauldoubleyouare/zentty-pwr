@@ -117,7 +117,7 @@ final class AgentSubagentRegistryStore {
         let stateURL: URL
         if let appSupportDirectory = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             stateURL = appSupportDirectory
-                .appendingPathComponent("Zentty", isDirectory: true)
+                .appendingPathComponent(ZenttyBuildFlavor.current.libraryFolderName, isDirectory: true)
                 .appendingPathComponent("agent-subagent-sessions.json", isDirectory: false)
         } else {
             stateURL = fileManager.temporaryDirectory.appendingPathComponent("zentty-agent-subagent-sessions.json")
@@ -158,7 +158,7 @@ final class AgentSubagentRegistryStore {
             let existing = entry.subagentsByID[subagent.id]
             entry.forgetPruned(subagent.id)
             entry.subagentsByID[subagent.id] = SubagentRecord(
-                entry: Self.merged(existing?.entry, with: subagent),
+                entry: merged(existing?.entry, with: subagent),
                 startedAt: existing?.startedAt ?? now().timeIntervalSince1970
             )
             entry.updatedAt = now().timeIntervalSince1970
@@ -180,11 +180,34 @@ final class AgentSubagentRegistryStore {
     /// not misattributed, and must not take a live sibling with it.
     @discardableResult
     func stop(key: Key, subagentID: String?, retireOldestWhenUnknown: Bool = false) throws -> PaneAgentSubagentSummary {
+        try stop(key: key, subagentID: subagentID, retireOldestWhenUnknown: retireOldestWhenUnknown, requiresTrackedID: false) ?? .empty
+    }
+
+    /// Internal Claude forks emit a stop without a start. Distinguish them
+    /// from registered workers atomically, including workers retired by the
+    /// quiet-transcript heuristic while a long tool was still finishing.
+    /// Recovery uses the existing bounded history of 32 pruned ids: older
+    /// forgotten workers wait for real parent activity to signal a resume.
+    /// Anonymous stops can only retire a currently registered worker.
+    func stopIfTracked(key: Key, subagentID: String?) throws -> PaneAgentSubagentSummary? {
+        try stop(key: key, subagentID: subagentID, retireOldestWhenUnknown: false, requiresTrackedID: true)
+    }
+
+    private func stop(
+        key: Key,
+        subagentID: String?,
+        retireOldestWhenUnknown: Bool,
+        requiresTrackedID: Bool
+    ) throws -> PaneAgentSubagentSummary? {
         try withLockedState { state in
             var entry = state.panes[key.rawValue] ?? PaneEntry()
+            let subagentID = normalizedOptional(subagentID)
+            if requiresTrackedID, let subagentID,
+               entry.subagentsByID[subagentID] == nil, !entry.wasPruned(subagentID) {
+                return nil
+            }
             prune(&entry, key: key)
             var removedID: String?
-            let subagentID = normalizedOptional(subagentID)
             if let subagentID, entry.subagentsByID.removeValue(forKey: subagentID) != nil {
                 removedID = subagentID
             } else if subagentID == nil || (retireOldestWhenUnknown && !entry.wasPruned(subagentID)),
@@ -193,6 +216,15 @@ final class AgentSubagentRegistryStore {
                 // longest-running subagent.
                 entry.subagentsByID.removeValue(forKey: oldest.key)
                 removedID = oldest.key
+            }
+            if requiresTrackedID, subagentID == nil, removedID == nil {
+                state.panes[key.rawValue] = entry
+                return nil
+            }
+            if requiresTrackedID, let subagentID {
+                // A remembered worker can wake its parent once; a repeated
+                // stop after the parent finishes must not wake it again.
+                entry.forgetPruned(subagentID)
             }
             entry.updatedAt = now().timeIntervalSince1970
             state.panes[key.rawValue] = entry
@@ -236,7 +268,7 @@ final class AgentSubagentRegistryStore {
             for (id, record) in entry.subagentsByID where record.entry.model == nil {
                 guard let resolved = resolver(record.entry), resolved.model != nil else { continue }
                 entry.subagentsByID[id] = SubagentRecord(
-                    entry: Self.merged(record.entry, with: resolved),
+                    entry: merged(record.entry, with: resolved),
                     startedAt: record.startedAt
                 )
                 changed = true
@@ -357,16 +389,27 @@ final class AgentSubagentRegistryStore {
         var panes: [String: PaneEntry] = [:]
     }
 
-    private static func merged(_ existing: PaneAgentSubagentEntry?, with update: PaneAgentSubagentEntry) -> PaneAgentSubagentEntry {
+    private func merged(_ existing: PaneAgentSubagentEntry?, with update: PaneAgentSubagentEntry) -> PaneAgentSubagentEntry {
         PaneAgentSubagentEntry(
             id: update.id,
             agentType: update.agentType ?? existing?.agentType,
             model: update.model ?? existing?.model,
             nickname: update.nickname ?? existing?.nickname,
-            // The path recorded at start is the one the hook spelled out; a
-            // later hook may only carry a derived guess, so the first wins.
-            transcriptPath: existing?.transcriptPath ?? update.transcriptPath
+            transcriptPath: mergedTranscriptPath(existing: existing?.transcriptPath, update: update.transcriptPath),
+            workflowPhase: update.workflowPhase ?? existing?.workflowPhase
         )
+    }
+
+    /// The path recorded first wins, unless nothing is on disk there and the
+    /// update points at a file that exists. `SubagentStart` fires before a
+    /// Claude agent's files are written, so a workflow agent is recorded under
+    /// a guessed path until its first hook can see the real one.
+    private func mergedTranscriptPath(existing: String?, update: String?) -> String? {
+        guard let existing else { return update }
+        guard let update, update != existing,
+              transcriptModificationDate(existing) == nil,
+              transcriptModificationDate(update) != nil else { return existing }
+        return update
     }
 
     private func withLockedState<T>(_ body: (inout StoreFile) throws -> T) throws -> T {

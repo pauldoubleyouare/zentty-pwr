@@ -18,17 +18,52 @@ _zentty_print_tty() {
     { printf '%s' "$sequence" > "$tty_path"; } 2>/dev/null || true
 }
 
+# A pane restored after relaunch carries its previous output in a file Zentty
+# wrote on quit. Print it once, before the first prompt, and drop the variable
+# so nothing started from this shell sees it. The file is only ever printed.
+# bash runs this from PROMPT_COMMAND, after ~/.bashrc, so whatever .bashrc
+# starts still inherits the variable. Zentty never rewrites the file it names
+# and deletes it once the pane saves newer output, so such a copy can only
+# show the same old output, and only until then.
+_zentty_print_restored_scrollback() {
+    local file="${ZENTTY_RESTORED_SCROLLBACK_FILE:-}"
+    unset ZENTTY_RESTORED_SCROLLBACK_FILE
+    [[ -n "$file" && -f "$file" && -r "$file" ]] || return 0
+    command cat -- "$file" 2>/dev/null
+    return 0
+}
+_zentty_print_restored_scrollback
+unset -f _zentty_print_restored_scrollback
+
+# `mise run` / `mise x` build their child PATH as [entries before mise's first
+# shims dir] + [tool dirs] + [the rest], so a project's tool dir lands ahead of
+# the wrappers and the agent starts unwrapped (#142). Marking that boundary
+# right after the wrappers keeps them first. The system shims dir only serves
+# as the marker while it does not exist, so command lookup is unchanged.
+# A user shims dir already on PATH is a boundary of its own.
+_zentty_path_needs_mise_shims_boundary() {
+    local user_shims="${MISE_SHIMS_DIR:-${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims}"
+    local entry has_mise=0
+    for entry in "$@"; do
+        [[ "$entry" == "$user_shims" ]] && return 1
+        [[ -x "$entry/mise" ]] && has_mise=1
+    done
+    (( has_mise ))
+}
+
 _zentty_ensure_wrapper_path() {
     local wrapper_dirs="${ZENTTY_ALL_WRAPPER_BIN_DIRS:-${ZENTTY_WRAPPER_BIN_DIRS:-${ZENTTY_WRAPPER_BIN_DIR:-}}}"
     local tmux_shim_dir="${ZENTTY_TMUX_SHIM_DIR:-}"
     local tmux_shim_enabled=0
-    if [[ "${CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS:-}" == "1" && -n "$tmux_shim_dir" && -x "$tmux_shim_dir/tmux" ]]; then
+    if [[ ( "${CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS:-}" == "1" || "${ZENTTY_TMUX_SHIM:-}" == "1" ) && -n "$tmux_shim_dir" && -x "$tmux_shim_dir/tmux" ]]; then
         tmux_shim_enabled=1
     fi
     [[ -n "$wrapper_dirs" || -n "$tmux_shim_dir" ]] || return 0
 
-    local -a wrappers entries cleaned_path next_path wrapper_bins real_bins
+    local -a wrappers entries cleaned_path enabled_wrappers next_path wrapper_bins real_bins
     local wrapper entry tool_name binary_name
+    local mise_marker="${MISE_SYSTEM_DATA_DIR:-/usr/local/share/mise}/shims"
+    [[ ! -e "$mise_marker" ]] || mise_marker=""
     wrappers=()
     if [[ -n "$wrapper_dirs" ]]; then
         IFS=: read -r -a wrappers <<< "$wrapper_dirs"
@@ -43,13 +78,11 @@ _zentty_ensure_wrapper_path() {
             fi
         done
         [[ -n "$tmux_shim_dir" && "$entry" == "$tmux_shim_dir" ]] && continue
+        [[ -n "$mise_marker" && "$entry" == "$mise_marker" ]] && continue
         cleaned_path+=("$entry")
     done
 
-    next_path=()
-    if (( tmux_shim_enabled )); then
-        next_path+=("$tmux_shim_dir")
-    fi
+    enabled_wrappers=()
     for wrapper in "${wrappers[@]}"; do
         [[ -n "$wrapper" ]] || continue
         tool_name="${wrapper##*/}"
@@ -67,26 +100,35 @@ _zentty_ensure_wrapper_path() {
         for entry in "${cleaned_path[@]}"; do
             for binary_name in "${real_bins[@]}"; do
                 if [[ -x "${entry}/${binary_name}" ]]; then
-                    next_path+=("$wrapper")
+                    enabled_wrappers+=("$wrapper")
                     break 2
                 fi
             done
         done
     done
+
+    next_path=()
+    if (( tmux_shim_enabled )); then
+        next_path+=("$tmux_shim_dir")
+    fi
+    if (( ${#enabled_wrappers[@]} > 0 )); then
+        next_path+=("${enabled_wrappers[@]}")
+        if [[ -n "$mise_marker" ]] && (( ${#cleaned_path[@]} > 0 )) \
+            && _zentty_path_needs_mise_shims_boundary "${cleaned_path[@]}"; then
+            next_path+=("$mise_marker")
+        fi
+    fi
     next_path+=("${cleaned_path[@]}")
 
     PATH="$(
         local IFS=:
         printf '%s' "${next_path[*]}"
     )"
-    local active_wrapper_count=$(( ${#next_path[@]} - ${#cleaned_path[@]} - tmux_shim_enabled ))
-    if (( active_wrapper_count > 0 )); then
-        local active_wrapper_start=$tmux_shim_enabled
-        local -a active_wrappers=("${next_path[@]:${active_wrapper_start}:${active_wrapper_count}}")
-        ZENTTY_WRAPPER_BIN_DIR="${active_wrappers[0]}"
+    if (( ${#enabled_wrappers[@]} > 0 )); then
+        ZENTTY_WRAPPER_BIN_DIR="${enabled_wrappers[0]}"
         ZENTTY_WRAPPER_BIN_DIRS="$(
             local IFS=:
-            printf '%s' "${active_wrappers[*]}"
+            printf '%s' "${enabled_wrappers[*]}"
         )"
         export ZENTTY_WRAPPER_BIN_DIR ZENTTY_WRAPPER_BIN_DIRS
     else
@@ -223,8 +265,16 @@ _zentty_local_git_branch() {
     command git branch --show-current 2>/dev/null || true
 }
 
+# Directory names and command lines are untrusted text: a raw ESC or BEL in
+# one would end the OSC 2 early and start a sequence of its own, such as an
+# OSC 52 clipboard write. Strip control bytes before framing; _zentty_print_tty
+# uses printf '%s', so backslashes in the text stay literal.
+_zentty_set_title() {
+    _zentty_print_tty $'\e]2;'"${1//[[:cntrl:]]/}"$'\a'
+}
+
 _zentty_reset_title_to_cwd() {
-    _zentty_print_tty $'\e]2;'"${PWD/#$HOME/\~}"$'\a'
+    _zentty_set_title "${PWD/#$HOME/\~}"
 }
 
 _zentty_emit_pane_context() {
@@ -256,7 +306,41 @@ _zentty_report_directory_change() {
     _zentty_reset_title_to_cwd
 }
 
-_zentty_bash_original_prompt_command="${ZENTTY_BASH_ORIGINAL_PROMPT_COMMAND:-}"
+# PROMPT_COMMAND sources this file at the first prompt, after ~/.bash_profile and
+# ~/.bashrc ran, so it also carries the hooks those added around our entry (mise,
+# zoxide, direnv, ...). The prompt hook takes over PROMPT_COMMAND and runs them
+# instead (#162). Our own entry becomes a no-op so the separators around it stay
+# valid; the commands inherited from before Zentty set PROMPT_COMMAND run first,
+# unless the rc files already kept them. The current string still runs the rc
+# hooks for this first prompt, so the load-time prompt hook only runs the
+# inherited commands.
+_zentty_bash_collect_prompt_commands() {
+    local own_entry=". \"${BASH_SOURCE[0]}\""
+    local inherited="${ZENTTY_BASH_ORIGINAL_PROMPT_COMMAND:-}"
+    local current="" entry
+    if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+        for entry in ${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"}; do
+            entry=${entry//"$own_entry"/:}
+            [[ -z "$entry" || "$entry" == ":" ]] && continue
+            current="${current:+$current$'\n'}$entry"
+        done
+    else
+        current=${PROMPT_COMMAND:-}
+        current=${current//"$own_entry"/:}
+        [[ "$current" == ":" ]] && current=""
+    fi
+    inherited=${inherited//"$own_entry"/:}
+    [[ "$inherited" == ":" ]] && inherited=""
+    if [[ -n "$inherited" && "$current" != *"$inherited"* ]]; then
+        current="$inherited${current:+$'\n'$current}"
+        _zentty_bash_first_prompt_command="$inherited"
+    fi
+    _zentty_bash_original_prompt_command="$current"
+}
+_zentty_bash_original_prompt_command=""
+_zentty_bash_first_prompt_command=""
+_zentty_bash_collect_prompt_commands
+unset -f _zentty_bash_collect_prompt_commands
 _zentty_bash_in_prompt=0
 
 _zentty_reset_keyboard_protocol() {
@@ -288,7 +372,9 @@ _zentty_bind_leaked_key_events() {
     done
 }
 
+# Runs the user's prompt commands, or $1 instead when given.
 _zentty_bash_prompt_hook() {
+    local user_prompt_command="${1-$_zentty_bash_original_prompt_command}"
     _zentty_bash_in_prompt=1
     _zentty_ensure_wrapper_path
     _zentty_apply_initial_working_directory
@@ -296,8 +382,8 @@ _zentty_bash_prompt_hook() {
     _zentty_report_pane_root_pid
     _zentty_report_shell_activity prompt
     _zentty_emit_pane_context
-    if [[ -n "$_zentty_bash_original_prompt_command" ]]; then
-        eval "$_zentty_bash_original_prompt_command"
+    if [[ -n "$user_prompt_command" ]]; then
+        eval "$user_prompt_command"
         _zentty_ensure_wrapper_path
     fi
     _zentty_reset_title_to_cwd
@@ -319,7 +405,7 @@ _zentty_bash_preexec_hook() {
         _zentty_report_shell_activity running --command "$full_command"
     fi
     # Set terminal title to the running command (first line only)
-    _zentty_print_tty $'\e]2;'"${full_command%%$'\n'*}"$'\a'
+    _zentty_set_title "${full_command%%$'\n'*}"
 }
 
 cd() {
@@ -519,9 +605,16 @@ if _zentty_ssh_has_feature ssh-env || _zentty_ssh_has_feature ssh-terminfo; then
     }
 fi
 
-PROMPT_COMMAND="_zentty_bash_prompt_hook"
+# Assigning a scalar to an array PROMPT_COMMAND (bash 5.1+) only replaces its
+# first element, and the rest are already in the prompt hook.
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=("_zentty_bash_prompt_hook")
+else
+    PROMPT_COMMAND="_zentty_bash_prompt_hook"
+fi
 _zentty_ensure_wrapper_path
 _zentty_bind_leaked_key_events
-_zentty_bash_prompt_hook
+_zentty_bash_prompt_hook "$_zentty_bash_first_prompt_command"
+unset _zentty_bash_first_prompt_command
 # DEBUG last: bootstrap helpers above must not emit spurious command-running signals.
 trap '_zentty_bash_preexec_hook' DEBUG

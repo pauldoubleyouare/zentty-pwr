@@ -421,7 +421,7 @@ private final class LibghosttyScrollView: NSScrollView {
 }
 
 @MainActor
-final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControlling, TerminalFocusReporting, TerminalFocusTargetProviding, TerminalOverlayHosting, TerminalScrollRouting, TerminalSmoothScrollConfiguring, TerminalMouseInteractionSuppressionControlling, TerminalContextMenuConfiguring, TerminalRemoteImagePasteConfiguring, TerminalViewportDiagnosticsContextConfiguring, LibghosttyScrollbarHandling {
+final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControlling, TerminalFocusReporting, TerminalFocusTargetProviding, TerminalOverlayHosting, TerminalScrollRouting, TerminalSmoothScrollConfiguring, TerminalMouseInteractionSuppressionControlling, TerminalCursorExclusionControlling, TerminalTopFadeConfiguring, TerminalContextMenuConfiguring, TerminalRemoteImagePasteConfiguring, TerminalViewportDiagnosticsContextConfiguring, LibghosttyScrollbarHandling {
     private struct ScrollHostSyncMetrics {
         let geometryApplied: Bool
         let documentHeightChanged: Bool
@@ -450,6 +450,15 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
     private let scrollFrameSampler: any TerminalScrollFrameSampling
     private let scrollView: LibghosttyScrollView
     private let overlayHostView = LibghosttyOverlayHostView()
+    /// Fades the terminal (not the overlay host with the search HUD and
+    /// frame meter) out under the top border.
+    private var topFadeMaskLayer: CAGradientLayer?
+    var topFadeHeight: CGFloat = 0 {
+        didSet {
+            guard oldValue != topFadeHeight else { return }
+            updateTopFadeMask()
+        }
+    }
     private let frameMeterSampler: any TerminalScrollFrameSampling
     private let currentSystemCursorProvider: () -> NSCursor?
     private let frameMeterHUDView = TerminalFrameMeterHUDView(frame: NSRect(x: 0, y: 0, width: 128, height: 48))
@@ -458,6 +467,9 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
     private var terminalCursor: NSCursor = .iBeam
     private var retainedProgrammaticViewportCursor: NSCursor?
     private var terminalCursorSuppressionRects: [CGRect] = []
+    /// Cursor-only cut-outs (another view's cursor rects, e.g. float resize
+    /// zones): the pointer is still tracked there.
+    private var terminalCursorExclusionRects: [CGRect] = []
     private var isTerminalScrollCursorActive = false
     private var isPointerInsideTerminal = false
     private var isLiveScrolling = false
@@ -550,7 +562,9 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
 
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = false
+        // Hidden while everything fits: AppKit would otherwise flash a
+        // full-height knob, with nothing to scroll, when a float lifts.
+        scrollView.autohidesScrollers = true
         scrollView.usesPredominantAxisScrolling = true
         scrollView.scrollerStyle = .overlay
         scrollView.drawsBackground = false
@@ -663,6 +677,8 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         startFrameMeterSamplingIfNeeded()
+        // A new ancestor chain can change how the scroll layer is flipped.
+        updateTopFadeMask()
     }
 
     override func layout() {
@@ -670,6 +686,7 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
             super.layout()
             scrollView.frame = bounds
             overlayHostView.frame = bounds
+            updateTopFadeMask()
             layoutFrameMeterHUD()
             surfaceView.frame.size = scrollView.bounds.size
             documentView.frame.size.width = scrollView.bounds.width
@@ -709,8 +726,64 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
         surfaceView.menu(for: event)
     }
 
+    var topFadeMaskLayerForTesting: CAGradientLayer? {
+        topFadeMaskLayer
+    }
+
+    var scrollViewLayerForTesting: CALayer? {
+        scrollView.layer
+    }
+
+    var verticalScrollerForTesting: NSScroller? {
+        scrollView.verticalScroller
+    }
+
+    var overlayHostLayerForTesting: CALayer? {
+        overlayHostView.layer
+    }
+
+    /// Opaque below the fade, clear at the very top edge. AppKit renders the
+    /// scroll view's layer flipped (y = 0 at the top) even though the view
+    /// itself is unflipped, so the gradient direction follows
+    /// `contentsAreFlipped()` rather than `isFlipped`.
+    private func updateTopFadeMask() {
+        guard topFadeHeight > 0 else {
+            if topFadeMaskLayer != nil {
+                scrollView.layer?.mask = nil
+                topFadeMaskLayer = nil
+            }
+            return
+        }
+        scrollView.wantsLayer = true
+        guard let scrollLayer = scrollView.layer else { return }
+        let mask: CAGradientLayer
+        if let existing = topFadeMaskLayer {
+            mask = existing
+        } else {
+            mask = CAGradientLayer()
+            mask.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
+            topFadeMaskLayer = mask
+        }
+        let height = max(1, scrollLayer.bounds.height)
+        let fadeStart = max(0, min(1, (height - topFadeHeight) / height))
+        let topIsMinY = scrollLayer.contentsAreFlipped()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.startPoint = CGPoint(x: 0.5, y: topIsMinY ? 1 : 0)
+        mask.endPoint = CGPoint(x: 0.5, y: topIsMinY ? 0 : 1)
+        mask.frame = scrollLayer.bounds
+        mask.locations = [0, NSNumber(value: Double(fadeStart)), 1]
+        if scrollLayer.mask !== mask {
+            scrollLayer.mask = mask
+        }
+        CATransaction.commit()
+    }
+
     func setViewportSyncSuspended(_ suspended: Bool) {
         recordViewportDiagnostics(.scrollHostSyncSuspended, suspended: suspended)
+        // A scaled or moving terminal never shows a scroller. Alpha, not
+        // `isHidden`: the scroll view's tile undoes that.
+        scrollView.verticalScroller?.alphaValue = suspended ? 0 : 1
         if suspended {
             surfaceView.setViewportSyncSuspended(true)
         } else {
@@ -733,6 +806,12 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
         }
         let surfaceRects = rects.map { surfaceView.convert($0, from: self) }
         surfaceView.setMouseInteractionSuppressionRects(surfaceRects)
+    }
+
+    func setCursorExclusionRects(_ rects: [CGRect]) {
+        guard terminalCursorExclusionRects != rects else { return }
+        terminalCursorExclusionRects = rects
+        window?.invalidateCursorRects(for: self)
     }
 
     override func resetCursorRects() {
@@ -831,7 +910,7 @@ final class LibghosttySurfaceScrollHostView: NSView, TerminalViewportSyncControl
     }
 
     private var terminalCursorRects: [CGRect] {
-        terminalCursorSuppressionRects.reduce(into: [bounds]) { rects, suppressionRect in
+        (terminalCursorSuppressionRects + terminalCursorExclusionRects).reduce(into: [bounds]) { rects, suppressionRect in
             rects = rects.flatMap { Self.subtract(suppressionRect, from: $0) }
         }
     }
@@ -1852,6 +1931,10 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
     private var mouseInteractionSuppressionRects: [CGRect] = []
     private var activeSecondaryMouseRouting: SecondaryMouseRouting?
     private var forwardsActiveSecondaryMouseDrag = false
+    /// Buttons sent to Ghostty as pressed and not yet released, by raw value.
+    /// Ghostty keeps a button pressed until it gets the release, so every press
+    /// here owes exactly one release, wherever the pointer ends up.
+    private var forwardedPressedMouseButtons: Set<ghostty_input_mouse_button_e.RawValue> = []
     fileprivate private(set) var isSelectionDragActive = false
     fileprivate private(set) var lastMouseLocationInView: CGPoint?
     private var lastMouseModifiers: NSEvent.ModifierFlags = []
@@ -2073,11 +2156,7 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
         onSelectionDragStateDidChange?(true)
         window?.makeFirstResponder(self)
         forwardMousePosition(event)
-        _ = surfaceController?.sendMouseButton(
-            state: GHOSTTY_MOUSE_PRESS,
-            button: GHOSTTY_MOUSE_LEFT,
-            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        )
+        pressForwardedMouseButton(GHOSTTY_MOUSE_LEFT, event: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -2090,15 +2169,7 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
     override func mouseUp(with event: NSEvent) {
         isSelectionDragActive = false
         onSelectionDragStateDidChange?(false)
-        guard !isPointInsideSuppressedMouseRegion(convert(event.locationInWindow, from: nil)) else {
-            return
-        }
-        forwardMousePosition(event)
-        _ = surfaceController?.sendMouseButton(
-            state: GHOSTTY_MOUSE_RELEASE,
-            button: GHOSTTY_MOUSE_LEFT,
-            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        )
+        releaseForwardedMouseButton(GHOSTTY_MOUSE_LEFT, event: event)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -2137,11 +2208,7 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
         // any subsequent typing) lands in the pane the user actually clicked.
         window?.makeFirstResponder(self)
         forwardMousePosition(event)
-        _ = surfaceController?.sendMouseButton(
-            state: GHOSTTY_MOUSE_PRESS,
-            button: button,
-            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        )
+        pressForwardedMouseButton(button, event: event)
     }
 
     override func otherMouseDragged(with event: NSEvent) {
@@ -2156,15 +2223,7 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
             super.otherMouseUp(with: event)
             return
         }
-        guard !isPointInsideSuppressedMouseRegion(convert(event.locationInWindow, from: nil)) else {
-            return
-        }
-        forwardMousePosition(event)
-        _ = surfaceController?.sendMouseButton(
-            state: GHOSTTY_MOUSE_RELEASE,
-            button: button,
-            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        )
+        releaseForwardedMouseButton(button, event: event)
     }
 
     /// Maps an AppKit `otherMouse*` button number to the libghostty mouse button enum.
@@ -2235,6 +2294,30 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
             momentum: event.momentumPhase
         )
         return true
+    }
+
+    /// macOS 26 binds Control+Return to a system "Show contextual menu" key equivalent.
+    /// AppKit offers it here before `keyDown`; left unclaimed, it pops this view's
+    /// context menu and the terminal never sees Ctrl+Enter. Claim it for the terminal
+    /// (Ghostty does the same) so TUIs that bind Ctrl+Enter keep working.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              Self.isControlReturnKeyEquivalent(event),
+              window?.firstResponder === self
+        else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        keyDown(with: event)
+        return true
+    }
+
+    private static func isControlReturnKeyEquivalent(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.control), !flags.contains(.command) else {
+            return false
+        }
+        return event.keyCode == 36 || event.keyCode == 76
     }
 
     override func keyDown(with event: NSEvent) {
@@ -2358,6 +2441,44 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
         mouseInteractionSuppressionRects.contains { $0.contains(point) }
     }
 
+    @discardableResult
+    private func pressForwardedMouseButton(
+        _ button: ghostty_input_mouse_button_e,
+        event: NSEvent
+    ) -> Bool {
+        guard let surfaceController else { return false }
+        forwardedPressedMouseButtons.insert(button.rawValue)
+        return surfaceController.sendMouseButton(
+            state: GHOSTTY_MOUSE_PRESS,
+            button: button,
+            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        )
+    }
+
+    /// Sends the release owed for a forwarded press and returns whether Ghostty
+    /// consumed it. A button with no recorded press sends nothing. The position
+    /// is skipped over suppressed regions so it never reaches the terminal
+    /// through an occluding control, but the release itself always goes out.
+    @discardableResult
+    private func releaseForwardedMouseButton(
+        _ button: ghostty_input_mouse_button_e,
+        event: NSEvent,
+        forwardsPosition: Bool = true
+    ) -> Bool {
+        guard forwardedPressedMouseButtons.remove(button.rawValue) != nil else {
+            return false
+        }
+        if forwardsPosition,
+           !isPointInsideSuppressedMouseRegion(convert(event.locationInWindow, from: nil)) {
+            forwardMousePosition(event)
+        }
+        return surfaceController?.sendMouseButton(
+            state: GHOSTTY_MOUSE_RELEASE,
+            button: button,
+            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        ) ?? false
+    }
+
     fileprivate func handleSecondaryMouseDownForContextMenuRouting(_ event: NSEvent) -> Bool {
         activeSecondaryMouseRouting = nil
         forwardsActiveSecondaryMouseDrag = false
@@ -2369,11 +2490,7 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
         let routing = secondaryMouseRouting(for: event)
         activeSecondaryMouseRouting = routing
 
-        let consumed = surfaceController?.sendMouseButton(
-            state: GHOSTTY_MOUSE_PRESS,
-            button: routing.button,
-            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        ) ?? false
+        let consumed = pressForwardedMouseButton(routing.button, event: event)
 
         if consumed, routing.behavesLikePrimarySelection {
             forwardsActiveSecondaryMouseDrag = true
@@ -2394,16 +2511,9 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
             onSelectionDragStateDidChange?(false)
         }
 
-        guard !isPointInsideSuppressedMouseRegion(convert(event.locationInWindow, from: nil)) else {
-            return true
-        }
-        forwardMousePosition(event)
-
-        return surfaceController?.sendMouseButton(
-            state: GHOSTTY_MOUSE_RELEASE,
-            button: routing.button,
-            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        ) ?? false
+        let isSuppressed = isPointInsideSuppressedMouseRegion(convert(event.locationInWindow, from: nil))
+        let consumed = releaseForwardedMouseButton(routing.button, event: event)
+        return consumed || isSuppressed
     }
 
     private func secondaryMouseRouting(for event: NSEvent) -> SecondaryMouseRouting {
@@ -2507,7 +2617,11 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
             return
         }
 
-        _ = surfaceController?.performBindingAction(TerminalBindingAction.pasteFromClipboard)
+        guard let surfaceController else { return }
+        surfaceController.trackUserPaste(
+            start: { surfaceController.performBindingAction(TerminalBindingAction.pasteFromClipboard) },
+            delivered: { [weak self] in self?.onLocalEventDidOccur?(.userEditedInput) }
+        )
     }
 
     @IBAction override func selectAll(_ sender: Any?) {
@@ -2548,6 +2662,17 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
             NSMenu.popUpContextMenu(menu, with: event, for: anchorView)
         }
 
+        // Menu tracking can swallow the up, so settle the press here; a late
+        // rightMouseUp then finds nothing to release. `event` is still the down,
+        // so its location says nothing about where the pointer is now.
+        if let activeSecondaryMouseRouting {
+            releaseForwardedMouseButton(
+                activeSecondaryMouseRouting.button,
+                event: event,
+                forwardsPosition: false
+            )
+        }
+
         return true
     }
 
@@ -2558,10 +2683,19 @@ final class LibghosttyView: NSView, TerminalFocusReporting, TerminalViewportDiag
 
         window?.makeFirstResponder(self)
         forwardMousePosition(event)
+        // This press exists only so Ghostty selects the word under the pointer,
+        // which it does on press. No right up will ever pair with it, so release
+        // it now or RIGHT stays held.
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         _ = surfaceController?.sendMouseButton(
             state: GHOSTTY_MOUSE_PRESS,
             button: GHOSTTY_MOUSE_RIGHT,
-            modifiers: event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            modifiers: modifiers
+        )
+        _ = surfaceController?.sendMouseButton(
+            state: GHOSTTY_MOUSE_RELEASE,
+            button: GHOSTTY_MOUSE_RIGHT,
+            modifiers: modifiers
         )
     }
 
@@ -2890,6 +3024,7 @@ extension LibghosttyView: NSTextInputClient {
             // Modifier events and candidate clicks can commit outside keyDown.
             if self.keyTextAccumulator == nil {
                 self.surfaceController?.sendText(text)
+                self.onLocalEventDidOccur?(.userEditedInput)
                 return
             }
 
@@ -2919,6 +3054,7 @@ extension LibghosttyView: NSTextInputClient {
         MainActorShim.assumeIsolated {
             self.markedTextStorage = ""
             self.markedTextSelection = NSRange(location: NSNotFound, length: 0)
+            self.selectedTextStorageRange = NSRange(location: NSNotFound, length: 0)
             self.surfaceController?.setPreedit("")
         }
     }
@@ -3019,7 +3155,15 @@ extension LibghosttyView {
         }
 
         guard let content else { return false }
-        surfaceController?.sendText(content)
+        guard let surfaceController else { return true }
+        // Dropped text is untrusted, so it gets the same paste protection as Cmd-V.
+        surfaceController.trackUserPaste(
+            start: {
+                surfaceController.pasteText(content)
+                return !content.isEmpty
+            },
+            delivered: { [weak self] in self?.onLocalEventDidOccur?(.userEditedInput) }
+        )
         return true
     }
 }

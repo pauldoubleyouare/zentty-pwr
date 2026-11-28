@@ -475,13 +475,13 @@ The built-in agents currently produce these canonical events through their respe
 |---|---|---|---|---|---|
 | `session.start` | `SessionStart` hook | `session-start` hook | `session-start` hook | plugin load | `on_session_start` hook |
 | `session.end` | `SessionEnd` hook | `session-end` hook | — | — | `on_session_end` hook |
-| `agent.running` | `UserPromptSubmit` hook | OSC 9;4 progress | `prompt-submit` hook | `session.status(busy)` | `pre_llm_call`, tool/approval hooks |
-| `agent.idle` | `Stop` hook | OSC 9;4 remove | `stop` hook | `session.status(idle)` | `post_llm_call` hook |
-| `agent.needs-input` | `Notification`, `PermissionRequest`, `PreToolUse(AskUserQuestion)` hooks | `pre-tool-use(askuserquestion)` hook | — | `permission.asked`, `question.asked` | `pre_approval_request` hook |
-| `agent.input-resolved` | `UserPromptSubmit` hook | `post-tool-use(askuserquestion)` hook | — | `permission.replied`, `question.replied` | `post_approval_response` hook |
+| `agent.running` | `UserPromptSubmit` hook | `user-prompt-submitted` hook, OSC 9;4 progress | `prompt-submit` hook | `session.status(busy)` | `pre_llm_call`, tool/approval hooks |
+| `agent.idle` | `Stop` hook | `agent-stop` hook | `stop` hook | `session.status(idle)` | `post_llm_call` hook |
+| `agent.needs-input` | `Notification`, `PermissionRequest`, `PreToolUse(AskUserQuestion)` hooks | `notification(permission_prompt, elicitation_dialog)`, `pre-tool-use(ask_user)` hooks | — | `permission.asked`, `question.asked` | `pre_approval_request` hook |
+| `agent.input-resolved` | `UserPromptSubmit` hook | `post-tool-use`, `post-tool-use-failure` hooks | — | `permission.replied`, `question.replied` | `post_approval_response` hook |
 | `task.progress` | `TaskCreated`, `TaskCompleted` hooks | — | — | `todo.updated` | — |
 
-**Note:** Copilot's running detection relies on OSC 9;4 terminal progress sequences rather than hook events, because Copilot's hook API lacks a turn-complete event. The wrapper script translates this into the canonical protocol.
+**Note:** Copilot also promotes an idle pane to running from OSC 9;4 terminal progress, which covers activity that starts without a prompt hook.
 
 ## 12. Versioning & Scope
 
@@ -495,6 +495,6 @@ The `version` field in every event enables future protocol evolution. Zentty wil
 
 ### What's Not in the Protocol
 
-- **OSC 9;4 progress sequences** — Terminal escape sequences for progress bars. Zentty reads these from the terminal emulator layer, not from the agent protocol. Agents that emit OSC 9;4 get running-state detection for free, but it's not part of this protocol.
+- **OSC 9;4 progress sequences** — Terminal escape sequences for progress bars. Zentty reads these from the terminal emulator layer, not from the agent protocol. Agents that emit OSC 9;4 get running-state detection for free, and panes without an agent show them as a program status (see [Program Status](program-status.md)), but they're not part of this protocol.
 - **Terminal title heuristics** — Zentty parses terminal titles to detect agent state when no hook is available. This is a fallback mechanism, not a protocol feature.
 - **Desktop notification signals** — Zentty recognizes certain desktop notification patterns as agent state signals. This is also a fallback, not part of the protocol.

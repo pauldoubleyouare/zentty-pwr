@@ -25,6 +25,21 @@ if ($env | get -o ZENTTY_SHELL_INTEGRATION_XDG_DIR | default '') != '' {
     hide-env ZENTTY_SHELL_INTEGRATION_XDG_DIR
 }
 
+# A pane restored after relaunch carries its previous output in a file Zentty
+# wrote on quit. Print it once, before the first prompt, and drop the variable
+# so nothing started from this shell sees it. The file is only ever printed.
+# Autoload runs after config.nu, so whatever config.nu starts still inherits
+# the variable. Zentty never rewrites the file it names and deletes it once
+# the pane saves newer output, so such a copy can only show the same old
+# output, and only until then.
+if ($env | get -o ZENTTY_RESTORED_SCROLLBACK_FILE | default '') != '' {
+    let zentty_restored_file = $env.ZENTTY_RESTORED_SCROLLBACK_FILE
+    hide-env ZENTTY_RESTORED_SCROLLBACK_FILE
+    if ($zentty_restored_file | path exists) {
+        try { open --raw $zentty_restored_file | print --raw } catch { }
+    }
+}
+
 # Internal bookkeeping that must survive across hook invocations (dedupe keys,
 # last-reported pid, the loaded guard above) lives in $env on purpose. Nushell hook
 # closures have no non-exported persistent scope — a plain `let`/`mut` would not carry
@@ -167,6 +182,15 @@ def _zentty_local_git_branch [] {
     } catch { '' }
 }
 
+# Directory names and command lines are untrusted text: a raw ESC or BEL in
+# one would end the OSC 2 early and start a sequence of its own, such as an
+# OSC 52 clipboard write. Strip C0/C1 controls before framing; interpolation
+# inserts the value as-is, so backslashes in it stay literal.
+def _zentty_set_title [title: string] {
+    let clean = ($title | str replace -ra '[\x00-\x1f\x7f-\x9f]' '')
+    _zentty_print_tty $"\e]2;($clean)\a"
+}
+
 def _zentty_reset_title_to_cwd [] {
     # Anchor to the leading path prefix (port of bash/zsh ${PWD/#$HOME/~}); a plain
     # `str replace` rewrites the first $HOME match anywhere in the path.
@@ -177,7 +201,7 @@ def _zentty_reset_title_to_cwd [] {
     } else {
         $pwd
     }
-    _zentty_print_tty $"\e]2;($title)\a"
+    _zentty_set_title $title
 }
 
 def _zentty_emit_pane_context [] {
@@ -197,6 +221,35 @@ def _zentty_report_directory_change [] {
     _zentty_reset_title_to_cwd
 }
 
+# `mise run` / `mise x` build their child PATH as [entries before mise's first
+# shims dir] + [tool dirs] + [the rest], so a project's tool dir lands ahead of
+# the wrappers and the agent starts unwrapped (#142). Marking that boundary
+# right after the wrappers keeps them first. The system shims dir only serves
+# as the marker while it does not exist, so command lookup is unchanged.
+def _zentty_mise_shims_marker [] {
+    let data_dir = ($env | get -o MISE_SYSTEM_DATA_DIR | default '')
+    let marker = ((if $data_dir == '' { '/usr/local/share/mise' } else { $data_dir }) | path join shims)
+    if ($marker | path exists) { '' } else { $marker }
+}
+
+# A user shims dir already on PATH is a boundary of its own.
+def _zentty_path_needs_mise_shims_boundary [entries: list] {
+    let shims_dir = ($env | get -o MISE_SHIMS_DIR | default '')
+    let data_dir = ($env | get -o MISE_DATA_DIR | default '')
+    let xdg_data_home = ($env | get -o XDG_DATA_HOME | default '')
+    let user_shims = if $shims_dir != '' {
+        $shims_dir
+    } else if $data_dir != '' {
+        $data_dir | path join shims
+    } else if $xdg_data_home != '' {
+        $xdg_data_home | path join mise shims
+    } else {
+        $env.HOME | path join .local share mise shims
+    }
+    if ($entries | any { |e| $e == $user_shims }) { return false }
+    $entries | any { |e| _zentty_is_executable ($e | path join mise) }
+}
+
 def --env _zentty_ensure_wrapper_path [] {
     mut wrapper_dirs = []
     if ($env | get -o ZENTTY_ALL_WRAPPER_BIN_DIRS | default '') != '' {
@@ -208,13 +261,15 @@ def --env _zentty_ensure_wrapper_path [] {
     }
     let tmux_shim_dir = ($env | get -o ZENTTY_TMUX_SHIM_DIR | default '')
     mut tmux_shim_enabled = false
-    if ($env | get -o CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS | default '') == '1' and $tmux_shim_dir != '' and (_zentty_is_executable ($tmux_shim_dir | path join tmux)) {
+    let tmux_shim_requested = (($env | get -o CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS | default '') == '1') or (($env | get -o ZENTTY_TMUX_SHIM | default '') == '1')
+    if $tmux_shim_requested and $tmux_shim_dir != '' and (_zentty_is_executable ($tmux_shim_dir | path join tmux)) {
         $tmux_shim_enabled = true
     }
     if ($wrapper_dirs | is-empty) and $tmux_shim_dir == '' { return }
+    let mise_marker = (_zentty_mise_shims_marker)
 
     let path_entries = ($env.PATH | default [])
-    let cleaned_path = ($path_entries | where { |e| not ($wrapper_dirs | any { |w| $e == $w }) and $e != $tmux_shim_dir })
+    let cleaned_path = ($path_entries | where { |e| not ($wrapper_dirs | any { |w| $e == $w }) and $e != $tmux_shim_dir and ($mise_marker == '' or $e != $mise_marker) })
 
     mut enabled = []
     for wrapper in $wrapper_dirs {
@@ -232,7 +287,11 @@ def --env _zentty_ensure_wrapper_path [] {
 
     mut next_path = []
     if $tmux_shim_enabled { $next_path = ($next_path | append $tmux_shim_dir) }
-    $next_path = ($next_path | append $enabled | append $cleaned_path)
+    $next_path = ($next_path | append $enabled)
+    if ($enabled | is-not-empty) and $mise_marker != '' and (_zentty_path_needs_mise_shims_boundary $cleaned_path) {
+        $next_path = ($next_path | append $mise_marker)
+    }
+    $next_path = ($next_path | append $cleaned_path)
     $env.PATH = $next_path
 
     if ($enabled | is-not-empty) {
@@ -266,8 +325,7 @@ def --env _zentty_pre_execution_for_command [full: string] {
             _zentty_report_shell_activity "running" "--command" $full
         }
     }
-    let title = ($full | split row "\n" | first | default '')
-    _zentty_print_tty $"\e]2;($title)\a"
+    _zentty_set_title ($full | split row "\n" | first | default '')
 }
 
 def _zentty_reset_keyboard_protocol [] {

@@ -34,6 +34,16 @@ By default, `notify` also adds the item to Zentty's notification inbox and uses 
 
 `notify` is intentionally pane-local. It fails when required pane routing variables such as `ZENTTY_PANE_TOKEN`, `ZENTTY_WORKLANE_ID`, or `ZENTTY_PANE_ID` are missing.
 
+## Pane Agent Metadata
+
+Zentty tracks which agent owns a pane, the model that agent reports, and whether Claude Remote Control is connected. This section covers how that metadata is resolved. Nothing in the sidebar renders it yet.
+
+A pane's main agent follows the outermost foreground process, so switching tools retires the previous agent's state instead of leaving its name attached to the pane. Node-wrapped Codex and native Claude version executables both resolve to their agent. When process inspection returns nothing usable, the known owner is kept rather than cleared. Agents that run as `node` or `python` cannot be named from the process table, so an unnamed foreground job counts as unknown ownership: their hooks and `zentty ipc agent-signal` still apply, and their state is retired only once the PID they reported leaves the foreground job.
+
+Claude's `SessionStart.model` and `PostModelSwitch.to_model` provide the selected session model. Codex uses a reported hook model or the newest root `turn_context` in a bounded transcript tail. An explicit unresolved model clears the previous value until a newer response supplies it. Subagent hooks cannot replace the root identity or model. An unknown model is left unset rather than guessed.
+
+Remote Control is distinct from an SSH shell. Claude hook environments expose `CLAUDE_CODE_BRIDGE_SESSION_ID` while Remote Control is active; only a connection boolean is recorded. Matching local session records refresh that boolean through the existing two-second agent sweep, including idle connect/disconnect changes. Remote SSH sessions use hook reports and do not probe unrelated local PIDs or files. Metadata changes do not change lifecycle state, activity clocks, or completion indicators.
+
 ## Claude Code
 
 Register the same command for these Claude hook events:
@@ -49,6 +59,7 @@ Register the same command for these Claude hook events:
 - `TaskCompleted`
 - `SubagentStart`
 - `SubagentStop`
+- `PostModelSwitch`
 
 Example config snippet:
 
@@ -171,9 +182,9 @@ Claude hook execution is best effort. If the Claude adapter fails internally, Ze
 
 ### Subagents
 
-`SubagentStart` / `SubagentStop` maintain a per-pane registry of running subagents (`AgentSubagentRegistryStore`, shared with Codex and Grok). The sidebar shows the count as a badge next to the status icon; clicking it unfolds a list grouped by model and agent type.
+`SubagentStart` / `SubagentStop` maintain a per-pane registry of running subagents (`AgentSubagentRegistryStore`, shared with Codex and Grok). The sidebar shows the count as a badge next to the status icon; clicking it unfolds a list grouped by model and agent type. Unknown and duplicate worker-stop events cannot resume an already completed parent.
 
-No hook payload carries the model, so Zentty resolves it from the files Claude writes next to the subagent transcript: `agent-<id>.meta.json` (present at spawn, holds `model` only when the parent chose one explicitly) or the first assistant line of `agent-<id>.jsonl`. `SubagentStart` arrives before either exists, so hooks fired from inside the subagent (`PreToolUse`, `PostToolUse`, …, recognizable by `agent_id`) retry the lookup and carry the refreshed set. The parent's `Stop` broadcasts an explicit empty set, and entries older than six hours are dropped in case a `SubagentStop` never arrived.
+For Claude subagents, Zentty resolves the model from the files written next to the subagent transcript: `agent-<id>.meta.json` (present at spawn, holds `model` only when the parent chose one explicitly) or the first assistant line of `agent-<id>.jsonl`. `SubagentStart` arrives before either exists, so hooks fired from inside the subagent (`PreToolUse`, `PostToolUse`, …, recognizable by `agent_id`) retry the lookup and carry the refreshed set. The parent's `Stop` broadcasts an explicit empty set, and entries older than six hours are dropped in case a `SubagentStop` never arrived.
 
 The agent-bench `subagents` scenario is the regression check for this pipeline.
 
@@ -226,21 +237,23 @@ session.
 
 ## GitHub Copilot CLI
 
-Zentty injects Copilot hooks via a temporary `COPILOT_HOME` overlay so the user's real `~/.copilot` config stays untouched. Official schema: https://docs.github.com/en/copilot/reference/hooks-configuration.
+Zentty injects Copilot hooks via a temporary `COPILOT_HOME` overlay so the user's real `~/.copilot` stays untouched. Official reference: https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference.
 
-The overlay:
+Copilot loads user hooks from every `*.json` file in `$COPILOT_HOME/hooks/` (since 0.0.422) and no longer reads hooks from `config.json`. The overlay:
 
-- preserves existing Copilot config/state entries (deep-merged)
-- ensures `"version": 1` at the top level (required by Copilot)
-- appends Zentty hook commands without removing user hook commands
+- symlinks every entry of the real Copilot home except `hooks/`, so `config.json`, `settings.json`, sign-in and trust state write through to the real home
+- creates a real `hooks/` directory that symlinks the user's own hook files and adds Zentty's `hooks/zentty.json` (`{"version": 1, "hooks": {...}}`), so nothing is written into the user's `~/.copilot/hooks`; a user file already named `zentty.json` is linked as `user-zentty.json`
 
-Copilot CLI exposes six hook events (all camelCase). Zentty registers the bundled helper for each:
+Zentty registers the bundled helper for these camelCase events (payloads arrive camelCase; `notification` also carries `hook_event_name` and a snake_case `notification_type`):
 
 - `sessionStart`
 - `sessionEnd`
 - `userPromptSubmitted`
 - `preToolUse`
 - `postToolUse`
+- `postToolUseFailure`
+- `notification`
+- `agentStop`
 - `errorOccurred`
 
 Entry format: `{"type": "command", "bash": "<command>", "timeoutSec": N}`.
@@ -249,14 +262,19 @@ Entry format: `{"type": "command", "bash": "<command>", "timeoutSec": N}`.
 
 - `sessionStart` -> PID attach + seed agentStatus at `idle`
 - `sessionEnd` -> clear session (lifecycle payload with `state: null`)
-- `userPromptSubmitted` -> no-op; OSC 9;4 (libghostty progress) drives Running
-- `preToolUse` with `toolName` matching `askuserquestion*` -> `needs-input` with the parsed question text
-- `postToolUse` with the matching tool -> revert to `idle` so OSC drives Running again
+- `userPromptSubmitted` -> `running`
+- `preToolUse` with the `ask_user` tool (or a Claude-format `AskUserQuestion`) -> `needs-input` (question) with the parsed question text
+- `notification` with `notification_type: permission_prompt` -> `needs-input` (approval), text from `message`
+- `notification` with `notification_type: elicitation_dialog` -> `needs-input` (question)
+- both notification mappings use `strong` (not `explicit`) confidence: the hook is fire-and-forget, so a straggler landing within the post-stop grace window after `agentStop` is dropped
+- other `notification` types (`shell_completed`, `agent_completed`, `agent_idle`, ...) -> no-op; they report background work
+- `postToolUse` / `postToolUseFailure` -> `running` as `tool-activity` (an approved prompt or answered question resumes the turn). These also fire for subagents, so the reducer never lets Copilot tool activity wake a session that `agentStop` idled
+- `agentStop` -> `idle` (turn complete)
 - `errorOccurred` -> no-op for now
 
 ### Running detection
 
-Unlike Claude Code (which has a `Stop` hook), Copilot has no "turn complete" event. Running detection relies on libghostty's OSC 9;4 progress state (`TerminalProgressReport.indicatesActivity`): when Copilot emits `SET`/`INDETERMINATE`, the normalizer promotes the pane from `idle` to `running`; when Copilot emits `REMOVE`, it drops back to `idle`. The copilot special case in `PanePresentationNormalizer.normalizedRuntimePhase` implements this.
+`userPromptSubmitted` and `agentStop` bracket each turn. libghostty's OSC 9;4 progress state (`TerminalProgressReport.indicatesActivity`) still promotes an `idle` Copilot pane to `running` (`CopilotOSCProgressReducer`), which covers activity that starts without a prompt hook. OSC activity does not resolve a Copilot needs-input state (Copilot keeps its progress up while a dialog waits); only its hooks do.
 
 ## Gemini CLI
 
@@ -381,6 +399,37 @@ Hooks fired inside a subagent share the parent's `session_id`/`prompt_id` and ca
 
 Devin session ids are word slugs (`thorn-angora`), resumable with `devin --resume <slug>`. Restore drafts keep the `.sessionID` identity requirement; the slug is validated (`[a-z0-9][a-z0-9-]*`) before it is interpolated into the resume command.
 
+
+## Muse Code
+
+Wrapped `muse` launches (Meta's Muse Code CLI) write a per-launch managed hooks file under Zentty's runtime directory and point `TBH_MANAGED_HOOKS_PATH` at it. Muse reads Claude Code-format hooks from that file. The env var **replaces** the `managed_hooks_path` from `~/.config/muse/settings.json` rather than layering on it, so the overlay starts from the managed file the user already had (a user-set env var first, then the settings key, with `~`/`$HOME` expanded) and appends the Zentty hooks. `~/.config/muse` is never written. A nested `muse` inherits its parent's overlay path; that is never used as a source.
+
+Muse scrubs the hook environment down to `PATH`, `HOME`, `MUSE_*` and the names in `managed_hooks_env_vars`. The plan therefore passes `-c managed_hooks_env_vars=[…]` on every run with the Zentty routing variables (`ZENTTY_INSTANCE_SOCKET`, `ZENTTY_INSTANCE_ID`, `ZENTTY_WINDOW_ID`, `ZENTTY_WORKLANE_ID`, `ZENTTY_PANE_ID`, `ZENTTY_PANE_TOKEN`, `ZENTTY_MUSE_PID`). The list is unioned with any list from `settings.json` and any user `-c managed_hooks_env_vars=…`, because Muse refuses a run that sets one key twice. For `exec` the flag goes after the subcommand (Muse rejects it before); otherwise it is prepended (the TUI and `resume` accept it on either side).
+
+Only the TUI, `resume` and `exec` bootstrap. Management subcommands (`login`, `auth`, `plugins`, `skills`, `mcp`, `config`, `serve`, …) and `--help`/`--version` pass straight through. Set `ZENTTY_MUSE_HOOKS_DISABLED=1` to bypass the overlay.
+
+Zentty registers these hooks, each calling `zentty ipc agent-event --adapter=muse`:
+
+- `SessionStart` -> session register (UUID) + PID attach + `starting`
+- `SessionEnd` -> clear session + PID mapping
+- `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure` -> `running`
+- `PostToolBatch` -> task progress from `write_todos`, and answers an open question when the batch holds `request_user_input`. Muse's own tools (`write_todos`, `request_user_input`) never fire `PreToolUse`/`PostToolUse`.
+- `PermissionRequest` -> `needs-input` (approval)
+- `Notification`: `permission_prompt` re-asserts a still-pending approval; `question_prompt` -> `needs-input` (decision). It is the only signal that `request_user_input` is waiting, and the question text only arrives with the answer.
+- `ToolUseStart` (async) -> `running` once the approved call starts, which is the moment the prompt was answered
+- `SubagentStart`/`SubagentStop` -> subagent badge (model from the payload, agent type from the `subagent_spawn` call's `role`)
+- `PreCompact`/`PostCompact` -> `running` (`Compacting`)
+- `Stop`, `StopFailure`, `Interrupt` (async) -> `idle`. An `Interrupt` whose `turn_id` is not the open turn is a late arrival and is dropped.
+
+### Threads
+
+Muse fires hooks for every thread, not just the root session. Delegated subagents and Muse's internal reminder agents (`skill-reminder`, `scope-reminder`, `goal-reminder`, `verify-reminder`) report their own thread id as `session_id`, and the reminder agents keep running *after* the root `Stop`. The root id is always in `MUSE_SESSION_ID`, which the CLI forwards, so only root-thread events drive the pane. The reminders' `submit_reminder_decision` traffic is always dropped, and so are `SubagentStart`/`SubagentStop` with a `-reminder` id.
+
+A delegated subagent can still block the session. Its `PermissionRequest` or `question_prompt` raises `needs-input` on the root, keyed to the child's thread. Only that thread's `ToolUseStart`/`PostToolBatch` for the asked-about tool answers it, along with the child's next tool completion or its `SubagentStop`. The root's own tool traffic does not.
+
+### Session restore
+
+Muse session ids are UUIDs, resumable with `muse resume <uuid>`. Without one, restore falls back to `muse resume --last` in the pane's working directory.
 
 ## Pi
 
@@ -531,11 +580,15 @@ Malformed manifests are logged and skipped. At launch, Zentty materializes a thi
     "command": "my-agent --resume {sessionId}",
     "sessionIdPattern": "^ses_[A-Za-z0-9]+$"
   },
+  "fork": {                          // optional; enables Fork Agent Conversation
+    "command": "my-agent --resume {sessionId} --fork",
+    "sessionIdPattern": "^ses_[A-Za-z0-9]+$"
+  },
   "icon": "AgentIconMyAgent"         // optional; asset-catalog image name for the menu-bar icon
 }
 ```
 
-`{sessionId}` and `{workingDirectory}` are the only template variables in `resume.command`; when `sessionIdPattern` is set, captured ids are validated against it before substitution (a non-matching id makes the restore ineligible rather than building a bad command). `id` must not equal a builtin agent id; `displayName` must not equal a builtin display name or another manifest's. Both rules are enforced at load time — a violating manifest is skipped.
+`{sessionId}` and `{workingDirectory}` are the only template variables in `resume.command`; when `sessionIdPattern` is set, captured ids are validated against it before substitution (a non-matching id makes the restore ineligible rather than building a bad command). `fork.command` uses the same variables and validation, but must contain `{sessionId}`: a fork branches one specific conversation, so a template without it leaves the agent not forkable. `id` must not equal a builtin agent id; `displayName` must not equal a builtin display name or another manifest's. Both rules are enforced at load time — a violating manifest is skipped.
 
 ### `opencode-plugin` family
 
@@ -560,6 +613,10 @@ For OpenCode forks that share the plugin/config-dir layout (OpenCode, Kilo, …)
   },
   "resume": {
     "command": "kilo --session {sessionId}",
+    "sessionIdPattern": "^ses_[A-Za-z0-9]+$"
+  },
+  "fork": {
+    "command": "kilo --session {sessionId} --fork",
     "sessionIdPattern": "^ses_[A-Za-z0-9]+$"
   }
 }

@@ -17,6 +17,44 @@ protocol WorklaneAttentionUserNotificationCenter: AnyObject {
         paneID: String,
         soundName: String?
     )
+    /// `replyToken` is non-nil when the notification offers an inline reply;
+    /// the token comes back with the reply so it can be checked for staleness.
+    func add(
+        identifier: String,
+        title: String,
+        subtitle: String?,
+        body: String,
+        windowID: String,
+        worklaneID: String,
+        paneID: String,
+        soundName: String?,
+        replyToken: String?
+    )
+}
+
+extension WorklaneAttentionUserNotificationCenter {
+    func add(
+        identifier: String,
+        title: String,
+        subtitle: String?,
+        body: String,
+        windowID: String,
+        worklaneID: String,
+        paneID: String,
+        soundName: String?,
+        replyToken: String?
+    ) {
+        add(
+            identifier: identifier,
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            windowID: windowID,
+            worklaneID: worklaneID,
+            paneID: paneID,
+            soundName: soundName
+        )
+    }
 }
 
 struct WorklaneAttentionUnclassifiedNeedsInputLogRecord: Equatable {
@@ -82,6 +120,7 @@ final class WorklaneAttentionNotificationCoordinator {
         let worklaneID: String
         let paneID: String
         let soundName: String
+        let replyToken: String?
         let shouldRequestUserAttention: Bool
     }
 
@@ -94,6 +133,9 @@ final class WorklaneAttentionNotificationCoordinator {
     private var lastSeenStates: [PaneKey: WorklaneAttentionState] = [:]
     private var lastSeenActiveViews: [PaneKey: Bool] = [:]
     private var lastSeenNotificationSignatures: [PaneKey: String] = [:]
+    /// Rotates whenever a pane's attention changes, so a reply typed into an
+    /// older notification can be told apart from one for the current prompt.
+    private var replyTokens: [PaneKey: String] = [:]
     private var pendingSystemNotificationRequests: [PaneKey: SystemNotificationRequest] = [:]
     private var pendingSystemNotificationTasks: [PaneKey: Task<Void, Never>] = [:]
     private var loggedGenericNeedsInputMessageHashes = Set<String>()
@@ -147,6 +189,7 @@ final class WorklaneAttentionNotificationCoordinator {
         var nextSeenStates: [PaneKey: WorklaneAttentionState] = [:]
         var nextSeenActiveViews: [PaneKey: Bool] = [:]
         var nextSeenNotificationSignatures: [PaneKey: String] = [:]
+        var nextReplyTokens: [PaneKey: String] = [:]
         var visitedPaneKeys = Set<PaneKey>()
 
         for worklane in worklanes {
@@ -171,7 +214,10 @@ final class WorklaneAttentionNotificationCoordinator {
                 )
                 nextSeenActiveViews[key] = isActivelyViewed
 
+                // A "Check back" mark owns its own lifecycle: the store clears
+                // it on the next visit, which resolves the entry below.
                 if isActivelyViewed,
+                   attention.state != .checkBack,
                    lastSeenStates[key] == attention.state,
                    lastSeenActiveViews[key] == false {
                     cancelPendingSystemNotification(for: key)
@@ -185,6 +231,10 @@ final class WorklaneAttentionNotificationCoordinator {
                 let stateChanged = lastSeenStates[key] != attention.state
                 let contentChanged = attention.state == .needsInput
                     && lastSeenNotificationSignatures[key] != notificationSignature
+                let replyToken = stateChanged || contentChanged
+                    ? UUID().uuidString
+                    : replyTokens[key] ?? UUID().uuidString
+                nextReplyTokens[key] = replyToken
                 guard stateChanged || contentChanged else {
                     continue
                 }
@@ -232,7 +282,15 @@ final class WorklaneAttentionNotificationCoordinator {
                     worklaneID: worklane.id.rawValue,
                     paneID: attention.paneID.rawValue,
                     soundName: systemNotificationSoundName(),
-                    shouldRequestUserAttention: attention.state == .needsInput && !windowIsKey
+                    replyToken: AgentNotificationReplyPolicy.offersReply(
+                        state: attention.state,
+                        shellActivityState: worklane.auxiliaryStateByPaneID[attention.paneID]?.shellActivityState,
+                        isInlineReplyEnabled: isInlineReplyEnabled()
+                    ) ? replyToken : nil,
+                    // A paused program is a status, not a prompt waiting on the user.
+                    shouldRequestUserAttention: attention.state == .needsInput
+                        && !windowIsKey
+                        && paneContext?.presentation.programStatus == nil
                 )
             }
         }
@@ -248,13 +306,14 @@ final class WorklaneAttentionNotificationCoordinator {
         lastSeenStates = nextSeenStates
         lastSeenActiveViews = nextSeenActiveViews
         lastSeenNotificationSignatures = nextSeenNotificationSignatures
+        replyTokens = nextReplyTokens
 
         // Reconcile ALL notifications for this window against currently live panes.
         // The attention sweep above only covers panes that had attention summaries;
         // this also resolves items for panes without one (e.g. `zentty notify`).
         var liveKeys = Set<NotificationPaneKey>()
         for worklane in worklanes {
-            for pane in worklane.paneStripState.panes {
+            for pane in worklane.allPanes {
                 liveKeys.insert(NotificationPaneKey(worklaneID: worklane.id, paneID: pane.id))
             }
         }
@@ -271,6 +330,7 @@ final class WorklaneAttentionNotificationCoordinator {
         worklaneID: String,
         paneID: String,
         soundName: String,
+        replyToken: String?,
         shouldRequestUserAttention: Bool
     ) {
         let request = SystemNotificationRequest(
@@ -281,6 +341,7 @@ final class WorklaneAttentionNotificationCoordinator {
             worklaneID: worklaneID,
             paneID: paneID,
             soundName: soundName,
+            replyToken: replyToken,
             shouldRequestUserAttention: shouldRequestUserAttention
         )
 
@@ -320,7 +381,8 @@ final class WorklaneAttentionNotificationCoordinator {
             windowID: request.windowID,
             worklaneID: request.worklaneID,
             paneID: request.paneID,
-            soundName: request.soundName
+            soundName: request.soundName,
+            replyToken: request.replyToken
         )
         if request.shouldRequestUserAttention {
             NSApplication.shared.requestUserAttention(.informationalRequest)
@@ -336,6 +398,10 @@ final class WorklaneAttentionNotificationCoordinator {
         for attention: WorklaneAttentionSummary,
         paneContext: WorklanePaneContext?
     ) -> NeedsInputNotificationContent {
+        if let paneContext, paneContext.presentation.programStatus != nil {
+            return programPausedContent(for: attention, presentation: paneContext.presentation)
+        }
+
         let interactionKind = attention.interactionKind ?? .genericInput
         logUnclassifiedNeedsInputIfNeeded(
             interactionKind: interactionKind,
@@ -353,6 +419,26 @@ final class WorklaneAttentionNotificationCoordinator {
             panelStatusText: actionText,
             askPreview: askPreview,
             locationText: paneContext.flatMap { compactLocationText(for: $0.presentation) }
+        )
+    }
+
+    /// A program that reported a pause: name the state it set instead of
+    /// claiming it waits for input.
+    private func programPausedContent(
+        for attention: WorklaneAttentionSummary,
+        presentation: PanePresentationState
+    ) -> NeedsInputNotificationContent {
+        let label = attention.interactionLabel ?? "Paused"
+        let title = WorklaneContextFormatter.trimmed(presentation.rememberedTitle)
+            ?? WorklaneContextFormatter.trimmed(presentation.identityText)
+        let preview = title.flatMap { $0.caseInsensitiveCompare("shell") == .orderedSame ? nil : $0 }
+            ?? "\(attention.tool.displayName) paused."
+
+        return NeedsInputNotificationContent(
+            systemTitle: "\(attention.tool.displayName) \(label.lowercased())",
+            panelStatusText: label,
+            askPreview: preview,
+            locationText: compactLocationText(for: presentation)
         )
     }
 
@@ -610,7 +696,9 @@ final class WorklaneAttentionNotificationCoordinator {
         activeWorklaneID: WorklaneID,
         windowIsKey: Bool
     ) -> Bool {
-        isNotificationWorthy(attention.state)
+        // The user set "Check back" themselves; a banner or sound would only echo it.
+        attention.state != .checkBack
+            && isNotificationWorthy(attention.state)
             && !isPaneActivelyViewed(
                 paneID: attention.paneID,
                 in: worklane,
@@ -627,7 +715,9 @@ final class WorklaneAttentionNotificationCoordinator {
     ) -> Bool {
         windowIsKey
             && worklane.id == activeWorklaneID
-            && worklane.paneStripState.focusedPaneID == paneID
+            // Float-aware: PiP/minimized/hidden floats never hold focus, so
+            // their attention still notifies.
+            && worklane.focusedPaneID == paneID
     }
 
     private func systemNotificationBody(
@@ -657,6 +747,10 @@ final class WorklaneAttentionNotificationCoordinator {
                     return meaningfulTitle
                 }
 
+                if presentation.programStatus != nil {
+                    return "\(attention.tool.displayName) reported an error."
+                }
+
                 if let cwd = presentation.cwd,
                    let compactPath = WorklaneContextFormatter.compactRepositorySidebarPath(cwd)
                     ?? WorklaneContextFormatter.formattedWorkingDirectory(cwd, branch: nil) {
@@ -665,7 +759,7 @@ final class WorklaneAttentionNotificationCoordinator {
             }
 
             return "Agent stopped early."
-        case .ready:
+        case .ready, .checkBack:
             if let remotePrimaryText {
                 return remotePrimaryText
             }
@@ -693,7 +787,7 @@ final class WorklaneAttentionNotificationCoordinator {
 
     private func isNotificationWorthy(_ state: WorklaneAttentionState) -> Bool {
         switch state {
-        case .needsInput, .ready, .unresolvedStop:
+        case .needsInput, .ready, .checkBack, .unresolvedStop:
             return true
         case .running:
             return false
@@ -711,6 +805,8 @@ final class WorklaneAttentionNotificationCoordinator {
             return attention.interactionLabel ?? "Needs input"
         case .ready:
             return "Agent ready"
+        case .checkBack:
+            return PaneCheckBackReminder.statusText
         case .unresolvedStop:
             return "Stopped early"
         case .running:
@@ -720,6 +816,16 @@ final class WorklaneAttentionNotificationCoordinator {
 
     private func systemNotificationSoundName() -> String {
         return configStore?.current.notifications.soundName ?? ""
+    }
+
+    private func isInlineReplyEnabled() -> Bool {
+        configStore?.current.notifications.inlineReply ?? AppConfig.Notifications.default.inlineReply
+    }
+
+    /// The pane's current reply token, compared against the token a reply
+    /// arrives with. Nil once the pane has no attention summary.
+    func replyToken(worklaneID: WorklaneID, paneID: PaneID) -> String? {
+        replyTokens[PaneKey(worklaneID: worklaneID, paneID: paneID)]
     }
 }
 
@@ -782,22 +888,7 @@ final class WorklaneAttentionUNCenter: NSObject, WorklaneAttentionUserNotificati
                 + "badge=\(settings.badgeSetting.rawValue)")
         }
 
-        let jumpAction = UNNotificationAction(
-            identifier: "JUMP",
-            title: "Jump to Pane",
-            options: [.foreground]
-        )
-        let dismissAction = UNNotificationAction(
-            identifier: "DISMISS",
-            title: "Dismiss",
-            options: []
-        )
-        let category = UNNotificationCategory(
-            identifier: "agent-attention",
-            actions: [jumpAction, dismissAction],
-            intentIdentifiers: []
-        )
-        center.setNotificationCategories([category])
+        center.setNotificationCategories(AgentNotificationReplyPolicy.makeCategories())
     }
 
     func add(
@@ -810,13 +901,46 @@ final class WorklaneAttentionUNCenter: NSObject, WorklaneAttentionUserNotificati
         paneID: String,
         soundName: String?
     ) {
+        add(
+            identifier: identifier,
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            windowID: windowID,
+            worklaneID: worklaneID,
+            paneID: paneID,
+            soundName: soundName,
+            replyToken: nil
+        )
+    }
+
+    func add(
+        identifier: String,
+        title: String,
+        subtitle: String?,
+        body: String,
+        windowID: String,
+        worklaneID: String,
+        paneID: String,
+        soundName: String?,
+        replyToken: String?
+    ) {
+        typealias Key = AgentNotificationIdentifiers.UserInfoKey
         let content = UNMutableNotificationContent()
         content.title = title
         content.subtitle = subtitle ?? ""
         content.body = body
-        content.categoryIdentifier = "agent-attention"
+        content.categoryIdentifier = AgentNotificationReplyPolicy.categoryIdentifier(
+            offersReply: replyToken != nil
+        )
         content.threadIdentifier = worklaneID
-        content.userInfo = ["windowID": windowID, "worklaneID": worklaneID, "paneID": paneID]
+        var userInfo: [String: String] = [
+            Key.windowID: windowID,
+            Key.worklaneID: worklaneID,
+            Key.paneID: paneID,
+        ]
+        userInfo[Key.replyToken] = replyToken
+        content.userInfo = userInfo
         content.sound = soundName.map(resolvedNotificationSound)
         let request = UNNotificationRequest(
             identifier: identifier,

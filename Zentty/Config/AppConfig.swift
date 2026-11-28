@@ -81,6 +81,7 @@ struct AppConfig: Equatable, Sendable {
     struct Sidebar: Equatable, Sendable {
         var width: CGFloat
         var visibility: SidebarVisibilityMode
+        var showOverlays: Bool = true
     }
 
     struct OpenWith: Equatable, Sendable {
@@ -147,6 +148,10 @@ struct AppConfig: Equatable, Sendable {
         var focusFollowsMouseDelay: FocusFollowsMouseDelay
         /// Jump to the pane whose process made 1Password prompt for approval.
         var focusOnOnePasswordPrompt: Bool
+        /// Jump back to the previous pane once that 1Password prompt closes.
+        var returnAfterOnePasswordPrompt: Bool
+        /// Show the status a program sets with the OSC 9;4 progress sequence.
+        var programStatusEnabled: Bool
 
         static let minimumInactiveOpacity: CGFloat = 0.6
         static let maximumInactiveOpacity: CGFloat = 1.0
@@ -159,7 +164,9 @@ struct AppConfig: Equatable, Sendable {
             smoothScrollingEnabled: Bool = false,
             focusFollowsMouse: Bool = false,
             focusFollowsMouseDelay: FocusFollowsMouseDelay = .short,
-            focusOnOnePasswordPrompt: Bool = true
+            focusOnOnePasswordPrompt: Bool = true,
+            returnAfterOnePasswordPrompt: Bool = true,
+            programStatusEnabled: Bool = true
         ) {
             self.showLabels = showLabels
             self.showBorders = showBorders
@@ -169,6 +176,8 @@ struct AppConfig: Equatable, Sendable {
             self.focusFollowsMouse = focusFollowsMouse
             self.focusFollowsMouseDelay = focusFollowsMouseDelay
             self.focusOnOnePasswordPrompt = focusOnOnePasswordPrompt
+            self.returnAfterOnePasswordPrompt = returnAfterOnePasswordPrompt
+            self.programStatusEnabled = programStatusEnabled
         }
 
         static let `default` = Panes(
@@ -179,7 +188,9 @@ struct AppConfig: Equatable, Sendable {
             smoothScrollingEnabled: false,
             focusFollowsMouse: false,
             focusFollowsMouseDelay: .short,
-            focusOnOnePasswordPrompt: true
+            focusOnOnePasswordPrompt: true,
+            returnAfterOnePasswordPrompt: true,
+            programStatusEnabled: true
         )
     }
 
@@ -194,8 +205,10 @@ struct AppConfig: Equatable, Sendable {
         var soundName: String
         /// Display name for a user-chosen custom sound file (when soundName is the internal custom file).
         var customSoundDisplayName: String?
+        /// Offers a "Reply" field on notifications for agents that finished a turn.
+        var inlineReply: Bool = true
 
-        static let `default` = Notifications(soundName: "", customSoundDisplayName: nil)
+        static let `default` = Notifications(soundName: "", customSoundDisplayName: nil, inlineReply: true)
 
         func normalized() -> Notifications {
             var normalized = self
@@ -232,8 +245,10 @@ struct AppConfig: Equatable, Sendable {
 
     struct Restore: Equatable, Sendable {
         var restoreWorkspaceOnLaunch: Bool
+        /// Print each pane's previous output back into it on restore.
+        var restoreScrollback: Bool = true
 
-        static let `default` = Restore(restoreWorkspaceOnLaunch: true)
+        static let `default` = Restore(restoreWorkspaceOnLaunch: true, restoreScrollback: true)
     }
 
     struct Clipboard: Equatable, Sendable {
@@ -291,6 +306,35 @@ struct AppConfig: Equatable, Sendable {
         )
     }
 
+    /// Agent behaviour that isn't tied to one integration.
+    struct Agents: Equatable, Sendable {
+        var forkDestination: AgentForkDestination
+
+        static let `default` = Agents(forkDestination: .default)
+    }
+
+    /// Floating panes, PiPs and pills.
+    struct Floats: Equatable, Sendable {
+        /// How wide a picture in picture is drawn (`FloatLayout.pipWidth`).
+        enum PipSize: String, CaseIterable, Equatable, Sendable {
+            case small
+            case medium
+
+            var settingsTitle: String {
+                switch self {
+                case .small: "Small"
+                case .medium: "Medium"
+                }
+            }
+        }
+
+        /// Pop a minimized pane up as a PiP while its agent needs input.
+        var autoPopNeedsInput: Bool
+        var pipSize: PipSize
+
+        static let `default` = Floats(autoPopNeedsInput: true, pipSize: .small)
+    }
+
     struct MenuBar: Equatable, Sendable {
         var showStatusItem: Bool
 
@@ -338,6 +382,11 @@ struct AppConfig: Equatable, Sendable {
     var agentLists: AgentLists
     var menuBar: MenuBar
     var agentIntegrations: AgentIntegrations
+    var agents: Agents = .default
+    var agentHistory: AgentHistory = .default
+    var floats: Floats = .default
+    /// config.toml content this build doesn't model, kept so saves don't drop it.
+    var preservedTOML: AppConfigPreservedTOML = .empty
 
     static let `default` = AppConfig(
         sidebar: Sidebar(
@@ -402,6 +451,7 @@ struct AppConfig: Equatable, Sendable {
         normalized.serverDetection = normalized.serverDetection.normalized()
         normalized.shortcuts = normalized.shortcuts.normalized()
         normalized.notifications = normalized.notifications.normalized()
+        normalized.agentHistory = normalized.agentHistory.normalized()
         return normalized
     }
 }
@@ -580,7 +630,9 @@ extension AppConfig.Panes {
             smoothScrollingEnabled: smoothScrollingEnabled,
             focusFollowsMouse: focusFollowsMouse,
             focusFollowsMouseDelay: focusFollowsMouseDelay,
-            focusOnOnePasswordPrompt: focusOnOnePasswordPrompt
+            focusOnOnePasswordPrompt: focusOnOnePasswordPrompt,
+            returnAfterOnePasswordPrompt: returnAfterOnePasswordPrompt,
+            programStatusEnabled: programStatusEnabled
         )
     }
 }

@@ -122,7 +122,9 @@ enum CommandPaletteItemBuilder {
         focusedPanePath: String? = nil,
         focusedPaneCopyTarget: PaneCopyTarget? = nil,
         focusedBranchName: String? = nil,
-        rightPaneCommandPresentation: PaneRightCommandPresentation = .addsToWorklane
+        rightPaneCommandPresentation: PaneRightCommandPresentation = .addsToWorklane,
+        focusedPaneUnreadToggle: PaneUnreadToggle? = nil,
+        focusedPaneAgentFork: AgentForkAvailability? = nil
     ) -> [CommandPaletteItem] {
         AppCommandRegistry.definitions.compactMap { definition in
             guard availableCommandIDs.contains(definition.id) else {
@@ -131,15 +133,19 @@ enum CommandPaletteItemBuilder {
 
             let title = title(
                 for: definition,
-                rightPaneCommandPresentation: rightPaneCommandPresentation
+                rightPaneCommandPresentation: rightPaneCommandPresentation,
+                focusedPaneUnreadToggle: focusedPaneUnreadToggle
             )
             let subtitle = enrichedSubtitle(
                 for: definition,
                 focusedPaneCopyTarget: focusedPaneCopyTarget ?? focusedPanePath.map(PaneCopyTarget.path),
                 focusedBranchName: focusedBranchName,
-                rightPaneCommandPresentation: rightPaneCommandPresentation
+                rightPaneCommandPresentation: rightPaneCommandPresentation,
+                focusedPaneAgentFork: focusedPaneAgentFork
             )
             let shortcut = shortcutManager.shortcut(for: definition.id)
+            let isEnabled = definition.id != .forkAgentConversation
+                || focusedPaneAgentFork?.isAvailable == true
 
             return CommandPaletteItem(
                 id: .command(definition.id),
@@ -150,11 +156,13 @@ enum CommandPaletteItemBuilder {
                 searchText: searchText(for: definition, title: title, subtitle: subtitle),
                 iconSystemName: iconSystemName(
                     for: definition.id,
-                    rightPaneCommandPresentation: rightPaneCommandPresentation
+                    rightPaneCommandPresentation: rightPaneCommandPresentation,
+                    focusedPaneUnreadToggle: focusedPaneUnreadToggle
                 ),
                 family: nil,
                 familySearchText: nil,
-                familyOrder: nil
+                familyOrder: nil,
+                isEnabled: isEnabled
             )
         }
     }
@@ -237,7 +245,7 @@ enum CommandPaletteItemBuilder {
         currentPaneReference: WorklaneStore.PaneReference?
     ) -> [CommandPaletteItem] {
         worklanes.flatMap { worklane in
-            worklane.paneStripState.panes.compactMap { pane -> CommandPaletteItem? in
+            worklane.allPanes.compactMap { pane -> CommandPaletteItem? in
                 let context = worklane.paneContext(for: pane.id)
                 let presentation = context?.presentation ?? PanePresentationState()
                 let title = paneTitle(pane: pane, presentation: presentation)
@@ -348,6 +356,16 @@ enum CommandPaletteItemBuilder {
         return items
     }
 
+    /// Command rows shown dimmed: selecting one must not run or record it.
+    static func disabledCommandItemIDs(in items: [CommandPaletteItem]) -> Set<CommandPaletteItemID> {
+        Set(items.compactMap { item in
+            guard !item.isEnabled, case .command = item.id else {
+                return nil
+            }
+            return item.id
+        })
+    }
+
     static func buildOpenWithItems(
         targets: [OpenWithResolvedTarget],
         focusedPanePath: String?,
@@ -403,7 +421,8 @@ enum CommandPaletteItemBuilder {
         for definition: AppCommandDefinition,
         focusedPaneCopyTarget: PaneCopyTarget?,
         focusedBranchName: String?,
-        rightPaneCommandPresentation: PaneRightCommandPresentation
+        rightPaneCommandPresentation: PaneRightCommandPresentation,
+        focusedPaneAgentFork: AgentForkAvailability?
     ) -> String {
         if definition.id == .splitHorizontally {
             return rightPaneCommandPresentation.primaryDetailDescription
@@ -420,6 +439,15 @@ enum CommandPaletteItemBuilder {
                 return definition.detailDescription
             }
             return "Open remote branch — \(focusedBranchName)"
+        case .forkAgentConversation:
+            switch focusedPaneAgentFork {
+            case .available(let plan):
+                return "Continue this \(plan.tool.displayName) conversation in a new pane."
+            case .unavailable(let reason):
+                return reason
+            case nil:
+                return definition.detailDescription
+            }
         default:
             return definition.detailDescription
         }
@@ -427,11 +455,17 @@ enum CommandPaletteItemBuilder {
 
     private static func title(
         for definition: AppCommandDefinition,
-        rightPaneCommandPresentation: PaneRightCommandPresentation
+        rightPaneCommandPresentation: PaneRightCommandPresentation,
+        focusedPaneUnreadToggle: PaneUnreadToggle?
     ) -> String {
-        definition.id == .splitHorizontally
-            ? rightPaneCommandPresentation.primaryTitle
-            : definition.title
+        switch definition.id {
+        case .splitHorizontally:
+            rightPaneCommandPresentation.primaryTitle
+        case .toggleFocusedPaneUnread:
+            (focusedPaneUnreadToggle ?? .markUnread).title
+        default:
+            definition.title
+        }
     }
 
     private static func searchText(
@@ -472,9 +506,12 @@ enum CommandPaletteItemBuilder {
 
     private static func iconSystemName(
         for commandID: AppCommandID,
-        rightPaneCommandPresentation: PaneRightCommandPresentation
+        rightPaneCommandPresentation: PaneRightCommandPresentation,
+        focusedPaneUnreadToggle: PaneUnreadToggle?
     ) -> String {
         switch commandID {
+        case .toggleFocusedPaneUnread:
+            (focusedPaneUnreadToggle ?? .markUnread).symbolName
         case .newWorklane:
             "plus.square.on.square"
         case .splitHorizontally:
@@ -491,6 +528,10 @@ enum CommandPaletteItemBuilder {
             "arrow.up.forward.app"
         case .refreshPullRequestStatus:
             "arrow.clockwise"
+        case .forkAgentConversation:
+            "arrow.triangle.branch"
+        case .showAgentHistory:
+            "clock.arrow.circlepath"
         case .toggleLightDarkTheme, .useDarkTheme, .useLightTheme, .useAutoTheme:
             "circle.lefthalf.filled"
         default:

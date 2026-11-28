@@ -10,16 +10,33 @@ private let codexRestartLogger = Logger(subsystem: "be.zenjoy.zentty", category:
 final class AgentSessionSweepContext {
     private let processAliveResolver: (Int32) -> Bool
     private let workingDirectoryResolver: (Int32) -> String?
+    private let foregroundAgentResolver: (Int32) -> PaneForegroundAgentSnapshot?
     private var processAliveByPID: [Int32: Bool] = [:]
     private var workingDirectoryByPID: [Int32: String] = [:]
     private var missingWorkingDirectoryPIDs: Set<Int32> = []
+    private var foregroundByRootPID: [Int32: PaneForegroundAgentSnapshot] = [:]
+    private var unreadableForegroundRootPIDs: Set<Int32> = []
 
     init(
         processAliveResolver: @escaping (Int32) -> Bool = WorklaneStore.defaultIsProcessAlive(pid:),
-        workingDirectoryResolver: @escaping (Int32) -> String? = ProcessCWDResolver.workingDirectory(for:)
+        workingDirectoryResolver: @escaping (Int32) -> String? = ProcessCWDResolver.workingDirectory(for:),
+        foregroundAgentResolver: ((Int32) -> PaneForegroundAgentSnapshot?)? = nil
     ) {
         self.processAliveResolver = processAliveResolver
         self.workingDirectoryResolver = workingDirectoryResolver
+        let probe = PaneForegroundAgentProbe()
+        self.foregroundAgentResolver = foregroundAgentResolver ?? probe.scan(rootPID:)
+    }
+
+    func foregroundAgent(rootPID: Int32) -> PaneForegroundAgentSnapshot? {
+        if let cached = foregroundByRootPID[rootPID] { return cached }
+        if unreadableForegroundRootPIDs.contains(rootPID) { return nil }
+        guard let value = foregroundAgentResolver(rootPID) else {
+            unreadableForegroundRootPIDs.insert(rootPID)
+            return nil
+        }
+        foregroundByRootPID[rootPID] = value
+        return value
     }
 
     func isProcessAlive(pid: Int32) -> Bool {
@@ -52,9 +69,7 @@ final class AgentSessionSweepContext {
 
 extension WorklaneStore {
     func handleTerminalEvent(paneID: PaneID, event: TerminalEvent) {
-        guard let worklaneIndex = worklanes.firstIndex(where: { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == paneID })
-        }) else {
+        guard let worklaneIndex = self.worklaneIndex(containingPane: paneID) else {
             return
         }
 
@@ -68,12 +83,33 @@ extension WorklaneStore {
             auxiliaryState: worklane.auxiliaryStateByPaneID[paneID]
         )
         switch event {
+        case .commandFinished(let exitCode, _):
+            worklane.auxiliaryStateByPaneID[paneID]?.lastCommandExitCode = exitCode
+        case .userSubmittedInput:
+            worklane.auxiliaryStateByPaneID[paneID]?.lastCommandExitCode = nil
+        default:
+            break
+        }
+        switch event {
         case .shellReady:
+            clearProgramStatus(.shellReady, paneID: paneID, in: &worklane)
             clearTransientAgentStateForFreshShellIfNeeded(paneID: paneID, in: &worklane)
         case .progressReport(let report):
+            applyProgramStatusReport(report, paneID: paneID, in: &worklane)
             let now = currentDateProvider()
             if report.state == .remove {
+                let wasBusy = worklane.auxiliaryStateByPaneID[paneID]?.terminalProgress?.state.indicatesActivity == true
                 worklane.auxiliaryStateByPaneID[paneID]?.terminalProgress = nil
+                // Claude Code clears its OSC 9;4 progress the moment a turn
+                // ends, interrupts included, while Escape that only closes an
+                // overlay (`/btw`) leaves it alone. Under a static title this
+                // is the only interrupt signal; an animated title flips to
+                // "✳" on its own, so it is left to the title.
+                if wasBusy,
+                   worklane.auxiliaryStateByPaneID[paneID]?.raw.claudeCodeTitleHasAnimated == false,
+                   beginClaudeCodeInterruptGrace(paneID: paneID, in: &worklane) {
+                    suppressReadyAfterRecompute = true
+                }
             } else {
                 let existingStatus = worklane.auxiliaryStateByPaneID[paneID]?.agentStatus
                 let showsReadyStatus = worklane.auxiliaryStateByPaneID[paneID]?.raw.showsReadyStatus == true
@@ -113,6 +149,7 @@ extension WorklaneStore {
                 in: worklane
             )
             worklane.auxiliaryStateByPaneID[paneID]?.raw.codexInterruptSuppressionUntil = nil
+            clearProgramStatus(.userSubmittedInput, paneID: paneID, in: &worklane)
             clearCodexTitleIdleSuppression(for: paneID, in: &worklane)
             clearReadyStatusIfNeeded(for: paneID, in: &worklane)
             promoteCodexAgentStateFromUserInput(
@@ -153,6 +190,7 @@ extension WorklaneStore {
             )
         case .userInterrupted:
             let now = currentDateProvider()
+            clearProgramStatus(.userInterrupted, paneID: paneID, in: &worklane)
             clearReadyStatusIfNeeded(for: paneID, in: &worklane)
             var auxiliaryState = worklane.auxiliaryStateByPaneID[paneID, default: PaneAuxiliaryState()]
             auxiliaryState.terminalProgress = nil
@@ -193,6 +231,7 @@ extension WorklaneStore {
             }
         case .commandFinished:
             worklane.auxiliaryStateByPaneID[paneID]?.terminalProgress = nil
+            clearProgramStatus(.commandFinished, paneID: paneID, in: &worklane)
             if clearStaleCodexStateAfterShellReturnIfNeeded(
                 paneID: paneID,
                 metadata: worklane.auxiliaryStateByPaneID[paneID]?.metadata,
@@ -257,7 +296,7 @@ extension WorklaneStore {
                 auxiliaryState.agentStatus = auxiliaryState.agentReducerState.reducedStatus()
                 worklane.auxiliaryStateByPaneID[paneID] = auxiliaryState
             }
-        case .surfaceClosed:
+        case .surfaceClosed, .userPasteHold, .openURL:
             return
         case .desktopNotification(let notification):
             let title = AgentInteractionClassifier.trimmed(notification.title)
@@ -333,9 +372,7 @@ extension WorklaneStore {
     }
 
     func applyAgentStatusPayload(_ payload: AgentStatusPayload) {
-        let ownsPayloadPane = worklanes.contains { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == payload.paneID })
-        }
+        let ownsPayloadPane = self.worklaneIndex(containingPane: payload.paneID) != nil
         if let payloadWindowID = payload.windowID, payloadWindowID != windowID, !ownsPayloadPane {
             return
         }
@@ -355,12 +392,10 @@ extension WorklaneStore {
         let worklaneIndex: Int
         if let exact = worklanes.firstIndex(where: { worklane in
             worklane.id == payload.worklaneID
-                && worklane.paneStripState.panes.contains(where: { $0.id == payload.paneID })
+                && worklane.containsPane(id: payload.paneID)
         }) {
             worklaneIndex = exact
-        } else if let fallback = worklanes.firstIndex(where: { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == payload.paneID })
-        }) {
+        } else if let fallback = self.worklaneIndex(containingPane: payload.paneID) {
             worklaneStoreLogger.debug(
                 "Agent status fallback routing payload pane=\(payload.paneID.rawValue, privacy: .public) payloadWorklane=\(payload.worklaneID.rawValue, privacy: .public) actualWorklane=\(self.worklanes[fallback].id.rawValue, privacy: .public)"
             )
@@ -377,6 +412,33 @@ extension WorklaneStore {
             nextWorklane: worklane
         )
 
+        var ownershipState = worklane.auxiliaryStateByPaneID[payload.paneID, default: PaneAuxiliaryState()]
+        refreshForegroundAgent(in: &ownershipState.raw, context: foregroundAgentContext())
+        if !ownershipState.raw.acceptsForegroundAgentPayload(payload) {
+            // A cached probe can predate a tool switch, and dropping a payload is
+            // silent. Pay for one fresh scan rather than lose a new agent's start.
+            refreshForegroundAgent(in: &ownershipState.raw, context: foregroundAgentContext(forcingRefresh: true))
+        }
+        worklane.auxiliaryStateByPaneID[payload.paneID] = ownershipState
+        guard ownershipState.raw.acceptsForegroundAgentPayload(payload) else {
+            recomputePresentation(for: payload.paneID, in: &worklane)
+            worklanes[worklaneIndex] = worklane
+            let impacts = auxiliaryInvalidation(for: payload.paneID, previousWorklane: previousWorklane, nextWorklane: worklane)
+            if !impacts.isEmpty { notify(.auxiliaryStateUpdated(worklane.id, payload.paneID, impacts)) }
+            return
+        }
+
+        worklane.auxiliaryStateByPaneID[payload.paneID, default: PaneAuxiliaryState()].raw.observeAgentMetadata(payload)
+        if payload.signalKind == .agentMetadata {
+            recomputePresentation(for: payload.paneID, in: &worklane)
+            worklanes[worklaneIndex] = worklane
+            let impacts = auxiliaryInvalidation(for: payload.paneID, previousWorklane: previousWorklane, nextWorklane: worklane)
+            if !impacts.isEmpty {
+                notify(.auxiliaryStateUpdated(worklane.id, payload.paneID, impacts))
+            }
+            return
+        }
+
         if payload.clearsStatus {
             var auxiliaryState = worklane.auxiliaryStateByPaneID[payload.paneID, default: PaneAuxiliaryState()]
             auxiliaryState.agentReducerState = AgentStatusReconciliation.seededReducerState(auxiliaryState.agentReducerState, from: auxiliaryState.agentStatus)
@@ -386,7 +448,7 @@ extension WorklaneStore {
             auxiliaryState.raw.showsReadyStatus = false
             auxiliaryState.terminalProgress = nil
             worklane.auxiliaryStateByPaneID[payload.paneID] = auxiliaryState
-            cancelPendingReadyStatus(for: PaneReference(worklaneID: worklane.id, paneID: payload.paneID))
+            cancelPendingReadyStatus(for: payload.paneID)
             recomputePresentation(for: payload.paneID, in: &worklane)
             worklanes[worklaneIndex] = worklane
             let impacts = auxiliaryInvalidation(for: payload.paneID, previousWorklane: previousWorklane, nextWorklane: worklane)
@@ -475,6 +537,25 @@ extension WorklaneStore {
             stopSignalLogger.debug(
                 "codex.turnComplete skip=currentNeedsInputTitle pane=\(payload.paneID.rawValue, privacy: .public)"
             )
+            // Only the status change is suppressed; the transcript path still
+            // feeds question enrichment. Another session's path would fail
+            // that enrichment's session guard, so it is not kept.
+            let payloadSessionID = WorklaneContextFormatter.trimmed(payload.sessionID)
+            if payloadSessionID == nil
+                || payloadSessionID == WorklaneContextFormatter.trimmed(existingStatus?.sessionID) {
+                worklane.auxiliaryStateByPaneID[payload.paneID] = auxiliaryState
+                recomputePresentation(for: payload.paneID, in: &worklane)
+                worklanes[worklaneIndex] = worklane
+                let impacts = auxiliaryInvalidation(for: payload.paneID, previousWorklane: previousWorklane, nextWorklane: worklane)
+                if !impacts.isEmpty {
+                    notify(.auxiliaryStateUpdated(worklane.id, payload.paneID, impacts))
+                }
+                scheduleCodexQuestionEnrichmentIfPossible(
+                    worklaneID: worklane.id,
+                    paneID: payload.paneID,
+                    auxiliaryState: auxiliaryState
+                )
+            }
             return
         }
         if codexResolver.shouldSuppressPayloadDuringInterrupt(payload: payload, tool: tool, aux: auxiliaryState) {
@@ -520,13 +601,19 @@ extension WorklaneStore {
                payload.state == .running || payload.state == .needsInput {
                 auxiliaryState.raw.codexCurrentRunHasObservedActivity = true
             }
+            let museIdleHeld = Self.museIdleIsHeldByBusyTitle(payload, tool: tool, auxiliaryState: auxiliaryState)
+            if museIdleHeld {
+                stopSignalLogger.debug(
+                    "payload.museIdleHeld pane=\(payload.paneID.rawValue, privacy: .public) title=\(auxiliaryState.metadata?.title ?? "<nil>", privacy: .public) => running"
+                )
+            }
             auxiliaryState.agentReducerState.apply(
                 AgentStatusPayload(
                     windowID: payload.windowID ?? windowID,
                     worklaneID: payload.worklaneID,
                     paneID: payload.paneID,
                     signalKind: payload.signalKind,
-                    state: payload.state,
+                    state: museIdleHeld ? .running : payload.state,
                     shellActivityState: payload.shellActivityState,
                     pid: payload.pid,
                     pidEvent: payload.pidEvent,
@@ -536,6 +623,7 @@ extension WorklaneStore {
                     text: payload.text,
                     lifecycleEvent: payload.lifecycleEvent,
                     interactionKind: payload.interactionKind,
+                    interactionPromptID: payload.interactionPromptID,
                     confidence: payload.confidence,
                     sessionID: payload.sessionID,
                     parentSessionID: payload.parentSessionID,
@@ -575,6 +663,14 @@ extension WorklaneStore {
 
             // Pane-level state: always persisted, independent of agent status.
             auxiliaryState.shellActivityState = shellActivityState
+            switch shellActivityState {
+            case .promptIdle:
+                auxiliaryState.raw.programStatus = auxiliaryState.raw.programStatus?.surviving(.commandFinished)
+            case .commandRunning:
+                auxiliaryState.raw.programStatus = auxiliaryState.raw.programStatus?.surviving(.commandStarted)
+            case .unknown:
+                break
+            }
             if shellActivityState == .commandRunning {
                 auxiliaryState.hasCommandHistory = true
                 auxiliaryState.raw.lastRunCommand = Self.trimmedShellCommand(payload.shellCommand)
@@ -586,7 +682,7 @@ extension WorklaneStore {
                     } else if Self.shouldClearRestoredAgentRestoreDraftOnCommandRunning(
                         restoredDraft: restoredDraft,
                         payload: payload,
-                        pane: worklane.paneStripState.panes.first { $0.id == payload.paneID },
+                        pane: worklane.pane(id: payload.paneID),
                         auxiliaryState: auxiliaryState
                     ) {
                         auxiliaryState.raw.restoredAgentRestoreDraft = nil
@@ -606,7 +702,7 @@ extension WorklaneStore {
                 auxiliaryState.raw.wantsReadyStatus = false
                 auxiliaryState.raw.showsReadyStatus = false
                 worklane.auxiliaryStateByPaneID[payload.paneID] = auxiliaryState
-                cancelPendingReadyStatus(for: PaneReference(worklaneID: worklane.id, paneID: payload.paneID))
+                cancelPendingReadyStatus(for: payload.paneID)
                 recomputePresentation(for: payload.paneID, in: &worklane)
                 worklanes[worklaneIndex] = worklane
                 let impacts = auxiliaryInvalidation(for: payload.paneID, previousWorklane: previousWorklane, nextWorklane: worklane)
@@ -627,6 +723,9 @@ extension WorklaneStore {
                     case .promptIdle:
                         auxiliaryState.terminalProgress = nil
                         auxiliaryState.agentStatus = nil
+                        // The sweep trusts the reducer, so a weak session left
+                        // here would write this status straight back.
+                        auxiliaryState.agentReducerState.clearWeakCodexSessions()
                         if existingStatus.tool == .codex {
                             auxiliaryState.raw.codexCurrentRunHasObservedActivity = false
                         }
@@ -731,7 +830,7 @@ extension WorklaneStore {
                     in: &worklane
                 )
             }
-        case .paneRootPID:
+        case .agentMetadata, .paneRootPID:
             break
         case .paneContext:
             guard let paneContext = payload.paneContext else {
@@ -765,6 +864,10 @@ extension WorklaneStore {
         )
 
         recomputePresentation(for: payload.paneID, in: &worklane)
+        if payload.signalKind == .lifecycle, payload.lifecycleEvent == .interrupt {
+            // Roll back the "Agent ready" the idle transition requested.
+            clearReadyStatusIfNeeded(for: payload.paneID, in: &worklane)
+        }
         let forceGitContextRefreshOnCompletion = agentCompletionRequiresGitContextRefresh(
             previousWorklane: previousWorklane,
             nextWorklane: worklane,
@@ -908,13 +1011,15 @@ extension WorklaneStore {
         switch event {
         case .userInterrupted, .commandFinished, .userSubmittedInput, .progressReport:
             return true
-        case .shellReady, .desktopNotification, .userEditedInput, .surfaceClosed:
+        case .shellReady, .desktopNotification, .userEditedInput, .userPasteHold, .surfaceClosed, .openURL:
             return false
         }
     }
 
     private static func codexRestartEventDescription(_ event: TerminalEvent) -> String {
         switch event {
+        case .openURL:
+            return "openURL"
         case .shellReady:
             return "shellReady"
         case .progressReport(let report):
@@ -929,6 +1034,8 @@ extension WorklaneStore {
             return "userEditedInput"
         case .userSubmittedInput:
             return "userSubmittedInput"
+        case .userPasteHold(let hold):
+            return "userPasteHold:\(hold)"
         case .surfaceClosed:
             return "surfaceClosed"
         }
@@ -972,11 +1079,13 @@ extension WorklaneStore {
             || auxiliaryState.raw.codexCurrentRunHasObservedActivity
             || auxiliaryState.raw.lastDesktopNotificationText != nil
             || auxiliaryState.raw.codexTranscriptContext != nil
+            || auxiliaryState.raw.agentMetadata != nil
         else {
             return
         }
 
         auxiliaryState.agentStatus = nil
+        auxiliaryState.raw.agentMetadata = nil
         auxiliaryState.agentReducerState = PaneAgentReducerState()
         auxiliaryState.terminalProgress = nil
         auxiliaryState.raw.wantsReadyStatus = false
@@ -1151,7 +1260,7 @@ extension WorklaneStore {
             return state == .starting || state == .running || state == .needsInput
         case .pid:
             return payload.pidEvent == .attach
-        case .shellState, .paneRootPID, .paneContext:
+        case .agentMetadata, .shellState, .paneRootPID, .paneContext:
             return false
         }
     }
@@ -1191,7 +1300,33 @@ extension WorklaneStore {
     }
 
     func clearStaleAgentSessions() {
-        clearStaleAgentSessions(sweepContext: AgentSessionSweepContext())
+        // The sweep's fresh probes also replace the payload cache: a payload
+        // reconciling a probe older than the sweep's would undo what it saw.
+        clearStaleAgentSessions(sweepContext: foregroundAgentContext(forcingRefresh: true))
+    }
+
+    /// Shared by every payload inside one agent turn and by the sweep. Without
+    /// it each hook walked the pane's entire process tree synchronously on the
+    /// main actor. There is one current context and each caches a pane's probe
+    /// once, so a pane never reconciles a probe older than the last it used.
+    func foregroundAgentContext(forcingRefresh: Bool = false) -> AgentSessionSweepContext {
+        let now = currentDateProvider()
+        if !forcingRefresh, let cached = cachedForegroundAgentContext,
+           now.timeIntervalSince(cached.stamp) < foregroundAgentContextTTL {
+            return cached.context
+        }
+        let context = AgentSessionSweepContext(foregroundAgentResolver: foregroundAgentResolver)
+        cachedForegroundAgentContext = (context, now)
+        return context
+    }
+
+    private func refreshForegroundAgent(in raw: inout PaneRawState, context: AgentSessionSweepContext) {
+        guard raw.shellContext?.scope != .remote, raw.foregroundSSHDestination == nil else {
+            raw.foregroundAgentSnapshot = nil
+            return
+        }
+        guard let rootPID = raw.paneRootPID, let snapshot = context.foregroundAgent(rootPID: rootPID) else { return }
+        raw.reconcileForegroundAgent(snapshot)
     }
 
     func clearStaleAgentSessions(sweepContext: AgentSessionSweepContext) {
@@ -1201,7 +1336,26 @@ extension WorklaneStore {
             let previousWorklane = worklane
             var changedPaneIDs = Set<PaneID>()
 
-            for (paneID, aux) in worklane.auxiliaryStateByPaneID {
+            for (paneID, previousAux) in worklane.auxiliaryStateByPaneID {
+                var aux = previousAux
+                refreshForegroundAgent(in: &aux.raw, context: sweepContext)
+                if aux != previousAux {
+                    worklane.auxiliaryStateByPaneID[paneID] = aux
+                    changedPaneIDs.insert(paneID)
+                    recomputePresentation(for: paneID, in: &worklane)
+                }
+                if var metadata = aux.raw.agentMetadata {
+                    let remainsLive = metadata.refresh(
+                        isProcessAlive: sweepContext.isProcessAlive(pid:),
+                        localRuntimeFilesAvailable: aux.raw.shellContext?.scope != .remote && aux.raw.foregroundSSHDestination == nil
+                    )
+                    let refreshed = remainsLive ? metadata : nil
+                    if refreshed != aux.raw.agentMetadata {
+                        worklane.auxiliaryStateByPaneID[paneID]?.raw.agentMetadata = refreshed
+                        changedPaneIDs.insert(paneID)
+                        recomputePresentation(for: paneID, in: &worklane)
+                    }
+                }
                 if !aux.agentReducerState.sessionsByID.isEmpty {
                     var reducerState = aux.agentReducerState
                     reducerState.sweep(now: now, isProcessAlive: sweepContext.isProcessAlive(pid:))
@@ -1321,7 +1475,7 @@ extension WorklaneStore {
         }
 
         let isActivelyViewed = worklane.id == activeWorklaneID
-            && worklane.paneStripState.focusedPaneID == paneID
+            && worklane.focusedPaneID == paneID
         let shellActivity = worklane.auxiliaryStateByPaneID[paneID]?.agentStatus?.shellActivityState.rawValue ?? "unknown"
         let progressState = worklane.auxiliaryStateByPaneID[paneID]?.terminalProgress?.state
         let progressLabel = progressState.map(String.init(describing:)) ?? "none"
@@ -1548,7 +1702,7 @@ extension WorklaneStore {
         return true
     }
 
-    private static func trimmedShellCommand(_ value: String?) -> String? {
+    static func trimmedShellCommand(_ value: String?) -> String? {
         guard let value else {
             return nil
         }

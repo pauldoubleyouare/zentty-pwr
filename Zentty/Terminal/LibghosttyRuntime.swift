@@ -14,8 +14,24 @@ enum LibghosttySurfaceActionPayload: Equatable {
     case searchSelected(Int)
     case scrollbar(total: UInt64, offset: Double, len: UInt64)
     case cellSize(width: UInt32, height: UInt32)
-    case openURL(String)
+    case openURL(String, kind: TerminalOpenURLKind)
     case mouseShape(ghostty_action_mouse_shape_e)
+}
+
+extension TerminalOpenURLKind {
+    /// Anything unrecognized maps to `unknown`, the untrusted default.
+    init(_ kind: ghostty_action_open_url_kind_e) {
+        switch kind {
+        case GHOSTTY_ACTION_OPEN_URL_KIND_TEXT:
+            self = .text
+        case GHOSTTY_ACTION_OPEN_URL_KIND_HTML:
+            self = .html
+        case GHOSTTY_ACTION_OPEN_URL_KIND_OSC8:
+            self = .osc8
+        default:
+            self = .unknown
+        }
+    }
 }
 
 func copyLibghosttySurfaceActionPayload(from action: ghostty_action_s) -> LibghosttySurfaceActionPayload? {
@@ -86,7 +102,7 @@ func copyLibghosttySurfaceActionPayload(from action: ghostty_action_s) -> Libgho
         guard let urlString = String(data: data, encoding: .utf8), !urlString.isEmpty else {
             return nil
         }
-        return .openURL(urlString)
+        return .openURL(urlString, kind: TerminalOpenURLKind(openURL.kind))
     case GHOSTTY_ACTION_MOUSE_SHAPE:
         return .mouseShape(action.action.mouse_shape)
     default:
@@ -209,7 +225,9 @@ private func libghosttyActionCallback(
 
     let owner = Unmanaged<LibghosttySurface>.fromOpaque(userdata).takeUnretainedValue()
     guard let payload = copyLibghosttySurfaceActionPayload(from: action) else {
-        return false
+        // Claim an open-URL we could not decode: declining it would let libghostty fall back to
+        // its own opener and skip TerminalOpenURLPolicy.
+        return action.tag == GHOSTTY_ACTION_OPEN_URL
     }
     owner.recordActionCallback(payload: payload)
 
@@ -261,6 +279,7 @@ final class LibghosttyRuntime: LibghosttyRuntimeProviding {
         guard initResult == GHOSTTY_SUCCESS else {
             throw Error.initializationFailed(initResult)
         }
+        Self.normalizeLocaleAfterGhosttyInit()
 
         guard let config = ghostty_config_new() else {
             throw Error.configCreationFailed
@@ -364,11 +383,11 @@ final class LibghosttyRuntime: LibghosttyRuntimeProviding {
         ghostty_set_window_background_blur(app, Unmanaged.passUnretained(window).toOpaque())
     }
 
-    private static let localOverridePath = NSTemporaryDirectory() + "zentty-ghostty-local-overrides.conf"
-    private static let concreteThemeOverridePath = NSTemporaryDirectory() + "zentty-ghostty-concrete-theme-override.conf"
-    private static let builtInThemeOverridePath = NSTemporaryDirectory() + "zentty-ghostty-built-in-theme-override.conf"
-    private static let transparentOverridePath = NSTemporaryDirectory() + "zentty-ghostty-transparent-override.conf"
-    private static let paddingPolicyOverridePath = NSTemporaryDirectory() + "zentty-ghostty-padding-policy-override.conf"
+    private static let localOverridePath = NSTemporaryDirectory() + ZenttyBuildFlavor.current.ghosttyTempFilePrefix + "local-overrides.conf"
+    private static let concreteThemeOverridePath = NSTemporaryDirectory() + ZenttyBuildFlavor.current.ghosttyTempFilePrefix + "concrete-theme-override.conf"
+    private static let builtInThemeOverridePath = NSTemporaryDirectory() + ZenttyBuildFlavor.current.ghosttyTempFilePrefix + "built-in-theme-override.conf"
+    private static let transparentOverridePath = NSTemporaryDirectory() + ZenttyBuildFlavor.current.ghosttyTempFilePrefix + "transparent-override.conf"
+    private static let paddingPolicyOverridePath = NSTemporaryDirectory() + ZenttyBuildFlavor.current.ghosttyTempFilePrefix + "padding-policy-override.conf"
 
     private static let defaultWindowPadding = 10
     private static let minimumWindowPadding = 6
@@ -787,7 +806,8 @@ final class LibghosttyRuntime: LibghosttyRuntimeProviding {
             read_clipboard_cb: libghosttyReadClipboardCallback,
             confirm_read_clipboard_cb: libghosttyConfirmReadClipboardCallback,
             write_clipboard_cb: libghosttyWriteClipboardCallback,
-            close_surface_cb: libghosttyCloseSurfaceCallback
+            close_surface_cb: libghosttyCloseSurfaceCallback,
+            vsync_request_cb: LibghosttyVsyncDriver.isSupported ? libghosttyVsyncRequestCallback : nil
         )
     }
 
@@ -813,6 +833,14 @@ final class LibghosttyRuntime: LibghosttyRuntimeProviding {
             return
         }
         ghostty_app_keyboard_changed(app)
+    }
+
+    /// ghostty_init runs setlocale(LC_ALL, "") with the user's locale. With a
+    /// comma-decimal LC_NUMERIC (nl_BE, de_DE, fr_FR, ...) AppKit resolves
+    /// SF Symbols as empty 2x2pt images for the rest of the process. The
+    /// terminal only needs LC_CTYPE for UTF-8, so put numerics back to "C".
+    static func normalizeLocaleAfterGhosttyInit() {
+        setlocale(LC_NUMERIC, "C")
     }
 
     private static func configureLogLevelIfNeeded() {
@@ -865,49 +893,197 @@ final class LibghosttyRuntime: LibghosttyRuntimeProviding {
     }
 }
 
+private func libghosttyVsyncRequestCallback(userdata: UnsafeMutableRawPointer?, active: Bool) {
+    guard let userdata else {
+        return
+    }
+
+    let owner = Unmanaged<LibghosttySurface>.fromOpaque(userdata).takeUnretainedValue()
+    owner.vsyncDriver?.requestFromRenderer(active)
+}
+
 private func libghosttyReadClipboardCallback(
     userdata: UnsafeMutableRawPointer?,
     location: ghostty_clipboard_e,
-    state: UnsafeMutableRawPointer?
-) -> Bool {
+    state: UnsafeMutableRawPointer?,
+    mimes: UnsafePointer<UnsafePointer<CChar>?>?,
+    mimesLen: Int,
+    list: Bool
+) -> ghostty_clipboard_read_result_e {
     guard
         let userdata,
         let surface = Unmanaged<LibghosttySurface>.fromOpaque(userdata).takeUnretainedValue().surface,
-        let pasteboard = NSPasteboard.ghostty(location),
-        let content = TerminalClipboard.pastedContent(from: pasteboard)
+        let pasteboard = NSPasteboard.ghostty(location)
     else {
-        return false
+        return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
     }
 
-    let string: String
-    switch content {
-    case .text(let text):
-        string = text
-    case .filePath(let path):
-        string = path
+    // libghostty names exactly the representations it wants; text-like types
+    // always arrive as "text/plain". Only read those.
+    var contents: [LibghosttyClipboardContent] = []
+    var seen = Set<String>()
+    for index in 0..<(mimes == nil ? 0 : mimesLen) {
+        guard let pointer = mimes?[index] else {
+            continue
+        }
+        let mime = String(cString: pointer)
+        guard seen.insert(mime).inserted,
+              let data = pasteboard.libghosttyData(forMime: mime) else {
+            continue
+        }
+        contents.append(LibghosttyClipboardContent(mime: mime, data: data))
     }
 
-    string.withCString { pointer in
-        ghostty_surface_complete_clipboard_request(surface, pointer, state, false)
+    let available = list ? pasteboard.libghosttyAvailableMimes() : []
+    if contents.isEmpty && !list {
+        return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
     }
-    return true
+
+    completeLibghosttyClipboardRequest(
+        surface,
+        contents: contents,
+        available: available,
+        state: state,
+        confirmed: false
+    )
+    return GHOSTTY_CLIPBOARD_READ_STARTED
 }
 
 private func libghosttyConfirmReadClipboardCallback(
     userdata: UnsafeMutableRawPointer?,
-    string: UnsafePointer<CChar>?,
+    confirm: UnsafePointer<ghostty_clipboard_confirm_s>?,
     state: UnsafeMutableRawPointer?,
-    _: ghostty_clipboard_request_e
+    request: ghostty_clipboard_request_e
 ) {
-    guard
-        let userdata,
-        let surface = Unmanaged<LibghosttySurface>.fromOpaque(userdata).takeUnretainedValue().surface,
-        let string
-    else {
+    guard let userdata else {
+        return
+    }
+    let owner = Unmanaged<LibghosttySurface>.fromOpaque(userdata).takeUnretainedValue()
+    guard let surface = owner.surface else {
+        return
+    }
+    guard let confirm = confirm?.pointee, let kind = TerminalClipboardRequestKind(request) else {
+        ghostty_surface_deny_clipboard_request(surface, state)
         return
     }
 
-    ghostty_surface_complete_clipboard_request(surface, string, state, true)
+    var contents: [LibghosttyClipboardContent] = []
+    for index in 0..<(confirm.contents == nil ? 0 : confirm.contents_len) {
+        guard let content = confirm.contents?[index], let mime = content.mime else {
+            continue
+        }
+        contents.append(LibghosttyClipboardContent(mime: String(cString: mime), data: content.dataValue))
+    }
+
+    var available: [String] = []
+    for index in 0..<(confirm.available == nil ? 0 : confirm.available_len) {
+        if let pointer = confirm.available?[index] {
+            available.append(String(cString: pointer))
+        }
+    }
+
+    let confirmation = TerminalClipboardConfirmation(
+        kind: kind,
+        contents: contents,
+        available: available,
+        canRemember: confirm.can_remember
+    )
+    // A user paste only ever reaches this callback on the main thread, inside the call that started it.
+    let heldPaste = kind == .paste
+        ? MainActorShim.assumeIsolated { owner.holdUserPasteForConfirmation() }
+        : nil
+    // libghostty keeps the request alive until it is completed or denied, so it can outlive this call.
+    let pending = LibghosttyPendingClipboardRequest(state: state)
+    DispatchQueue.main.async { [weak owner] in
+        guard let owner else {
+            heldPaste?.settle(delivered: false)
+            return
+        }
+        TerminalClipboardConfirmationAlert.present(confirmation, window: owner.hostWindow) { [weak owner] allowed, remember in
+            // A pane closed while the prompt was up took its pending requests with it.
+            guard let surface = owner?.surface else {
+                heldPaste?.settle(delivered: false)
+                return
+            }
+            guard allowed else {
+                ghostty_surface_deny_clipboard_request(surface, pending.state)
+                heldPaste?.settle(delivered: false)
+                return
+            }
+            completeLibghosttyClipboardRequest(
+                surface,
+                contents: contents,
+                available: available,
+                state: pending.state,
+                confirmed: true,
+                remember: remember
+            )
+            heldPaste?.settle(delivered: true)
+        }
+    }
+}
+
+/// The opaque request state libghostty hands to the confirm callback. Only ever used on the main
+/// thread, after the callback returns.
+private struct LibghosttyPendingClipboardRequest: @unchecked Sendable {
+    let state: UnsafeMutableRawPointer?
+}
+
+private func completeLibghosttyClipboardRequest(
+    _ surface: ghostty_surface_t,
+    contents: [LibghosttyClipboardContent],
+    available: [String],
+    state: UnsafeMutableRawPointer?,
+    confirmed: Bool,
+    remember: Bool = false
+) {
+    // libghostty copies what it needs during the call, so C copies only have to
+    // live until it returns.
+    var cStrings: [UnsafeMutablePointer<CChar>] = []
+    var cBuffers: [UnsafeMutableRawPointer] = []
+    defer {
+        cStrings.forEach { free($0) }
+        cBuffers.forEach { $0.deallocate() }
+    }
+
+    var cContents: [ghostty_clipboard_content_s] = []
+    for content in contents {
+        guard let mime = strdup(content.mime) else {
+            continue
+        }
+        cStrings.append(mime)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: max(content.data.count, 1), alignment: 1)
+        cBuffers.append(buffer)
+        content.data.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: content.data.count)
+        cContents.append(ghostty_clipboard_content_s(
+            mime: mime,
+            data: buffer.assumingMemoryBound(to: CChar.self),
+            len: content.data.count
+        ))
+    }
+
+    var cAvailable: [UnsafePointer<CChar>?] = []
+    for mime in available {
+        guard let pointer = strdup(mime) else {
+            continue
+        }
+        cStrings.append(pointer)
+        cAvailable.append(UnsafePointer(pointer))
+    }
+
+    cContents.withUnsafeBufferPointer { contentsBuffer in
+        cAvailable.withUnsafeBufferPointer { availableBuffer in
+            var complete = ghostty_clipboard_complete_s(
+                contents: contentsBuffer.baseAddress,
+                contents_len: contentsBuffer.count,
+                available: availableBuffer.baseAddress,
+                available_len: availableBuffer.count,
+                confirmed: confirmed,
+                remember: remember
+            )
+            ghostty_surface_complete_clipboard_request(surface, &complete, state)
+        }
+    }
 }
 
 private func libghosttyWriteClipboardCallback(
@@ -921,15 +1097,12 @@ private func libghosttyWriteClipboardCallback(
         return
     }
 
-    let entries = (0..<len).compactMap { index -> (mime: String, data: String)? in
-        guard
-            let mime = content[index].mime,
-            let data = content[index].data
-        else {
+    let entries = (0..<len).compactMap { index -> LibghosttyClipboardContent? in
+        guard let mime = content[index].mime else {
             return nil
         }
 
-        return (String(cString: mime), String(cString: data))
+        return LibghosttyClipboardContent(mime: String(cString: mime), data: content[index].dataValue)
     }
     guard entries.isEmpty == false else {
         return
@@ -942,7 +1115,11 @@ private func libghosttyWriteClipboardCallback(
         guard let type = NSPasteboard.PasteboardType(mimeType: entry.mime) else {
             continue
         }
-        pasteboard.setString(entry.data, forType: type)
+        if type == .string {
+            pasteboard.setString(String(decoding: entry.data, as: UTF8.self), forType: type)
+        } else {
+            pasteboard.setData(entry.data, forType: type)
+        }
     }
 
     if location == GHOSTTY_CLIPBOARD_STANDARD,
@@ -974,9 +1151,55 @@ private extension NSPasteboard.PasteboardType {
     }
 }
 
+private extension ghostty_clipboard_content_s {
+    /// libghostty's clipboard data is binary-safe and sized by `len`; it is
+    /// not necessarily null-terminated.
+    var dataValue: Data {
+        guard let data, len > 0 else {
+            return Data()
+        }
+        return Data(bytes: data, count: len)
+    }
+}
+
 private extension NSPasteboard {
+    /// The representation libghostty asked for, or nil when the pasteboard
+    /// cannot serve it. "text/plain" keeps Zentty's paste semantics: file URLs
+    /// become escaped paths and images are saved to a temp file path.
+    func libghosttyData(forMime mime: String) -> Data? {
+        if mime == "text/plain" {
+            guard let content = TerminalClipboard.pastedContent(from: self) else {
+                return nil
+            }
+            switch content {
+            case .text(let text), .filePath(let text):
+                return Data(text.utf8)
+            }
+        }
+
+        guard let type = NSPasteboard.PasteboardType(mimeType: mime) else {
+            return nil
+        }
+        return data(forType: type)
+    }
+
+    func libghosttyAvailableMimes() -> [String] {
+        var mimes: [String] = []
+        for type in types ?? [] {
+            let mime: String? = if type == .string {
+                "text/plain"
+            } else {
+                UTType(type.rawValue)?.preferredMIMEType
+            }
+            if let mime, !mimes.contains(mime) {
+                mimes.append(mime)
+            }
+        }
+        return mimes
+    }
+
     static var zenttySelection: NSPasteboard {
-        NSPasteboard(name: .init("be.zenjoy.zentty.selection"))
+        NSPasteboard(name: .init(ZenttyBuildFlavor.current.selectionPasteboardName))
     }
 
     static func ghostty(_ clipboard: ghostty_clipboard_e) -> NSPasteboard? {

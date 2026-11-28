@@ -23,9 +23,46 @@ enum WindowDragSuppressionTarget: Equatable {
     case proxyIcon
 }
 
+enum WindowDragSuppressionHolder: Hashable {
+    /// The pointer rests over the proxy icon.
+    case proxyHover
+    /// The proxy icon view is handling a press the window did not arm.
+    case proxyPress
+    /// The window armed suppression from a mouse event.
+    case armedMouseEvent
+}
+
+/// Reference-counts everyone who needs the window immovable. The baseline is
+/// captured once, by the first holder, so a later holder can never mistake an
+/// earlier holder's suppression for the window's own `isMovable` state.
+struct WindowDragSuppressionLedger: Equatable {
+    private(set) var holders: Set<WindowDragSuppressionHolder> = []
+    private var baseline: Bool?
+
+    /// Returns the `isMovable` value to apply.
+    mutating func acquire(_ holder: WindowDragSuppressionHolder, currentIsMovable: Bool) -> Bool {
+        if holders.isEmpty {
+            baseline = currentIsMovable
+        }
+        holders.insert(holder)
+        return false
+    }
+
+    /// Returns the `isMovable` value to apply, or nil while suppression must stay in force.
+    mutating func release(_ holder: WindowDragSuppressionHolder) -> Bool? {
+        guard holders.remove(holder) != nil, holders.isEmpty else {
+            return nil
+        }
+        defer { baseline = nil }
+        return baseline
+    }
+}
+
 @MainActor
 protocol ProxyWindowDragSuppressionControlling: AnyObject {
     var isProxyWindowDragSuppressionActive: Bool { get }
+    func acquireWindowDragSuppression(_ holder: WindowDragSuppressionHolder)
+    func releaseWindowDragSuppression(_ holder: WindowDragSuppressionHolder)
     func restoreProxySuppression()
 }
 
@@ -35,7 +72,7 @@ private final class ProxyAwareWindow: NSWindow, ProxyWindowDragSuppressionContro
     var proxyMouseDownHandler: ((NSEvent) -> Void)?
     var isProxyWindowDragSuppressionActive: Bool { armedSuppressionTarget != nil }
 
-    private var previousMovableState: Bool?
+    private var dragSuppressionLedger = WindowDragSuppressionLedger()
     private var armedSuppressionTarget: WindowDragSuppressionTarget?
 
     override func sendEvent(_ event: NSEvent) {
@@ -62,8 +99,22 @@ private final class ProxyAwareWindow: NSWindow, ProxyWindowDragSuppressionContro
         }
     }
 
+    func acquireWindowDragSuppression(_ holder: WindowDragSuppressionHolder) {
+        applyMovableState(dragSuppressionLedger.acquire(holder, currentIsMovable: isMovable))
+    }
+
+    func releaseWindowDragSuppression(_ holder: WindowDragSuppressionHolder) {
+        applyMovableState(dragSuppressionLedger.release(holder))
+    }
+
     func restoreProxySuppression() {
         restoreWindowDraggingIfNeeded()
+    }
+
+    private func applyMovableState(_ movable: Bool?) {
+        if let movable, isMovable != movable {
+            isMovable = movable
+        }
     }
 
     private func maybeSuppressWindowDragging(for event: NSEvent) {
@@ -75,24 +126,12 @@ private final class ProxyAwareWindow: NSWindow, ProxyWindowDragSuppressionContro
         }
 
         armedSuppressionTarget = suppressionTarget
-        previousMovableState = isMovable
-        if isMovable {
-            isMovable = false
-        }
+        acquireWindowDragSuppression(.armedMouseEvent)
     }
 
     private func restoreWindowDraggingIfNeeded() {
-        defer {
-            previousMovableState = nil
-            armedSuppressionTarget = nil
-        }
-
-        guard let previousMovableState else {
-            return
-        }
-        if isMovable != previousMovableState {
-            isMovable = previousMovableState
-        }
+        armedSuppressionTarget = nil
+        releaseWindowDragSuppression(.armedMouseEvent)
     }
 
     @discardableResult
@@ -186,7 +225,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private let zoomTrafficLightOverlay = InactiveTrafficLightOverlayView(identifier: "trafficLightOverlay.zoom")
     private var isApplicationActive = true
     private var isWindowKey = true
-    private var shouldBypassNextCloseConfirmation = false
+    /// Runs the app's quit decision when the last window is asked to close.
+    var requestApplicationTermination: () -> Void = { NSApp.terminate(nil) }
     var onWindowDidClose: ((MainWindowController) -> Void)?
     var onWindowAppearanceDidChange: ((NSAppearance?, ZenttyTheme) -> Void)?
     var onCheckForUpdatesRequested: (() -> Void)?
@@ -196,6 +236,18 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     var onMovePaneToNewWorklaneInThisWindowRequested: ((MainWindowController, PaneID) -> Void)?
     var moveToWorklaneCatalogProvider: ((MainWindowController, PaneID) -> WorklaneDestinationCatalog?)?
     var onWorkspaceStateDidChange: (() -> Void)?
+    /// Every main window, for Agent History jumps and forks across windows. Nil: just this one.
+    var agentHistoryHostsProvider: (() -> [any AgentHistoryWindowHost])?
+    /// Every window's worklane store, for the live-session index. Nil: just this window's.
+    var agentHistorySourcesProvider: (() -> [MenuBarWorklaneSource])?
+    /// The Agent History palette's services; nil until the app delegate wires them (tests inject fakes).
+    var agentHistoryServices: AgentHistoryPaletteServices? {
+        get { rootViewController.agentHistoryServices }
+        set { rootViewController.agentHistoryServices = newValue }
+    }
+    /// Settings › Agent History's backend; read when the settings window is first created, so the
+    /// app delegate sets it before any window shows. Nil: the section says history isn't available.
+    var agentHistorySettingsBackend: (any AgentHistorySettingsBackend)?
 
     init(
         windowID: WindowID = WindowID("wd_\(UUID().uuidString.lowercased())"),
@@ -210,7 +262,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         paneLayoutDefaults: UserDefaults = .standard,
         windowIndex: Int = 0,
         initialPaneLayoutFrame: NSRect? = nil,
-        initialWorkspaceState: WindowWorkspaceState? = nil
+        initialWorkspaceState: WindowWorkspaceState? = nil,
+        initialWorkingDirectory: String? = nil
     ) {
         let resolvedConfigStore = configStore ?? AppConfigStore(
             fileURL: AppConfigStore.temporaryFileURL(prefix: "Zentty.MainWindowController"),
@@ -222,7 +275,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         let initialLayoutFrame = initialPaneLayoutFrame ?? initialWindowFrame
         let initialLayoutContext = Self.initialPaneLayoutContext(
             initialFrame: initialLayoutFrame,
-            config: resolvedConfigStore.current
+            config: resolvedConfigStore.current,
+            recipeSidebar: initialWorkspaceState?.sidebar
         )
 
         let rootViewController = RootViewController(
@@ -234,7 +288,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             runtimeRegistry: runtimeRegistry,
             notificationStore: notificationStore,
             initialLayoutContext: initialLayoutContext,
-            initialWorkspaceState: initialWorkspaceState
+            initialWorkspaceState: initialWorkspaceState,
+            initialWorkingDirectory: initialWorkingDirectory
         )
         _ = rootViewController.view
         let window = ProxyAwareWindow(
@@ -244,7 +299,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
 
-        window.title = "Zentty"
+        window.title = ZenttyBuildFlavor.currentDisplayName
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
@@ -319,6 +374,17 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         rootViewController.onCloseWindowRequested = { [weak self] in
             self?.closeWindowBypassingConfirmation()
         }
+        rootViewController.onCloseWindowCommandRequested = { [weak self] in
+            self?.requestClose()
+        }
+        rootViewController.runningQuickActionsClosingWithPane = { [weak self] paneID in
+            guard let self else { return [] }
+            return self.runningOverlayFloats(self.worklaneStore.terminalCheckedPaneIDs(closingWithPane: paneID))
+        }
+        rootViewController.runningQuickActionsClosingWithWorklane = { [weak self] worklaneID in
+            guard let self else { return [] }
+            return self.runningOverlayFloats(self.worklaneStore.terminalCheckedPaneIDs(closingWithWorklane: worklaneID))
+        }
         rootViewController.onWorkspaceStateDidChange = { [weak self] in
             self?.refreshWindowTitle()
             self?.onWorkspaceStateDidChange?()
@@ -372,16 +438,16 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if shouldBypassNextCloseConfirmation {
-            shouldBypassNextCloseConfirmation = false
-            return true
+        // Closing the last window quits, and applicationShouldTerminate owns
+        // that confirmation. Ask it now, while this controller and its runtimes
+        // still exist: a prompt can still be cancelled, and the quit path can
+        // still save the workspace. Quitting takes the window down with it.
+        if (NSApp.delegate as? AppDelegate)?.isLastRegisteredWindow(self) == true {
+            requestApplicationTermination()
+            return false
         }
 
-        let appDelegate = NSApp.delegate as? AppDelegate
-        let isLastWindow = (appDelegate?.windowControllerCount ?? 1) <= 1
-        // When this is the last window, applicationShouldTerminate handles confirmation — skip here to avoid double-prompt.
-        guard !isLastWindow,
-              configStore.current.confirmations.confirmBeforeClosingWindow,
+        guard configStore.current.confirmations.confirmBeforeClosingWindow,
               anyPaneRequiresQuitConfirmation else {
             return true
         }
@@ -396,12 +462,32 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
-            self.closeWindowBypassingConfirmation()
+            self.finishConfirmedClose()
         }
         return false
     }
 
+    /// The other windows can go while this sheet is open. A window that is the
+    /// last one by now quits instead, as `windowShouldClose` would have had it
+    /// from the start, so the final save still finds this controller. Shell
+    /// exits close the window directly and keep their own final-save policy.
+    private func finishConfirmedClose() {
+        guard let appDelegate = NSApp.delegate as? AppDelegate,
+              appDelegate.isLastRegisteredWindow(self) else {
+            closeWindowBypassingConfirmation()
+            return
+        }
+        appDelegate.acceptNextQuitWithoutPrompt()
+        requestApplicationTermination()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        // A window that closes with a sheet attached never runs its completion:
+        // a shell exit under the quit sheet would leave AppKit in terminateLater
+        // for good. Decline them while the panes they ask about still exist.
+        for sheet in window.sheets {
+            window.endSheet(sheet, returnCode: .cancel)
+        }
         rootViewController.cancelAllRemoteImageUploads()
         runtimeRegistry.destroyAll()
         onWindowDidClose?(self)
@@ -476,6 +562,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 openWithService: openWithService,
                 serverOpening: serverOpenService,
                 runtimeErrorReportingEnabled: ErrorReportingRuntimeState.isEnabledForCurrentProcess,
+                agentHistoryBackend: agentHistorySettingsBackend,
                 initialSection: section
             )
             self.settingsWindowController = settingsWindowController
@@ -737,6 +824,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc
+    func toggleFocusedPaneUnread(_ sender: Any?) {
+        handle(.toggleFocusedPaneUnread)
+    }
+
+    @objc
     func cleanCopy(_ sender: Any?) {
         handle(.cleanCopy)
     }
@@ -779,6 +871,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     @objc
     func showCommandPalette(_ sender: Any?) {
         handle(.showCommandPalette)
+    }
+
+    @objc
+    func showAgentHistory(_ sender: Any?) {
+        handle(.showAgentHistory)
     }
 
     @objc
@@ -846,6 +943,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
         }
         rootViewController.navigateToPane(worklaneID: worklaneID, paneID: paneID)
+        worklaneStore.revealOverlayFloatAwaitingNavigation(on: paneID)
     }
 
     /// Selects a pane without activating Zentty or stealing key status. Used
@@ -878,6 +976,19 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         )
     }
 
+    /// Puts the user back where they were before a 1Password prompt pulled
+    /// them to another pane. The prompt is gone by now, so this may make the
+    /// window key when Zentty is the active app; it never activates Zentty.
+    func restoreFocusAfterOnePasswordPrompt(worklaneID: WorklaneID, paneID: PaneID) {
+        if !window.isVisible || window.isMiniaturized {
+            return
+        }
+        if !window.isKeyWindow, NSApp.isActive, !Self.isHostedTestMode {
+            window.makeKeyAndOrderFront(nil)
+        }
+        rootViewController.restoreFocusAfterOnePasswordPrompt(worklaneID: worklaneID, paneID: paneID)
+    }
+
     func containsWorklane(_ worklaneID: WorklaneID) -> Bool {
         rootViewController.containsWorklane(worklaneID)
     }
@@ -899,8 +1010,80 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc
+    func toggleFloat(_ sender: Any?) {
+        handle(.toggleFloat)
+    }
+
+    @objc
+    func minimizeFloat(_ sender: Any?) {
+        handle(.minimizeFloat)
+    }
+
+    @objc
+    func pipFloat(_ sender: Any?) {
+        handle(.pipFloat)
+    }
+
+    @objc
+    func toggleFloatingPanes(_ sender: Any?) {
+        handle(.toggleFloatingPanes)
+    }
+
+    @objc
+    func newFloat(_ sender: Any?) {
+        handle(.newFloat)
+    }
+
+    @objc
+    func cycleFloatFocus(_ sender: Any?) {
+        handle(.cycleFloatFocus)
+    }
+
+    @objc
     func movePaneToNewWindow(_ sender: Any?) {
         onMovePaneToNewWindowRequested?(self, representedPaneID(from: sender) ?? rootViewController.focusedPaneID())
+    }
+
+    @objc
+    func forkAgentConversation(_ sender: Any?) {
+        if let paneID = representedPaneID(from: sender),
+           let worklaneID = rootViewController.worklaneID(containing: paneID) {
+            rootViewController.paneCommands.focusPaneByID(paneID, in: worklaneID)
+        }
+        handle(.pane(.forkAgentConversation))
+    }
+
+    @discardableResult
+    func forkAgentConversation(
+        paneID: PaneID,
+        destination: AgentForkDestination?,
+        sessionOverride: AgentForkSessionOverride? = nil
+    ) throws -> WorklaneStore.AgentForkResult {
+        try rootViewController.paneCommands.forkAgentConversation(
+            paneID: paneID,
+            destination: destination,
+            sessionOverride: sessionOverride
+        )
+    }
+
+    func launchInNewWorklane(_ request: PaneLaunchRequest) -> WorklaneStore.LaunchedPane {
+        rootViewController.paneCommands.launchInNewWorklane(request)
+    }
+
+    func launchInSplitRight(_ request: PaneLaunchRequest) -> WorklaneStore.LaunchedPane? {
+        rootViewController.paneCommands.launchInSplitRight(request)
+    }
+
+    func showToast(message: String) {
+        rootViewController.showToast(message: message)
+    }
+
+    func showToast(message: String, duration: TimeInterval) {
+        rootViewController.showToast(message: message, duration: duration)
+    }
+
+    func showFailureToast(message: String, staysFor displayDuration: TimeInterval) {
+        rootViewController.showFailureToast(message: message, staysFor: displayDuration)
     }
 
     @objc
@@ -935,10 +1118,17 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         )
     }
 
-    func paneCount(in worklaneID: WorklaneID) -> Int {
+    /// Live panes (tiles + floats) in the worklane: moving one out leaves the
+    /// worklane alive while this is above 1.
+    func livePaneCount(in worklaneID: WorklaneID) -> Int {
         rootViewController.worklaneStore.worklanes
             .first(where: { $0.id == worklaneID })?
-            .paneStripState.panes.count ?? 0
+            .allPanes.count ?? 0
+    }
+
+    /// Floats stay in their worklane in v1; move-to-worklane/window is tile-only.
+    func isFloatingPane(_ paneID: PaneID) -> Bool {
+        rootViewController.worklaneStore.worklanes.contains { $0.isFloating(paneID) }
     }
 
     func transferPaneToWorklaneInThisWindow(paneID: PaneID, targetWorklaneID: WorklaneID) {
@@ -965,12 +1155,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     /// (or any context where the right-clicked pane isn't in the active
     /// worklane), pre-select so the transfer targets the right source.
     private func ensureSourceWorklaneActive(for paneID: PaneID, in store: WorklaneStore) {
-        guard let sourceWorklaneID = store.worklanes.first(where: { worklane in
-            worklane.paneStripState.panes.contains { $0.id == paneID }
-        })?.id, sourceWorklaneID != store.activeWorklaneID else {
+        guard let sourceWorklaneIndex = store.worklaneIndex(containingPane: paneID),
+              store.worklanes[sourceWorklaneIndex].id != store.activeWorklaneID else {
             return
         }
-        store.selectWorklane(id: sourceWorklaneID)
+        store.selectWorklane(id: store.worklanes[sourceWorklaneIndex].id)
     }
 
     func extractPaneForCrossWindowTransfer(
@@ -1169,7 +1358,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     /// label windows usefully. Chrome stays unaffected: titleVisibility
     /// remains hidden.
     private func refreshWindowTitle() {
-        let title = rootViewController.activeWorklaneTitle ?? "Zentty"
+        let title = rootViewController.activeWorklaneTitle ?? ZenttyBuildFlavor.currentDisplayName
         if window.title != title {
             window.title = title
         }
@@ -1197,6 +1386,74 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         rootViewController.paneCommands.focusPaneByID(id, in: worklaneID)
     }
 
+    // MARK: - `zentty overlay` (temporary floats)
+
+    /// Opens a temporary float over `paneID`'s worklane or pane, or returns
+    /// the one already open for that owner and placement.
+    @discardableResult
+    func openOverlay(on paneID: PaneID, options: PaneOverlayIPCOptions) throws -> OverlayFloatOpenResult {
+        let placement = rootViewController.overlayFloatPlacement(owner: paneID)
+        return try worklaneStore.openOverlayFloat(
+            on: paneID,
+            request: options.floatRequest,
+            canvas: placement.canvas,
+            ownerFrame: placement.ownerFrame
+        )
+    }
+
+    func showOverlay(on paneID: PaneID) throws {
+        try worklaneStore.showOverlayFloat(targeting: paneID)
+    }
+
+    func closeOverlay(on paneID: PaneID) throws {
+        try worklaneStore.closeOverlayFloat(targeting: paneID)
+    }
+
+    func overlayListJSON(on paneID: PaneID? = nil) throws -> String {
+        try OverlayFloatEntry.json(worklaneStore.overlayFloatEntries(targeting: paneID))
+    }
+
+    // MARK: - `zentty pane float|dock|pip|minimize|restore`, `zentty float`
+
+    func applyFloatAction(_ action: PaneFloatAction, to paneID: PaneID, corner: FloatCorner?) throws {
+        try rootViewController.applyFloatAction(action, to: paneID, corner: corner)
+    }
+
+    func openFloat(
+        from sourcePaneID: PaneID,
+        workingDirectory: String?,
+        command: String?,
+        temporary: Bool
+    ) throws -> PaneID {
+        try rootViewController.openFloatFromCLI(
+            from: sourcePaneID,
+            workingDirectory: workingDirectory,
+            command: command,
+            temporary: temporary
+        )
+    }
+
+    func floatListEntries(in worklaneID: WorklaneID) -> [FloatListEntry] {
+        worklaneStore.floatListEntries(in: worklaneID, windowID: windowID)
+    }
+
+    func setFloatsHidden(_ hidden: Bool, in worklaneID: WorklaneID) throws {
+        try rootViewController.setFloatsHiddenFromCLI(hidden, in: worklaneID)
+    }
+
+    /// Panes among `ids` (overlays, docked or not) whose process would die
+    /// unasked.
+    private func runningOverlayFloats(_ ids: [PaneID]) -> [RunningQuickAction] {
+        ids.compactMap { id in
+            guard runtimeRegistry.runtime(for: id)?.adapter.needsConfirmQuit == true else {
+                return nil
+            }
+            let command = worklaneStore.worklaneIndex(containingPane: id)
+                .flatMap { worklaneStore.worklanes[$0].pane(id: id)?.sessionRequest.nativeCommand }
+            return RunningQuickAction(command: command?.isEmpty == false ? command : nil)
+        }
+    }
+
     func closePane(id: PaneID) {
         rootViewController.paneCommands.closePane(id: id)
     }
@@ -1222,6 +1479,38 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         return true
     }
 
+    /// Types a reply from an agent notification into its pane, but only while
+    /// the agent still sits at its prompt after the turn the notification
+    /// was raised for.
+    /// Uses the same paste + Return path as `submitCommand`.
+    func deliverAgentNotificationReply(
+        _ reply: String,
+        paneID: PaneID,
+        token: String?
+    ) -> AgentNotificationReplyOutcome {
+        guard let worklaneID = worklaneID(containing: paneID) else {
+            return .stale(.paneGone)
+        }
+        let decision = AgentNotificationReplyGuard.decide(
+            worklane: rootViewController.currentWorklane(id: worklaneID),
+            paneID: paneID,
+            paneExists: runtimeRegistry.runtime(for: paneID) != nil,
+            isInlineReplyEnabled: configStore.current.notifications.inlineReply,
+            notificationToken: token,
+            currentToken: rootViewController.notificationReplyToken(worklaneID: worklaneID, paneID: paneID)
+        )
+        if case .stale(let reason) = decision {
+            return .stale(reason)
+        }
+        guard let paste = AgentNotificationReplyText.terminalPaste(for: reply) else {
+            return .emptyReply
+        }
+        guard submitCommand(paste, to: paneID) else {
+            return .stale(.paneGone)
+        }
+        return .delivered(worklaneID: worklaneID)
+    }
+
     func readText(from paneID: PaneID, includeScrollback: Bool, lineLimit: Int?) -> String? {
         guard let runtime = runtimeRegistry.runtime(for: paneID),
               let reader = runtime.adapter as? TerminalTextReading
@@ -1229,6 +1518,30 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             return nil
         }
         return reader.readText(includeScrollback: includeScrollback, lineLimit: lineLimit)
+    }
+
+    /// A live pane's terminal size in cells, used by the tmux shim to report
+    /// `pane_width` / `pane_height`. Nil before the pane's surface exists.
+    func terminalGridSize(for paneID: PaneID) -> (columns: Int, rows: Int)? {
+        guard let runtime = runtimeRegistry.runtime(for: paneID),
+              runtime.cellWidth > 0, runtime.cellHeight > 0 else {
+            return nil
+        }
+        let scale = runtime.hostView.window?.backingScaleFactor ?? window.backingScaleFactor
+        let bounds = runtime.hostView.bounds.size
+        guard scale > 0, bounds.width > 0, bounds.height > 0 else {
+            return nil
+        }
+        return (
+            columns: max(Int(bounds.width * scale / runtime.cellWidth), 1),
+            rows: max(Int(bounds.height * scale / runtime.cellHeight), 1)
+        )
+    }
+
+    /// The live terminal adapter for a pane, or nil before its runtime exists.
+    /// Used by `PaneInputService` for scripted input and screen reads.
+    func terminalAdapter(for paneID: PaneID) -> (any TerminalAdapter)? {
+        runtimeRegistry.runtime(for: paneID)?.adapter
     }
 
     /// Re-load the in-memory `WorklaneStore.teamAnchorByWorklaneID` from disk
@@ -1298,17 +1611,34 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         runtimeRegistry.destroyAll()
     }
 
+    /// Closes through the same confirmation as the title bar button. A plain
+    /// `performClose` would beep whenever the confirmation holds the close back.
+    func requestClose() {
+        guard window.attachedSheet == nil else { return }
+        if windowShouldClose(window) {
+            window.close()
+        }
+    }
+
     func closeWindowBypassingConfirmation() {
-        shouldBypassNextCloseConfirmation = true
         window.close()
     }
 
     var anyPaneRequiresQuitConfirmation: Bool {
-        rootViewController.anyPaneRequiresQuitConfirmation
+        rootViewController.anyPaneRequiresQuitConfirmation || anyOverlayFloatIsRunning
     }
 
     var anyPaneHasRunningProcessForQuitConfirmation: Bool {
-        rootViewController.anyPaneHasRunningProcessForQuitConfirmation
+        rootViewController.anyPaneHasRunningProcessForQuitConfirmation || anyOverlayFloatIsRunning
+    }
+
+    /// An overlay's command often runs without the shell integration
+    /// reporting it (it is the session's native command), so ask the
+    /// terminal, also once the overlay was docked.
+    private var anyOverlayFloatIsRunning: Bool {
+        worklaneStore.worklanes.contains { worklane in
+            !runningOverlayFloats(worklaneStore.terminalCheckedPaneIDs(closingWithWorklane: worklane.id)).isEmpty
+        }
     }
 
     var terminalAppearance: NSAppearance? {
@@ -1873,10 +2203,16 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         return NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
+    /// Restored column widths are absolute points that the store rescales by
+    /// `live readableWidth / seed readableWidth` on the first real layout, so
+    /// a restored window must seed with its own sidebar, not the config's
+    /// last-changed one, or every multi-column worklane drifts wider.
     private static func initialPaneLayoutContext(
         initialFrame: NSRect,
-        config: AppConfig
+        config: AppConfig,
+        recipeSidebar: WorkspaceRecipe.Sidebar? = nil
     ) -> PaneLayoutContext {
+        let sidebar = recipeSidebar?.appConfigSidebar ?? config.sidebar
         let viewportWidth = max(1, initialFrame.width - (ShellMetrics.outerInset * 2))
         let displayClass = PaneDisplayClassResolver.resolve(
             screen: NSScreen.main ?? NSScreen.screens.first,
@@ -1886,13 +2222,13 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         return config.paneLayout.makeLayoutContext(
             displayClass: displayClass,
             viewportWidth: viewportWidth,
-            leadingVisibleInset: SidebarVisibilityController(mode: config.sidebar.visibility)
+            leadingVisibleInset: SidebarVisibilityController(mode: sidebar.visibility)
                 .effectiveLeadingInset(
-                    sidebarWidth: config.sidebar.width,
+                    sidebarWidth: sidebar.width,
                     availableWidth: initialFrame.width
                 ),
             sizing: PaneLayoutSizing.forSidebarVisibility(
-                config.sidebar.visibility,
+                sidebar.visibility,
                 showPaneBorders: config.panes.showBorders
             )
         )
@@ -1959,9 +2295,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     static func initialPaneLayoutContextForRestore(
         initialFrame: NSRect,
-        config: AppConfig
+        config: AppConfig,
+        recipeSidebar: WorkspaceRecipe.Sidebar? = nil
     ) -> PaneLayoutContext {
-        initialPaneLayoutContext(initialFrame: initialFrame, config: config)
+        initialPaneLayoutContext(initialFrame: initialFrame, config: config, recipeSidebar: recipeSidebar)
     }
 
     var workspaceRecipeWindow: WorkspaceRecipe.Window {
@@ -2045,7 +2382,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     var focusedPaneEnvironmentForTesting: [String: String]? {
-        rootViewController.paneStripStateForTesting.focusedPane?.sessionRequest.environmentVariables
+        rootViewController.focusedPaneEnvironmentForTesting
     }
 
     func openWithMenuForTesting() -> NSMenu {
@@ -2098,6 +2435,10 @@ extension MainWindowController: NSMenuItemValidation {
                 return rootViewController.focusedTerminalHasSelection
             case .movePaneToNewWindow:
                 return canMovePaneToNewWindow(paneID: representedPaneID(from: menuItem))
+            case .toggleFocusedPaneUnread:
+                let toggle = rootViewController.focusedPaneUnreadToggle
+                menuItem.title = (toggle ?? .markUnread).title
+                return toggle != nil
             default:
                 return rootViewController.isCommandAvailable(commandID)
             }
@@ -2111,6 +2452,13 @@ extension MainWindowController: NSMenuItemValidation {
             return rootViewController.isCommandAvailable(.splitHorizontally)
         case #selector(addPaneDown(_:)), #selector(addPaneUp(_:)):
             return rootViewController.isCommandAvailable(.splitVertically)
+        case #selector(forkAgentConversation(_:)):
+            // A pane context menu carries the right-clicked pane, which isn't
+            // necessarily the focused one.
+            guard let paneID = representedPaneID(from: menuItem) ?? rootViewController.focusedPaneID() else {
+                return false
+            }
+            return worklaneStore.agentForkAvailability(for: paneID)?.isAvailable == true
         default:
             break
         }

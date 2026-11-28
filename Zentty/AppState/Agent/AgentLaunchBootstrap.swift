@@ -129,18 +129,26 @@ enum AgentLaunchBootstrap {
                 fileManager: fileManager
             )
         case .opencode:
+            let openCodeExecutablePath = resolvedSiblingExecutablePath(
+                executablePath,
+                binaryNames: ["opencode"],
+                siblingName: ".opencode",
+                fileManager: fileManager
+            )
+            let generation = OpenCodeGenerationProbe.generation(
+                executablePath: openCodeExecutablePath,
+                environment: environment
+            )
             return try openCodeFamilyPlan(
                 toolID: AgentBootstrapTool.opencode.id,
                 displayName: "OpenCode",
                 envPrefix: "OPENCODE",
                 configDirName: "opencode",
-                executablePath: resolvedSiblingExecutablePath(
-                    executablePath,
-                    binaryNames: ["opencode"],
-                    siblingName: ".opencode",
-                    fileManager: fileManager
-                ),
-                arguments: request.arguments,
+                executablePath: openCodeExecutablePath,
+                arguments: generation == .v2
+                    ? OpenCodeGeneration.standaloneArguments(request.arguments)
+                    : request.arguments,
+                pluginResourceDirectoryName: generation.pluginResourceDirectoryName,
                 environment: environment,
                 target: target,
                 runtimeDirectoryURL: runtimeDirectoryURL,
@@ -239,6 +247,15 @@ enum AgentLaunchBootstrap {
             )
         case .devin:
             return try devinPlan(
+                executablePath: executablePath,
+                arguments: request.arguments,
+                environment: environment,
+                target: target,
+                runtimeDirectoryURL: runtimeDirectoryURL,
+                fileManager: fileManager
+            )
+        case .muse:
+            return try musePlan(
                 executablePath: executablePath,
                 arguments: request.arguments,
                 environment: environment,
@@ -851,7 +868,7 @@ enum AgentLaunchBootstrap {
     /// a stale ephemeral overlay path. Matches the legacy cache root too, so a
     /// value captured by a long-lived agent before the relocation is still
     /// recognised rather than mistaken for a real user home.
-    private static func isZenttyRuntimeHomePath(_ path: String) -> Bool {
+    static func isZenttyRuntimeHomePath(_ path: String) -> Bool {
         ZenttyRuntimePaths.isRuntimeOverlayPath(path)
     }
 
@@ -860,14 +877,17 @@ enum AgentLaunchBootstrap {
         arguments: [String],
         environment: [String: String]
     ) throws -> AgentLaunchPlan {
-        let passthroughCommands: Set<String> = ["mcp", "config", "api-key"]
         if environment["ZENTTY_CLAUDE_HOOKS_DISABLED"] == "1"
-            || passthroughCommands.contains(arguments.first ?? "") {
+            || ClaudeLaunchPolicy.passthroughReason(in: arguments) != nil {
             return directPlan(
                 executablePath: executablePath,
                 arguments: arguments,
                 unsetEnvironment: ["CLAUDECODE"]
             )
+        }
+
+        if ClaudeLaunchPolicy.isAttach(arguments) {
+            return try claudeAttachPlan(executablePath: executablePath, arguments: arguments)
         }
 
         guard let cliPath = environment["ZENTTY_CLI_BIN"]?.nilIfBlank else {
@@ -878,8 +898,8 @@ enum AgentLaunchBootstrap {
             )
         }
 
-        let hookCommand = "\"\(shellEscapedDoubleQuoted(cliPath))\" ipc agent-event --adapter=claude"
-        let settingsJSON = try compactJSONString([
+        let hookCommand = claudeHookCommand(cliPath: cliPath, environment: environment)
+        var settings: [String: Any] = [
             "hooks": [
                 "SessionStart": claudeSessionStartHookEntries(command: hookCommand, timeout: 10),
                 "Stop": claudeHookEntries(command: hookCommand, timeout: 10),
@@ -892,12 +912,17 @@ enum AgentLaunchBootstrap {
                 "PostToolUseFailure": claudeHookEntries(command: hookCommand, timeout: 5),
                 "PreCompact": claudeHookEntries(command: hookCommand, timeout: 10),
                 "PostCompact": claudeHookEntries(command: hookCommand, timeout: 10),
+                "PostModelSwitch": claudeHookEntries(command: hookCommand, timeout: 5),
                 "TaskCreated": claudeHookEntries(command: hookCommand, timeout: 5),
                 "TaskCompleted": claudeHookEntries(command: hookCommand, timeout: 5),
                 "SubagentStart": claudeHookEntries(command: hookCommand, timeout: 5),
                 "SubagentStop": claudeHookEntries(command: hookCommand, timeout: 5),
             ],
-        ])
+        ]
+        if let teamsEnvironment = claudeAgentTeamsSettingsEnvironment(from: environment) {
+            settings["env"] = teamsEnvironment
+        }
+        let settingsJSON = try compactJSONString(settings)
 
         var plannedArguments = arguments
         let shouldReuseSession = arguments.contains { argument in
@@ -924,6 +949,50 @@ enum AgentLaunchBootstrap {
             setEnvironment: setEnvironment,
             unsetEnvironment: ["CLAUDECODE"],
             preLaunchActions: []
+        )
+    }
+
+    /// Claude Code applies the `env` block of its user settings over the
+    /// process environment, so a user-level
+    /// `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=0` would switch teams off in a
+    /// pane where the Agent teams setting put the tmux shim in place. The
+    /// `--settings` overlay outranks user settings, so it repeats the value
+    /// there. Nil when the pane is not an agent-teams pane.
+    static func claudeAgentTeamsSettingsEnvironment(from environment: [String: String]) -> [String: String]? {
+        guard environment[TmuxShimEnvironment.markerKey] == "1",
+              environment[TmuxShimEnvironment.claudeAgentTeamsKey] == "1"
+        else {
+            return nil
+        }
+        return [TmuxShimEnvironment.claudeAgentTeamsKey: "1"]
+    }
+
+    /// `claude attach <id>` shows a background session in this pane. The
+    /// session's hooks still carry the pane that launched it, so the wrapper
+    /// tells the app to re-home the session here before it execs the client.
+    /// The client's pid (the wrapper's own, kept across exec) marks how long
+    /// the attachment lasts.
+    private static func claudeAttachPlan(
+        executablePath: String,
+        arguments: [String]
+    ) throws -> AgentLaunchPlan {
+        var preLaunchActions: [AgentLaunchAction] = []
+        if let sessionID = ClaudeLaunchPolicy.attachedSessionID(in: arguments) {
+            preLaunchActions.append(AgentLaunchAction(
+                subcommand: "agent-event",
+                arguments: ["--adapter=claude"],
+                standardInput: try compactJSONString([
+                    "hook_event_name": ClaudeLaunchPolicy.attachEventName,
+                    "session_id": sessionID,
+                ])
+            ))
+        }
+        return AgentLaunchPlan(
+            executablePath: executablePath,
+            arguments: arguments,
+            setEnvironment: [:],
+            unsetEnvironment: ["CLAUDECODE"],
+            preLaunchActions: preLaunchActions
         )
     }
 
@@ -1202,6 +1271,7 @@ enum AgentLaunchBootstrap {
         configDirName: String,
         executablePath: String,
         arguments: [String],
+        pluginResourceDirectoryName: String = OpenCodeGeneration.v1.pluginResourceDirectoryName,
         environment: [String: String],
         target: AgentIPCTarget,
         runtimeDirectoryURL: URL,
@@ -1224,7 +1294,7 @@ enum AgentLaunchBootstrap {
 
         if let pluginURL = bundle.resourceURL?
             .appendingPathComponent("opencode", isDirectory: true)
-            .appendingPathComponent("plugins", isDirectory: true)
+            .appendingPathComponent(pluginResourceDirectoryName, isDirectory: true)
             .appendingPathComponent("zentty-opencode-zentty.js", isDirectory: false),
            fileManager.isReadableFile(atPath: pluginURL.path) {
             let overlayDirectoryURL = try prepareToolDirectory(
@@ -1276,6 +1346,13 @@ enum AgentLaunchBootstrap {
                 )
                 setEnvironment["XDG_CONFIG_HOME"] = overlayRoots.configHomeURL.path
                 setEnvironment["XDG_STATE_HOME"] = overlayRoots.stateHomeURL.path
+                // The XDG overlay is only meant for the agent itself. The plugin
+                // hands these originals back to the shells it spawns, so tools like
+                // glab or gh keep finding their real config (#142).
+                setEnvironment[agentRestoreEnvironmentKey] = restoreEnvironmentJSON(
+                    keys: ["XDG_CONFIG_HOME", "XDG_STATE_HOME"],
+                    environment: environment
+                )
                 setEnvironment["\(envPrefix)_TUI_CONFIG"] = overlayConfigURL
                     .appendingPathComponent("tui.json", isDirectory: false)
                     .path
@@ -1382,28 +1459,51 @@ enum AgentLaunchBootstrap {
     ) throws -> String? {
         let overlayHomeURL = overlayDirectoryURL.appendingPathComponent("home", isDirectory: true)
         try fileManager.createDirectory(at: overlayHomeURL, withIntermediateDirectories: true)
+        // Everything but `hooks/` is a symlink, so config.json, settings.json,
+        // sign-in and trust state keep writing through to the real home.
         try symlinkDirectoryContentsSkipping(
             from: sourceHomeURL,
             to: overlayHomeURL,
-            skippingNames: ["config.json"],
+            skippingNames: [copilotHooksDirectoryName],
             fileManager: fileManager
         )
 
-        let overlayConfigURL = overlayHomeURL.appendingPathComponent("config.json", isDirectory: false)
-        let sourceConfigURL = sourceHomeURL.appendingPathComponent("config.json", isDirectory: false)
-        if fileManager.fileExists(atPath: sourceConfigURL.path) {
-            let rawData = try Data(contentsOf: sourceConfigURL)
-            if let mergedData = try copilotMergedConfigJSON(existingData: rawData, cliPath: cliPath) {
-                try mergedData.write(to: overlayConfigURL, options: .atomic)
-            } else {
-                try rawData.write(to: overlayConfigURL, options: .atomic)
+        // Copilot loads user hooks from every `*.json` in `$COPILOT_HOME/hooks/`
+        // (since 0.0.422) and no longer reads hooks from `config.json`. The
+        // overlay gets a real `hooks/` directory holding the user's own hook
+        // files as symlinks plus Zentty's file, so nothing is written into
+        // the user's `~/.copilot/hooks`.
+        let sourceHooksURL = sourceHomeURL.appendingPathComponent(copilotHooksDirectoryName, isDirectory: true)
+        let overlayHooksURL = overlayHomeURL.appendingPathComponent(copilotHooksDirectoryName, isDirectory: true)
+        try fileManager.createDirectory(at: overlayHooksURL, withIntermediateDirectories: true)
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: sourceHooksURL.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            try symlinkDirectoryContentsSkipping(
+                from: sourceHooksURL,
+                to: overlayHooksURL,
+                skippingNames: [copilotHooksFileName],
+                fileManager: fileManager
+            )
+            // A user file that happens to share Zentty's name still loads,
+            // under another name.
+            let collidingUserHooksURL = sourceHooksURL.appendingPathComponent(copilotHooksFileName, isDirectory: false)
+            let renamedUserHooksURL = overlayHooksURL.appendingPathComponent("user-\(copilotHooksFileName)", isDirectory: false)
+            if fileManager.fileExists(atPath: collidingUserHooksURL.path),
+               (try? fileManager.destinationOfSymbolicLink(atPath: renamedUserHooksURL.path)) == nil,
+               !fileManager.fileExists(atPath: renamedUserHooksURL.path) {
+                try fileManager.createSymbolicLink(at: renamedUserHooksURL, withDestinationURL: collidingUserHooksURL)
             }
-        } else {
-            try copilotBaseConfigJSON(cliPath: cliPath).write(to: overlayConfigURL, options: .atomic)
         }
+        try copilotHooksFileJSON(cliPath: cliPath).write(
+            to: overlayHooksURL.appendingPathComponent(copilotHooksFileName, isDirectory: false),
+            options: .atomic
+        )
 
         return overlayHomeURL.path
     }
+
+    private static let copilotHooksDirectoryName = "hooks"
+    private static let copilotHooksFileName = "zentty.json"
 
     /// Rewrite stale per-launch overlay paths in Kimi's shared session index
     /// back to the persistent `~/.kimi-code/sessions/` location.
@@ -1569,7 +1669,7 @@ enum AgentLaunchBootstrap {
         }
     }
 
-    private static func prepareToolDirectory(
+    static func prepareToolDirectory(
         toolID: String,
         target: AgentIPCTarget,
         runtimeDirectoryURL: URL,
@@ -1589,6 +1689,23 @@ enum AgentLaunchBootstrap {
         }
         try fileManager.createDirectory(at: toolURL, withIntermediateDirectories: true)
         return toolURL
+    }
+
+    static let agentRestoreEnvironmentKey = "ZENTTY_AGENT_RESTORE_ENV"
+
+    /// JSON object of each key's pre-overlay value; `null` marks a key the user
+    /// never set, so the plugin unsets it instead of exporting an empty string.
+    private static func restoreEnvironmentJSON(keys: [String], environment: [String: String]) -> String {
+        var object: [String: Any] = [:]
+        for key in keys {
+            object[key] = environment[key]?.nilIfBlank ?? NSNull()
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return "{}"
+        }
+        return json
     }
 
     private static func openCodeFamilySourceStateDirectoryURL(
@@ -1765,58 +1882,29 @@ enum AgentLaunchBootstrap {
         return "sha256:\(hex)"
     }
 
-    private static func copilotBaseConfigJSON(cliPath: String) throws -> Data {
-        let hooks: [String: Any] = [
-            "sessionStart": [copilotHookEntry(cliPath: cliPath, event: "session-start", timeout: 10)],
-            "sessionEnd": [copilotHookEntry(cliPath: cliPath, event: "session-end", timeout: 10)],
-            "userPromptSubmitted": [copilotHookEntry(cliPath: cliPath, event: "user-prompt-submitted", timeout: 10)],
-            "preToolUse": [copilotHookEntry(cliPath: cliPath, event: "pre-tool-use", timeout: 5)],
-            "postToolUse": [copilotHookEntry(cliPath: cliPath, event: "post-tool-use", timeout: 5)],
-            "errorOccurred": [copilotHookEntry(cliPath: cliPath, event: "error-occurred", timeout: 10)],
-        ]
-        return try compactJSONData([
-            "version": 1,
-            "hooks": hooks,
-        ])
-    }
-
-    private static func copilotMergedConfigJSON(existingData: Data, cliPath: String) throws -> Data? {
-        guard let uncommentedData = JSONCRelaxedParse.stripComments(in: existingData),
-              let cleanedData = JSONCRelaxedParse.stripTrailingCommas(in: uncommentedData),
-              var jsonObject = try JSONSerialization.jsonObject(with: cleanedData) as? [String: Any] else {
-            return nil
-        }
-
-        jsonObject["version"] = 1
-        var hooks = jsonObject["hooks"] as? [String: Any] ?? [:]
-
-        let entries: [(String, String, Int)] = [
+    /// `$COPILOT_HOME/hooks/zentty.json`. `notification` carries the
+    /// permission_prompt / elicitation_dialog needs-input signals, `agentStop`
+    /// ends the turn, and the post-tool events resume after either.
+    private static func copilotHooksFileJSON(cliPath: String) throws -> Data {
+        let entries: [(event: String, argument: String, timeout: Int)] = [
             ("sessionStart", "session-start", 10),
             ("sessionEnd", "session-end", 10),
             ("userPromptSubmitted", "user-prompt-submitted", 10),
             ("preToolUse", "pre-tool-use", 5),
             ("postToolUse", "post-tool-use", 5),
+            ("postToolUseFailure", "post-tool-use-failure", 5),
+            ("notification", "notification", 5),
+            ("agentStop", "agent-stop", 10),
             ("errorOccurred", "error-occurred", 10),
         ]
-
-        for (eventName, eventArgument, timeout) in entries {
-            let command = copilotHookCommand(cliPath: cliPath, event: eventArgument)
-            var eventEntries = hooks[eventName] as? [[String: Any]] ?? []
-            let alreadyPresent = eventEntries.contains {
-                ($0["type"] as? String) == "command" && ($0["bash"] as? String) == command
-            }
-            if !alreadyPresent {
-                eventEntries.append([
-                    "type": "command",
-                    "bash": command,
-                    "timeoutSec": timeout,
-                ])
-            }
-            hooks[eventName] = eventEntries
+        var hooks: [String: Any] = [:]
+        for entry in entries {
+            hooks[entry.event] = [copilotHookEntry(cliPath: cliPath, event: entry.argument, timeout: entry.timeout)]
         }
-
-        jsonObject["hooks"] = hooks
-        return try compactJSONData(jsonObject)
+        return try compactJSONData([
+            "version": 1,
+            "hooks": hooks,
+        ])
     }
 
     private static func geminiSystemSettingsSourceURL(
@@ -2038,7 +2126,7 @@ enum AgentLaunchBootstrap {
         return ["CODEX_HOME"]
     }
 
-    private static func isZenttyLaunchCachePath(_ path: String) -> Bool {
+    static func isZenttyLaunchCachePath(_ path: String) -> Bool {
         let components = URL(fileURLWithPath: path, isDirectory: true).pathComponents
         guard components.count >= 3 else {
             return false
@@ -2106,7 +2194,7 @@ enum AgentLaunchBootstrap {
         return (forwarded, source)
     }
 
-    private static func directPlan(
+    static func directPlan(
         executablePath: String,
         arguments: [String],
         unsetEnvironment: [String] = []
@@ -2134,6 +2222,8 @@ enum AgentLaunchBootstrap {
             return ["CLAUDECODE"]
         case .smallHarness:
             return smallHarnessManagedHookEnvironmentKeys
+        case .muse:
+            return museInheritedOverlayKeys(environment: environment)
         case .kimi:
             // A disabled/restore-suppressed launch must still shed a stale
             // overlay home from a pre-fix pane or restore snapshot, or kimi
@@ -2147,6 +2237,37 @@ enum AgentLaunchBootstrap {
         case .amp, .codex, .copilot, .cursor, .droid, .gemini, .opencode, .pi, .omp, .grok, .agy, .hermes, .vibe, .devin, .manifest:
             return []
         }
+    }
+
+    private static let claudeHookRoutingKeys = [
+        "ZENTTY_INSTANCE_SOCKET",
+        "ZENTTY_INSTANCE_ID",
+        "ZENTTY_WINDOW_ID",
+        "ZENTTY_WORKLANE_ID",
+        "ZENTTY_PANE_ID",
+        "ZENTTY_PANE_TOKEN",
+    ]
+
+    /// Claude runs background sessions (`claude --bg`, `claude agents`) under a
+    /// shared per-user daemon, so their hooks inherit the routing variables of
+    /// whichever pane started that daemon. The per-launch `--settings` does
+    /// reach those sessions, so the command carries this launch's routing
+    /// itself instead of relying on the hook's environment (dedene/zentty#121).
+    static func claudeHookCommand(cliPath: String, environment: [String: String]) -> String {
+        let command = "\"\(shellEscapedDoubleQuoted(cliPath))\" ipc agent-event --adapter=claude"
+        let required = ["ZENTTY_WORKLANE_ID", "ZENTTY_PANE_ID", "ZENTTY_PANE_TOKEN"]
+        guard required.allSatisfy({ environment[$0]?.nilIfBlank != nil }) else {
+            return command
+        }
+        // A variable this launch does not have must not leak in from the
+        // daemon either: the pane token is derived from the full set.
+        let unset = claudeHookRoutingKeys
+            .filter { environment[$0]?.nilIfBlank == nil }
+            .map { "-u \($0)" }
+        let set = claudeHookRoutingKeys.compactMap { key in
+            environment[key]?.nilIfBlank.map { "\(key)=\"\(shellEscapedDoubleQuoted($0))\"" }
+        }
+        return (["/usr/bin/env"] + unset + set + [command]).joined(separator: " ")
     }
 
     private static func claudeSessionStartHookEntries(command: String, timeout: Int) -> [[String: Any]] {
@@ -2292,7 +2413,7 @@ enum AgentLaunchBootstrap {
         ]
     }
 
-    private static func shellEscapedDoubleQuoted(_ string: String) -> String {
+    static func shellEscapedDoubleQuoted(_ string: String) -> String {
         string
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -2308,7 +2429,7 @@ enum AgentLaunchBootstrap {
         return string
     }
 
-    private static func compactJSONData(_ object: Any) throws -> Data {
+    static func compactJSONData(_ object: Any) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
     }
 

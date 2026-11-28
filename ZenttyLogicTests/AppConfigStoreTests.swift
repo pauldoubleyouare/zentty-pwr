@@ -98,6 +98,7 @@ final class AppConfigStoreTests: XCTestCase {
             focus_follows_mouse = true
             focus_follows_mouse_delay = "immediate"
             focus_on_1password_prompt = false
+            return_after_1password_prompt = false
             """.write(to: fileURL, atomically: true, encoding: .utf8)
 
         let store = AppConfigStore(
@@ -114,6 +115,7 @@ final class AppConfigStoreTests: XCTestCase {
         XCTAssertTrue(store.current.panes.focusFollowsMouse)
         XCTAssertEqual(store.current.panes.focusFollowsMouseDelay, .immediate)
         XCTAssertFalse(store.current.panes.focusOnOnePasswordPrompt)
+        XCTAssertFalse(store.current.panes.returnAfterOnePasswordPrompt)
     }
 
     func test_store_reads_worklane_placement_from_config_file() throws {
@@ -243,6 +245,38 @@ final class AppConfigStoreTests: XCTestCase {
         )
     }
 
+    /// Agent History waits for a readable file before it trusts the excluded folders, so leaving
+    /// the launch fallback notifies observers even when the file's settings equal the defaults.
+    func test_store_reports_fallback_defaults_until_a_readable_file_loads() throws {
+        final class Count: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored = 0
+            var value: Int { lock.lock(); defer { lock.unlock() }; return stored }
+            func increment() { lock.lock(); stored += 1; lock.unlock() }
+        }
+        let fileURL = temporaryDirectoryURL.appendingPathComponent("config.toml")
+        try "[agent_history]\nexcluded_folders = [\"/secret\"\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        let store = AppConfigStore(
+            fileURL: fileURL,
+            sidebarWidthDefaults: sidebarWidthDefaults,
+            sidebarVisibilityDefaults: sidebarVisibilityDefaults,
+            paneLayoutDefaults: paneLayoutDefaults
+        )
+        XCTAssertTrue(store.isUsingFallbackDefaults)
+        let notifications = Count()
+        _ = store.addObserver { _ in notifications.increment() }
+
+        try AppConfigTOML.encode(store.current).write(to: fileURL, atomically: true, encoding: .utf8)
+        store.reloadFromDisk()
+
+        XCTAssertFalse(store.isUsingFallbackDefaults)
+        XCTAssertEqual(notifications.value, 1, "leaving the fallback notifies even with unchanged settings")
+
+        try "[agent_history]\nexcluded_folders = [\"/secret\"\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        store.reloadFromDisk()
+        XCTAssertFalse(store.isUsingFallbackDefaults, "a file that breaks later keeps the last good settings")
+    }
+
     func test_store_reports_valid_load_for_parseable_and_missing_files() throws {
         // Missing file: store writes a fresh default — counts as valid.
         let missingURL = temporaryDirectoryURL.appendingPathComponent("missing.toml")
@@ -283,6 +317,7 @@ final class AppConfigStoreTests: XCTestCase {
             config.panes.focusFollowsMouse = true
             config.panes.focusFollowsMouseDelay = .immediate
             config.panes.focusOnOnePasswordPrompt = false
+            config.panes.returnAfterOnePasswordPrompt = false
             config.openWith.primaryTargetID = "cursor"
             config.openWith.enabledTargetIDs = ["cursor", "finder"]
             config.errorReporting.enabled = false
@@ -1257,6 +1292,44 @@ final class AppConfigStoreTests: XCTestCase {
         XCTAssertTrue(persisted.contains("[restore]"))
         XCTAssertTrue(persisted.contains("restore_workspace_on_launch = false"))
         XCTAssertFalse(store.current.restore.restoreWorkspaceOnLaunch)
+    }
+
+    func test_store_defaults_restore_scrollback_to_enabled() {
+        let store = AppConfigStore(
+            fileURL: temporaryDirectoryURL.appendingPathComponent("config.toml"),
+            sidebarWidthDefaults: sidebarWidthDefaults,
+            sidebarVisibilityDefaults: sidebarVisibilityDefaults,
+            paneLayoutDefaults: paneLayoutDefaults
+        )
+
+        XCTAssertTrue(store.current.restore.restoreScrollback)
+        XCTAssertTrue(AppConfig.Restore.default.restoreScrollback)
+    }
+
+    func test_store_reads_and_persists_restore_scrollback_preference() throws {
+        let fileURL = temporaryDirectoryURL.appendingPathComponent("config.toml")
+        try """
+        [restore]
+        restore_workspace_on_launch = true
+        scrollback = false
+        """.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let store = AppConfigStore(
+            fileURL: fileURL,
+            sidebarWidthDefaults: sidebarWidthDefaults,
+            sidebarVisibilityDefaults: sidebarVisibilityDefaults,
+            paneLayoutDefaults: paneLayoutDefaults
+        )
+        XCTAssertFalse(store.current.restore.restoreScrollback)
+        XCTAssertTrue(store.current.restore.restoreWorkspaceOnLaunch)
+
+        try store.update { config in
+            config.restore.restoreScrollback = true
+        }
+
+        let persisted = try String(contentsOf: fileURL)
+        XCTAssertTrue(persisted.contains("scrollback = true"))
+        XCTAssertTrue(store.current.restore.restoreScrollback)
     }
 
     func test_store_defaults_agent_teams_to_disabled() {

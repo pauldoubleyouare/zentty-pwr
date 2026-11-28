@@ -121,6 +121,13 @@ enum AgentLifecycleEvent: String, Equatable, Sendable {
     case stopCandidate = "stop-candidate"
     case toolActivity = "tool-activity"
     case turnComplete = "turn-complete"
+    /// The user stopped the turn (Escape / Ctrl-C): idle, but not a
+    /// completion, so no "Agent ready".
+    case interrupt
+    /// Worker and task-list news. Hooks of this kind fire around an open
+    /// prompt without answering it, so they refresh the session's task and
+    /// subagent data then and otherwise read like `update`.
+    case backgroundActivity = "background-activity"
 }
 
 enum PaneAgentState: String, Equatable, Sendable {
@@ -170,6 +177,8 @@ enum WorklaneAttentionState: String, Equatable, Sendable {
     case needsInput
     case unresolvedStop
     case ready
+    /// Manually marked unread ("Check back") idle agent pane.
+    case checkBack
     case running
 }
 
@@ -202,12 +211,20 @@ struct WorklaneArtifactLink: Equatable, Sendable {
 }
 
 struct PaneAgentTaskProgress: Equatable, Sendable {
+    /// What the counts measure: an agent's task list, or a program's
+    /// percentage (`doneCount` of 100).
+    enum Unit: Equatable, Sendable {
+        case tasks
+        case percent
+    }
+
     let doneCount: Int
     let totalCount: Int
     /// Item-level task list in harness order; empty for counts-only updates.
     let items: [PaneAgentTaskItem]
+    let unit: Unit
 
-    init?(doneCount: Int, totalCount: Int, items: [PaneAgentTaskItem] = []) {
+    init?(doneCount: Int, totalCount: Int, items: [PaneAgentTaskItem] = [], unit: Unit = .tasks) {
         guard totalCount > 0 else {
             return nil
         }
@@ -215,6 +232,32 @@ struct PaneAgentTaskProgress: Equatable, Sendable {
         self.totalCount = totalCount
         self.doneCount = min(max(doneCount, 0), totalCount)
         self.items = items
+        self.unit = unit
+    }
+
+    init?(percent: Int) {
+        self.init(doneCount: percent, totalCount: 100, unit: .percent)
+    }
+
+    /// Short readout: "3/5 tasks" or "42%".
+    var readoutText: String {
+        switch unit {
+        case .tasks:
+            return "\(doneCount)/\(totalCount) tasks"
+        case .percent:
+            return "\(doneCount)%"
+        }
+    }
+
+    /// Suffix the status line carries while the progress ring is shown:
+    /// " (3/5)" or " (42%)". The sidebar strips it again and draws the ring.
+    var statusSuffix: String {
+        switch unit {
+        case .tasks:
+            return " (\(doneCount)/\(totalCount))"
+        case .percent:
+            return " (\(doneCount)%)"
+        }
     }
 
     init?(items: [PaneAgentTaskItem]) {
@@ -240,6 +283,8 @@ struct PaneAgentStatus: Equatable, Sendable {
     var origin: AgentSignalOrigin
     var interactionState: PaneInteractionState
     var interactionKind: PaneAgentInteractionKind
+    /// Identity of the stored prompt on screen, while one is.
+    var interactionPromptID: String? = nil
     var confidence: AgentSignalConfidence
     var shellActivityState: PaneShellActivityState
     var trackedPID: Int32?
@@ -261,6 +306,7 @@ struct PaneAgentStatus: Equatable, Sendable {
         origin: AgentSignalOrigin = .compatibility,
         interactionState: PaneInteractionState? = nil,
         interactionKind: PaneAgentInteractionKind? = nil,
+        interactionPromptID: String? = nil,
         confidence: AgentSignalConfidence? = nil,
         shellActivityState: PaneShellActivityState = .unknown,
         trackedPID: Int32? = nil,
@@ -281,6 +327,7 @@ struct PaneAgentStatus: Equatable, Sendable {
         self.origin = origin
         let resolvedInteractionKind = interactionKind ?? (state == .needsInput ? .genericInput : .none)
         self.interactionKind = resolvedInteractionKind
+        self.interactionPromptID = interactionPromptID
         self.interactionState = interactionState ?? (resolvedInteractionKind.requiresHumanAttention ? .awaitingHuman : .none)
         self.confidence = confidence ?? Self.defaultConfidence(for: origin)
         self.shellActivityState = shellActivityState
@@ -421,7 +468,7 @@ struct WorklaneAttentionSummary: Equatable, Sendable {
         switch state {
         case .needsInput, .unresolvedStop:
             return true
-        case .ready, .running:
+        case .ready, .checkBack, .running:
             return false
         }
     }

@@ -80,6 +80,7 @@ struct ZenttyTheme: Equatable {
     let statusNeedsInput: NSColor
     let statusStopped: NSColor
     let statusReady: NSColor
+    let statusCheckBack: NSColor
     let statusIdle: NSColor
     let openWithChromeBackground: NSColor
     let openWithChromeBorder: NSColor
@@ -118,12 +119,18 @@ struct ZenttyTheme: Equatable {
     let sidebarGlassAppearance: ThemeChromeAppearance
     let sidebarGlassOpacity: CGFloat
     let reducedTransparency: Bool
+    /// The window background shows through (background-opacity < 1 and
+    /// Reduce Transparency off). Pane fills are `.clear` then.
+    let isTranslucent: Bool
+    /// Theme background at full opacity. Floats paint it behind their
+    /// terminal so tiles never show through, even in a translucent theme.
+    let paneOpaqueBackdrop: NSColor
     let sidebarSelectionEmphasis: AppConfig.Appearance.SidebarSelectionEmphasis
 
     static let animationDuration: CFTimeInterval = 0.20
 
     static func == (lhs: ZenttyTheme, rhs: ZenttyTheme) -> Bool {
-        [
+        let lhsColors: [NSColor] = [
             lhs.windowBackground, lhs.sidebarBackground, lhs.sidebarBorder, lhs.sidebarShadow,
             lhs.topChromeBackground, lhs.topChromeBorder, lhs.canvasBackground, lhs.canvasBorder,
             lhs.canvasShadow, lhs.contextStripBackground, lhs.contextStripBorder, lhs.worklaneChipBackground, lhs.worklaneChipText,
@@ -150,9 +157,11 @@ struct ZenttyTheme: Equatable {
             lhs.commandPaletteText, lhs.commandPaletteSecondaryText,
             lhs.commandPaletteRowHoverBackground, lhs.commandPaletteRowSelectedBackground,
             lhs.commandPaletteSeparator, lhs.commandPaletteBackdrop,
-            lhs.underlapShadow,
-            lhs.statusRunning, lhs.statusNeedsInput, lhs.statusStopped, lhs.statusReady, lhs.statusIdle,
-        ].map(\.themeToken) == [
+            lhs.underlapShadow, lhs.paneOpaqueBackdrop,
+            lhs.statusRunning, lhs.statusNeedsInput, lhs.statusStopped, lhs.statusReady, lhs.statusCheckBack,
+            lhs.statusIdle,
+        ]
+        let rhsColors: [NSColor] = [
             rhs.windowBackground, rhs.sidebarBackground, rhs.sidebarBorder, rhs.sidebarShadow,
             rhs.topChromeBackground, rhs.topChromeBorder, rhs.canvasBackground, rhs.canvasBorder,
             rhs.canvasShadow, rhs.contextStripBackground, rhs.contextStripBorder, rhs.worklaneChipBackground, rhs.worklaneChipText,
@@ -179,12 +188,20 @@ struct ZenttyTheme: Equatable {
             rhs.commandPaletteText, rhs.commandPaletteSecondaryText,
             rhs.commandPaletteRowHoverBackground, rhs.commandPaletteRowSelectedBackground,
             rhs.commandPaletteSeparator, rhs.commandPaletteBackdrop,
-            rhs.underlapShadow,
-            rhs.statusRunning, rhs.statusNeedsInput, rhs.statusStopped, rhs.statusReady, rhs.statusIdle,
-        ].map(\.themeToken)
+            rhs.underlapShadow, rhs.paneOpaqueBackdrop,
+            rhs.statusRunning, rhs.statusNeedsInput, rhs.statusStopped, rhs.statusReady, rhs.statusCheckBack,
+            rhs.statusIdle,
+        ]
+        // Sidebar rows compare themes on every metadata tick. Copies of one
+        // theme share their color objects, so identity settles the common case
+        // without converting every color to a token string.
+        let colorsMatch = zip(lhsColors, rhsColors).allSatisfy { $0 === $1 }
+            || lhsColors.map(\.themeToken) == rhsColors.map(\.themeToken)
+        return colorsMatch
             && lhs.sidebarGlassAppearance == rhs.sidebarGlassAppearance
             && lhs.sidebarGlassOpacity == rhs.sidebarGlassOpacity
             && lhs.reducedTransparency == rhs.reducedTransparency
+            && lhs.isTranslucent == rhs.isTranslucent
             && lhs.sidebarSelectionEmphasis == rhs.sidebarSelectionEmphasis
     }
 
@@ -240,6 +257,8 @@ struct ZenttyTheme: Equatable {
                 .mixed(towards: startupSurfaceBase, amount: 0.10)
 
         self.reducedTransparency = reduceTransparency
+        self.isTranslucent = isTranslucent
+        paneOpaqueBackdrop = background.withAlphaComponent(1)
         sidebarGlassAppearance = background.isDarkThemeColor ? .dark : .light
         startupSurface = isTranslucent ? .clear : startupSurfaceBase
         windowBackground = startupSurfaceBase
@@ -312,10 +331,13 @@ struct ZenttyTheme: Equatable {
             ?? foreground.mixed(towards: NSColor(srgbRed: 1.0, green: 0.30, blue: 0.30, alpha: 1), amount: 0.82)
         let paletteGreen = ((isDark ? palette[10] : palette[2]) ?? palette[2])?.srgbClamped
             ?? foreground.mixed(towards: NSColor(srgbRed: 0.30, green: 0.85, blue: 0.40, alpha: 1), amount: 0.82)
+        let paletteMagenta = ((isDark ? palette[13] : palette[5]) ?? palette[5])?.srgbClamped
+            ?? foreground.mixed(towards: NSColor(srgbRed: 0.80, green: 0.45, blue: 0.95, alpha: 1), amount: 0.82)
         statusRunning = paletteBlue
         statusNeedsInput = paletteYellow
         statusStopped = paletteRed
         statusReady = paletteGreen
+        statusCheckBack = paletteMagenta
         statusIdle = accent.withAlphaComponent(isDark ? 0.54 : 0.48)
 
         // Selected-row chrome. `.subtle` keeps the historical recessed fill

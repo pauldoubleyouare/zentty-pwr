@@ -34,6 +34,10 @@ Useful options:
 - `--scenarios smoke` runs only smoke coverage.
 - `--strict` treats missing binaries/auth as failures instead of skips.
 - `--no-build --app-path /Applications/Zentty.app` uses an existing app bundle.
+- `--signing auto|team|ad-hoc` controls how the bench build is signed. `auto`
+  (the default) signs with the project's development team when the keychain
+  has an Apple Development identity for it, and falls back to ad-hoc signing
+  otherwise, so contributors outside the team can build without a certificate.
 - `--run-dir /tmp/zentty-agent-bench` writes traces to a fixed location.
 
 Each run writes `trace.jsonl`, per-agent terminal logs, `summary.json`, and
@@ -54,6 +58,7 @@ hook, and terminal observations.
     `missing-scripted-input`.
   - resume failures: `resume-no-session`, `resume-no-marker`,
     `resume-not-found`.
+  - routing failures: `wrong-pane-routing`.
   - process outcomes: `process-timeout`, `agent-refusal`.
   - skips: `auth-skip`, `binary-skip`, `missing-wrapper`, `scenario-skip`
     (each is a skip in normal mode and a failure under `--strict`).
@@ -116,6 +121,60 @@ every Agent tool call asynchronously:
   `agent_id`s and every stop must match a start. A violation reports
   `missing-nested-subagent`.
 
+`subagents_workflow` (Claude only) runs a two-agent workflow and sets
+`workflow_contract_required: true`: `SubagentStart` must arrive before the
+agent's files exist, and a later hook from inside the agent must see them under
+`subagents/workflows/<run id>/`. A violation reports `workflow-contract`.
+
+The bench stands in for the app, so it never runs the Swift adapters or the
+registry. Instead this scenario writes `claude-workflow-trace.jsonl` to the run
+directory: each hook plus the files present when it arrived. The headless test
+`test_claude_workflow_hook_trace_recorded_by_agent_bench_replays_through_the_registry`
+replays `fixtures/claude-workflow-trace.jsonl` through the real code. To check a
+fresh recording, set `TEST_RUNNER_ZENTTY_BENCH_WORKFLOW_TRACE=<trace>` on
+`xcodebuild test`, and replace the fixture when a Claude bump changes the trace.
+
+`approval`, `approval_then_work`, `approval_agent_tool`,
+`approval_during_subagent`, `approval_overlap_agents` and
+`approval_overlap_worker` (Claude only) answer real permission dialogs and set
+`hook_trace: true`, which writes `claude-<scenario>-hook-trace.jsonl` to the run
+directory: each hook in order with the terminal titles and scripted inputs
+around it. `sanitized_hook_trace` keeps the fields the adapter reads, swaps ids
+for aliases and paths for `$SESSION`, `$REPO`, `$SCRATCH` and `$HOME`, and drops
+file contents and tool output. `ClaudeHookTraceReplayTests` replays the copies
+in `fixtures/` through the real adapter, session store and `WorklaneStore`. To
+check a fresh recording, copy it over the fixture with the same name.
+
+Two traps in these scenarios: a `--settings` flag on the command line replaces
+the hook overlay and silences every hook, so use `repo_files_by_scenario` for
+permission rules. And a bare `SubagentStop` can be one of Claude's internal
+forks with an empty `agent_type`, so require `SubagentStop:<agent type>`.
+
+Scripted inputs match the terminal stream with cursor moves read as spaces,
+because Claude and Codex draw word gaps that way. `after_previous` matches only
+output since the last input, for a dialog that repeats an earlier one's words.
+
+Codex `tasks` turns on `update_plan` with `tools.update_plan={enabled=true}`.
+The tool is off by default in Codex 0.167, so a default session has no plan and
+sends no plan hook. Its approval scenarios use `on-request`, since `untrusted`
+is gone, and `approval` sets `approvals_reviewer="user"` so a configured review
+agent cannot answer the dialog.
+
+`greeting_first_turn` and `multi_turn` (Muse only) drive the interactive TUI
+and set `title_spinner_phases: true`, which reads a title with a leading
+braille spinner frame (`⠋ repo`) as `running` and any other title as `idle`.
+Zentty ends Muse turns when that spinner settles, because Muse's hooks miss
+the turn end in two ways (Muse Code 1.4.7):
+
+- `greeting_first_turn` types `hello!` as the first prompt. Muse answers it
+  without a model step and fires `UserPromptSubmit` but never `Stop`.
+- `multi_turn` runs two prompts. After each root `Stop`, the `goal-reminder`
+  and `verify-reminder` threads keep the TUI on "Double checking" for several
+  seconds; the spinner only settles once they finish.
+
+Both require `running` then `idle` per turn, so they fail if Muse stops
+animating its title or leaves the spinner on after a turn.
+
 `event_order` is generic: each entry is a `[before, after]` pair of hook event
 names, checked against the scenario's own hook records after the required
 events pass.
@@ -124,3 +183,24 @@ events pass.
 e.g. Claude's `tasks` sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` because the
 TaskCreate/TaskUpdate tools are gated on it and `--setting-sources
 project,local` skips user-level settings that would otherwise enable them.
+
+`background_routing` (Claude only, `daemon_pane_routing: true`) guards the
+shared-daemon bug from dedene/zentty#121. Claude runs `claude --bg` sessions
+under one per-user daemon that keeps the environment of whichever pane started
+it. The scenario starts that daemon with the real binary under a foreign pane
+identity, then launches `claude --bg` through the wrapper as the bench pane.
+Every captured hook must carry the bench pane and worklane, and none may keep
+the starter's `ZENTTY_CLAUDE_PID`; a violation reports `wrong-pane-routing`.
+
+It then runs `claude attach <id>` through the wrapper from a third pane. The
+attach client fires no hooks, so the wrapper must send one `ZenttyAttach`
+event naming the session, from the attaching pane and with the client's pid.
+That event is what lets the app move the session to the attaching pane.
+
+It starts and stops the per-user Claude daemon, so it is not part of any
+default sweep and skips (`scenario-skip`) when a daemon or background session
+is already running. It makes two short model calls. Run it on its own:
+
+```sh
+python3 scripts/agent-bench/agent_bench.py run --agents claude --scenarios background_routing
+```

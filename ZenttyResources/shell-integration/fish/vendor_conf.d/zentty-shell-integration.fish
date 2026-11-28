@@ -31,6 +31,17 @@ if set -q ZENTTY_FISH_INTEGRATION_LOADED
 end
 set -g ZENTTY_FISH_INTEGRATION_LOADED 1
 
+# A pane restored after relaunch carries its previous output in a file Zentty
+# wrote on quit. Print it once, before the first prompt, and drop the variable
+# so nothing started from this shell sees it. The file is only ever printed.
+if set -q ZENTTY_RESTORED_SCROLLBACK_FILE
+    set -l _zentty_restored_file $ZENTTY_RESTORED_SCROLLBACK_FILE
+    set -e ZENTTY_RESTORED_SCROLLBACK_FILE
+    if test -n "$_zentty_restored_file" -a -f "$_zentty_restored_file" -a -r "$_zentty_restored_file"
+        command cat -- $_zentty_restored_file 2>/dev/null
+    end
+end
+
 set -g _zentty_shell_activity_last ""
 
 function _zentty_print_tty
@@ -98,6 +109,39 @@ function _zentty_real_binary_candidates
     _zentty_wrapper_binary_candidates $argv[1]
 end
 
+# `mise run` / `mise x` build their child PATH as [entries before mise's first
+# shims dir] + [tool dirs] + [the rest], so a project's tool dir lands ahead of
+# the wrappers and the agent starts unwrapped (#142). Marking that boundary
+# right after the wrappers keeps them first. The system shims dir only serves
+# as the marker while it does not exist, so command lookup is unchanged.
+function _zentty_mise_shims_marker
+    set -l data_dir /usr/local/share/mise
+    if set -q MISE_SYSTEM_DATA_DIR; and test -n "$MISE_SYSTEM_DATA_DIR"
+        set data_dir $MISE_SYSTEM_DATA_DIR
+    end
+    test -e "$data_dir/shims"; or echo "$data_dir/shims"
+end
+
+# A user shims dir already on PATH is a boundary of its own.
+function _zentty_path_needs_mise_shims_boundary
+    set -l user_shims
+    if set -q MISE_SHIMS_DIR; and test -n "$MISE_SHIMS_DIR"
+        set user_shims $MISE_SHIMS_DIR
+    else if set -q MISE_DATA_DIR; and test -n "$MISE_DATA_DIR"
+        set user_shims $MISE_DATA_DIR/shims
+    else if set -q XDG_DATA_HOME; and test -n "$XDG_DATA_HOME"
+        set user_shims $XDG_DATA_HOME/mise/shims
+    else
+        set user_shims $HOME/.local/share/mise/shims
+    end
+    set -l has_mise 1
+    for entry in $argv
+        test "$entry" = "$user_shims"; and return 1
+        test -x "$entry/mise"; and set has_mise 0
+    end
+    return $has_mise
+end
+
 function _zentty_ensure_wrapper_path
     set -l wrapper_dirs
     set -l raw_wrapper_dirs ""
@@ -113,12 +157,13 @@ function _zentty_ensure_wrapper_path
     end
     set -l tmux_shim_dir $ZENTTY_TMUX_SHIM_DIR
     set -l tmux_shim_enabled 0
-    if test "$CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" = "1" -a -n "$tmux_shim_dir" -a -x "$tmux_shim_dir/tmux"
+    if begin; test "$CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" = "1"; or test "$ZENTTY_TMUX_SHIM" = "1"; end; and test -n "$tmux_shim_dir" -a -x "$tmux_shim_dir/tmux"
         set tmux_shim_enabled 1
     end
     if test -z "$wrapper_dirs" -a -z "$tmux_shim_dir"
         return 0
     end
+    set -l mise_marker (_zentty_mise_shims_marker)
 
     set -l cleaned_path
     for entry in $PATH
@@ -130,6 +175,9 @@ function _zentty_ensure_wrapper_path
             end
         end
         if test "$entry" = "$tmux_shim_dir"
+            set skip 1
+        end
+        if test -n "$mise_marker" -a "$entry" = "$mise_marker"
             set skip 1
         end
         if test $skip -eq 0
@@ -169,7 +217,12 @@ function _zentty_ensure_wrapper_path
     if test $tmux_shim_enabled -eq 1
         set -a next_path $tmux_shim_dir
     end
-    set -a next_path $enabled_wrappers $cleaned_path
+    set -a next_path $enabled_wrappers
+    if test (count $enabled_wrappers) -gt 0 -a -n "$mise_marker"
+        and _zentty_path_needs_mise_shims_boundary $cleaned_path
+        set -a next_path $mise_marker
+    end
+    set -a next_path $cleaned_path
 
     set -g PATH $next_path
     if test (count $enabled_wrappers) -gt 0
@@ -264,10 +317,18 @@ function _zentty_local_git_branch
     git branch --show-current 2>/dev/null || true
 end
 
+# Directory names and command lines are untrusted text: a raw ESC or BEL in
+# one would end the OSC 2 early and start a sequence of its own, such as an
+# OSC 52 clipboard write. Strip C0/C1 controls before framing. Quoting the
+# argument keeps an empty title from making `string replace` read stdin.
+function _zentty_set_title
+    _zentty_print_tty (printf '\e]2;%s\a' (string replace -ra -- '[\x00-\x1f\x7f-\x9f]' '' "$argv[1]"))
+end
+
 function _zentty_reset_title_to_cwd
     # Anchor to the leading path prefix (port of bash/zsh ${PWD/#$HOME/~}); an
     # unanchored replace would rewrite $HOME anywhere it appears in the path.
-    _zentty_print_tty (printf '\e]2;%s\a' (string replace -r -- "^"(string escape --style=regex -- $HOME) '~' $PWD))
+    _zentty_set_title (string replace -r -- "^"(string escape --style=regex -- $HOME) '~' $PWD)
 end
 
 function _zentty_emit_pane_context
@@ -332,7 +393,7 @@ function _zentty_fish_preexec_hook --on-event fish_preexec
             _zentty_report_shell_activity running --command $full_command
         end
     end
-    _zentty_print_tty (printf '\e]2;%s\a' (string split -m 1 \n -- $full_command)[1])
+    _zentty_set_title (string split -m 1 \n -- $full_command)[1]
 end
 
 function _zentty_fish_pwd_hook --on-variable PWD

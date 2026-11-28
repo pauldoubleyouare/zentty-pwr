@@ -15,6 +15,7 @@ import select
 import shlex
 import struct
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -24,10 +25,11 @@ import threading
 import time
 import uuid
 from collections import Counter
+from collections.abc import Mapping
 from typing import Any
 
 
-SUPPORTED_AGENTS = ("agy", "amp", "claude", "codex", "copilot", "cursor", "devin", "droid", "gemini", "generic-canonical", "grok", "hermes", "kilo", "kimi", "kimi-code", "omp", "opencode", "pi", "small-harness", "vibe")
+SUPPORTED_AGENTS = ("agy", "amp", "claude", "codex", "copilot", "cursor", "devin", "droid", "gemini", "generic-canonical", "grok", "hermes", "kilo", "kimi", "kimi-code", "muse", "omp", "opencode", "opencode-v2", "pi", "small-harness", "vibe")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BENCH_ROOT = pathlib.Path(__file__).resolve().parent
 DEFAULT_RUNS_DIR = REPO_ROOT / ".agent-bench-runs"
@@ -54,6 +56,9 @@ ROUTING_ENV_KEYS = {
     "ZENTTY_GROK_PID",
     "ZENTTY_AGY_PID",
     "ZENTTY_DEVIN_PID",
+    "ZENTTY_MUSE_PID",
+    "MUSE_SESSION_ID",
+    "TBH_MANAGED_HOOKS_PATH",
     "ZENTTY_SMALL_HARNESS_PID",
     "CODEX_HOME",
     "COPILOT_HOME",
@@ -84,12 +89,24 @@ SMALL_HARNESS_HOOK_ENV_VARS = [
     "ZENTTY_INSTANCE_ID",
     "ZENTTY_SMALL_HARNESS_PID",
 ]
+# Mirror of AgentLaunchBootstrap.museHookEnvironmentKeys: Muse scrubs the
+# hook environment down to PATH, HOME, MUSE_* and this per-run allowlist.
+MUSE_HOOK_ENV_VARS = [
+    "ZENTTY_INSTANCE_SOCKET",
+    "ZENTTY_INSTANCE_ID",
+    "ZENTTY_WINDOW_ID",
+    "ZENTTY_WORKLANE_ID",
+    "ZENTTY_PANE_ID",
+    "ZENTTY_PANE_TOKEN",
+    "ZENTTY_MUSE_PID",
+]
 SECRET_ENV_PATTERNS = re.compile(r"(TOKEN|SECRET|PASSWORD|API_KEY|AUTH|KEY|CREDENTIAL|COOKIE)", re.I)
 SENSITIVE_PAYLOAD_KEY_PATTERNS = re.compile(
     r"(TOKEN|SECRET|PASSWORD|API_KEY|AUTH|KEY|CREDENTIAL|COOKIE|EMAIL|USER_ID|USERID|ACCOUNT|TENANT|ORG_ID|ORGANIZATION_ID)",
     re.I,
 )
 EMAIL_PATTERN = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w.-])")
+TITLE_SPINNER_PATTERN = re.compile(r"[\u2801-\u28ff]\s+\S")
 USER_PATH_PATTERN = re.compile(r"/Users/[^/\\\s\"']+")
 REFUSAL_PATTERNS = [
     r"\bI (?:can'?t|cannot|won'?t|am unable to)\b",
@@ -100,7 +117,15 @@ REFUSAL_PATTERNS = [
 ]
 OSC_TERMINAL_PATTERN = re.compile(r"\x1b\](?P<code>0|2|9);(?P<text>[^\x07\x1b]*)(?:\x07|\x1b\\)")
 ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# Cursor moves that stand in for the spaces between words: Claude Code and Codex
+# diff their redraws, so a word gap is often a jump rather than a space.
+TERMINAL_CURSOR_GAP_PATTERN = re.compile(r"\x1b\[[0-9;]*[CGHf]")
 KIMI_VARIANT_PROBE_CACHE: dict[str, str] = {}
+OPENCODE_GENERATION_PROBE_CACHE: dict[str, str] = {}
+# Free OpenCode Zen model the opencode bench pins (override with
+# ZENTTY_BENCH_OPENCODE_MODEL). Without it, v1 falls back to the user's most
+# recent TUI model, which may be one their auth cannot use.
+OPENCODE_BENCH_MODEL = "opencode/big-pickle"
 
 
 @dataclasses.dataclass
@@ -117,6 +142,10 @@ class ScenarioExpectation:
     required_bootstrap_arguments: list[list[str]] = dataclasses.field(default_factory=list)
     forbidden_events: list[str] = dataclasses.field(default_factory=list)
     forbidden_terminal_phases: list[str] = dataclasses.field(default_factory=list)
+    # Read terminal titles the way Muse Code writes them: a leading braille
+    # spinner frame ("⠋ repo") is `running`, any other title `idle`. Muse's
+    # title carries no status words, and Zentty ends Muse turns on it.
+    title_spinner_phases: bool = False
     expected_task_progress: dict[str, int] | None = None
     expected_task_items: list[dict[str, str]] | None = None
     session_identity: SessionIdentityExpectation | None = None
@@ -140,11 +169,27 @@ class ScenarioExpectation:
     # with distinct agent ids, every stop matching a start — a subagent that
     # itself spawned a subagent.
     subagent_nested_required: bool = False
+    # A Claude workflow run: each agent's SubagentStart fires before its files
+    # exist, only a later hook from inside the agent can see them under
+    # subagents/workflows/<run id>/. Also records the hook trace that
+    # ClaudeWorkflowTraceReplayTests replays through the real Swift adapter
+    # and registry, which this harness never runs itself.
+    workflow_contract_required: bool = False
+    # Claude only: write `claude-<scenario>-hook-trace.jsonl` to the run dir,
+    # the sanitized hook stream with terminal titles and scripted inputs in
+    # order. ClaudeHookTraceReplayTests replays such traces through the real
+    # Swift adapter and store, which this harness never runs itself.
+    hook_trace: bool = False
     # A true end-to-end resume round-trip (modern kimi-code only): phase 1
     # creates a real session through the wrapper bootstrap against a bench-owned
     # home, phase 2 simulates a restart and resumes it by id, asserting the
     # session is found. This is the regression guard for the overlay bug class.
     resume_roundtrip: bool = False
+    # Claude only: start the shared background daemon under a different pane's
+    # identity, then launch `claude --bg` through the wrapper and require every
+    # captured hook to carry the launching pane (dedene/zentty#121). Starts and
+    # stops the per-user Claude daemon, so it skips when one is already running.
+    daemon_pane_routing: bool = False
 
 
 @dataclasses.dataclass
@@ -158,9 +203,12 @@ class AgentProfile:
     input_by_scenario: dict[str, list[dict[str, Any]]] = dataclasses.field(default_factory=dict)
     environment_by_scenario: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
     repeat_by_scenario: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Files written into the scenario's temporary repo, by relative path.
+    repo_files_by_scenario: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
     skip_patterns: list[str] = dataclasses.field(default_factory=list)
     tool: str = ""
     kimi_variant: str | None = None
+    opencode_generation: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tool:
@@ -221,6 +269,26 @@ class ScenarioResult:
     session_identity_observations: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     timeline: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     rerun_command: str = ""
+
+
+# Set by a Claude Code session that runs the bench. Inherited, they turn the
+# agent under test into a child session: transcript saving goes off, so the
+# subagent files the bench checks never appear, and it reports to its parent.
+PARENT_AGENT_SESSION_ENV_KEYS = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_PID",
+)
+
+
+def without_parent_agent_session(environment: Mapping[str, str]) -> dict[str, str]:
+    return {key: value for key, value in environment.items() if key not in PARENT_AGENT_SESSION_ENV_KEYS}
 
 
 def compact_json(obj: Any) -> str:
@@ -405,6 +473,24 @@ def hook_record_event_names(record: TraceRecord) -> list[str | None]:
     tool_name = first_string(payload, ["tool_name", "toolName"])
     if tool_name:
         names.append(f"{record.event_name}:{tool_name}")
+    # Notification hooks (Copilot) carry their kind in `notification_type`,
+    # e.g. `notification:permission_prompt`.
+    notification_type = first_string(payload, ["notification_type", "notificationType"])
+    if notification_type:
+        names.append(f"{record.event_name}:{notification_type}")
+    # Subagent hooks carry the worker's kind. Claude's internal forks fire
+    # SubagentStop with an empty `agent_type`, so `SubagentStop:Explore` waits
+    # for the real worker where a bare `SubagentStop` would not.
+    agent_type = first_string(payload, ["agent_type"])
+    if agent_type and record.event_name in ("SubagentStart", "SubagentStop"):
+        names.append(f"{record.event_name}:{agent_type}")
+    # Batch events (Muse PostToolBatch) carry their calls in `tool_calls`.
+    batch_calls = payload.get("tool_calls")
+    if isinstance(batch_calls, list):
+        for call in batch_calls:
+            call_tool = first_string(call, ["tool_name", "toolName"]) if isinstance(call, dict) else None
+            if call_tool and f"{record.event_name}:{call_tool}" not in names:
+                names.append(f"{record.event_name}:{call_tool}")
     return names
 
 
@@ -544,6 +630,9 @@ def session_id_matches_pattern(session_id: str, pattern: str) -> bool:
         return re.fullmatch(r"T-[A-Za-z0-9_-]+", session_id) is not None
     if pattern == "opencode":
         return re.fullmatch(r"ses_[A-Za-z0-9]+", session_id) is not None
+    if pattern == "muse":
+        # Muse Code session ids are UUIDv7s (`01a1312b-07c1-7eb0-…`).
+        return session_id_matches_pattern(session_id, "uuid")
     if pattern == "devin":
         # Devin session ids are human-readable word slugs (`thorn-angora`).
         return re.fullmatch(r"[a-z0-9][a-z0-9-]*", session_id) is not None
@@ -558,7 +647,7 @@ def missing_required_terminal_phases(
     expectation: ScenarioExpectation,
     observations: list[TerminalObservation],
 ) -> list[str]:
-    observed_phases = terminal_phase_sequence(observations)
+    observed_phases = terminal_phase_sequence(observations, spinner_titles=expectation.title_spinner_phases)
     missing: list[str] = []
     observed_index = 0
     for phase in expectation.required_terminal_phases:
@@ -978,9 +1067,13 @@ def terminal_observation_indicates_needs_input(observation: TerminalObservation)
     return observation.kind in {"title", "progress"} and "action required" in observation.text.lower()
 
 
-def terminal_observation_phase(observation: TerminalObservation) -> str | None:
+def terminal_observation_phase(observation: TerminalObservation, spinner_titles: bool = False) -> str | None:
     if observation.kind not in {"title", "progress"}:
         return None
+    if spinner_titles:
+        if observation.kind != "title":
+            return None
+        return "running" if TITLE_SPINNER_PATTERN.match(observation.text) else "idle"
     text = observation.text.lower()
     if "action required" in text or "needs input" in text or "requires approval" in text or "needs approval" in text:
         return "needs-input"
@@ -1001,10 +1094,10 @@ def terminal_final_phase(observations: list[TerminalObservation]) -> str | None:
     return None
 
 
-def terminal_phase_sequence(observations: list[TerminalObservation]) -> list[str]:
+def terminal_phase_sequence(observations: list[TerminalObservation], spinner_titles: bool = False) -> list[str]:
     phases: list[str] = []
     for observation in sorted(observations, key=lambda item: ((item.timestamp is None, item.timestamp or 0), item.offset)):
-        phase = terminal_observation_phase(observation)
+        phase = terminal_observation_phase(observation, spinner_titles=spinner_titles)
         if phase and (not phases or phases[-1] != phase):
             phases.append(phase)
     return phases
@@ -1270,6 +1363,17 @@ def task_observations_for_records(agent: str, scenario: str, records: list[Trace
             )
             continue
 
+        # Muse reports its todo tool only through PostToolBatch, whose
+        # `tool_calls` array carries each call's tool_name / tool_input.
+        batch_calls = payload.get("tool_calls")
+        if isinstance(batch_calls, list):
+            batch_task_calls = [
+                call for call in batch_calls
+                if isinstance(call, dict) and is_task_tool_name(first_string(call, ["tool_name", "toolName"]) or "")
+            ]
+            if batch_task_calls:
+                payload = {**payload, **batch_task_calls[-1]}
+
         # Case 1: Raw PreToolUse / tool call with a task tool (TodoWrite,
         # update_plan, write_todos, TaskCreate/TaskUpdate, ...). Supports
         # top-level and nested payloads (tool_use.name / tool_use.input ...).
@@ -1408,6 +1512,19 @@ def subagent_trace_extra(agent: str | None, event_name: str | None, stdin_payloa
         payload_event = str(first_string(payload, ["hook_event_name", "hookEventName"]) or "").lower()
         if payload_event in SUBAGENT_START_EVENTS | SUBAGENT_STOP_EVENTS:
             lowered = payload_event
+        elif agent == "muse" and payload_event == "pretooluse" and payload.get("tool_name") == "subagent_spawn":
+            # Muse's SubagentStart carries no agent type; the adapter takes it
+            # from the spawn call's `role`, so record that as a spawn fact.
+            tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+            return {
+                "subagent": {
+                    "event": "spawn",
+                    "agent_type": first_string(tool_input, ["role", "subagent_type", "agent_type"]),
+                    "agent_id": first_string(payload, ["tool_use_id", "toolUseId"]),
+                    "model": None,
+                    "nickname": None,
+                }
+            }
         elif agent == "devin" and payload_event in ("pretooluse", "posttooluse") and payload.get("tool_name") in ("run_subagent", "sidekick"):
             # Devin has no Subagent* lifecycle events; the run_subagent /
             # sidekick tool call IS the contract. PreToolUse starts the
@@ -1418,10 +1535,17 @@ def subagent_trace_extra(agent: str | None, event_name: str | None, stdin_payloa
             lowered = "subagentstart" if payload_event == "pretooluse" else "subagentstop"
         else:
             return None
+    if agent == "muse":
+        # Muse's internal reminder agents (`skill-reminder`, `goal-reminder`, …)
+        # share the Subagent* events with real delegations; the adapter drops
+        # them, so they must not satisfy a subagent expectation either.
+        muse_subagent_id = first_string(payload, ["subagent_id", "subagentId"]) or ""
+        if not muse_subagent_id or muse_subagent_id.endswith("-reminder"):
+            return None
     transcript_path = first_string(payload, ["agent_transcript_path", "agentTranscriptPath"])
     resolved = resolve_subagent_model(agent, transcript_path, payload)
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    agent_id = first_string(payload, ["agent_id", "agentId", "turn_id", "turnId"])
+    agent_id = first_string(payload, ["agent_id", "agentId", "subagent_id", "subagentId", "turn_id", "turnId"])
     run_agent_id: str | None = None
     if agent == "devin":
         # tool_use_id (`run_subagent_N`) is the stable key across the
@@ -1533,6 +1657,188 @@ def missing_subagent_payload_detail(observations: list[dict[str, Any]], model_re
     return None
 
 
+WORKFLOW_HOOK_KEYS = (
+    "hook_event_name",
+    "agent_id",
+    "agent_type",
+    "tool_name",
+    "agent_transcript_path",
+)
+
+
+def workflow_hook_snapshot(stdin_payload: str | None) -> dict[str, Any] | None:
+    """One Claude hook plus the subagent files on disk when it arrived, with
+    the session directory replaced by `$SESSION` so the trace can be replayed
+    anywhere. Keeps only derived facts, never transcript content."""
+    payload = parse_json_object(stdin_payload)
+    session_transcript = first_string(payload, ["transcript_path"]) or ""
+    if not session_transcript.endswith(".jsonl"):
+        return None
+    session_dir = pathlib.Path(session_transcript[: -len(".jsonl")])
+    hook = {
+        key: payload[key].replace(str(session_dir), "$SESSION")
+        for key in WORKFLOW_HOOK_KEYS
+        if isinstance(payload.get(key), str)
+    }
+    hook["transcript_path"] = "$SESSION.jsonl"
+    files: dict[str, dict[str, Any]] = {}
+    agent_id = hook.get("agent_id")
+    if agent_id:
+        for path in sorted((session_dir / "subagents").glob(f"**/*{agent_id}*")):
+            relative = f"$SESSION/{path.relative_to(session_dir)}"
+            if path.name.endswith(".meta.json"):
+                meta = parse_json_object(_read_head(path))
+                files[relative] = {"meta": {key: meta[key] for key in ("agentType", "workflowPhase", "model") if isinstance(meta.get(key), str)}}
+            elif path.name.endswith(".jsonl"):
+                files[relative] = {"model": resolve_subagent_model("claude", str(path), {}).get("model")}
+    return {"hook": hook, "files": files}
+
+
+HOOK_TRACE_KEYS = (
+    "agent_transcript_path",
+    "agent_type",
+    "hook_event_name",
+    "is_interrupt",
+    "message",
+    "model",
+    "notification_type",
+    "permission_mode",
+    "prompt",
+    "source",
+    "title",
+    "tool_name",
+)
+HOOK_TRACE_TOOL_INPUT_KEYS = (
+    "command",
+    "description",
+    "file_path",
+    "pattern",
+    "run_in_background",
+    "subagent_type",
+)
+HOOK_TRACE_TOOL_RESPONSE_KEYS = ("status", "type")
+HOOK_TRACE_TASK_NOTIFICATION = "<task-notification>"
+
+
+def sanitized_hook_trace(
+    payloads: list[tuple[float, str]],
+    observations: list[TerminalObservation],
+) -> list[dict[str, Any]]:
+    """One line per Claude hook, title change or scripted input, ordered by
+    time. Keeps the fields the adapter reads, swaps ids for stable aliases and
+    paths for `$SESSION`, `$REPO` and `$HOME`, and drops file contents and tool
+    output, so a recording can go in the public repo as a fixture."""
+    parsed = [(timestamp, parse_json_object(raw)) for timestamp, raw in payloads]
+    aliases: dict[str, str] = {}
+    counts: Counter[str] = Counter()
+
+    def alias(prefix: str, value: Any) -> None:
+        if isinstance(value, str) and value and value not in aliases:
+            counts[prefix] += 1
+            aliases[value] = f"{prefix}-{counts[prefix]}"
+
+    roots: dict[str, str] = {}
+    for _, payload in parsed:
+        alias("session", payload.get("session_id"))
+        alias("agent", payload.get("agent_id"))
+        alias("tool", payload.get("tool_use_id"))
+        transcript = first_string(payload, ["transcript_path"]) or ""
+        if transcript.endswith(".jsonl"):
+            roots[transcript[: -len(".jsonl")]] = "$SESSION"
+        if isinstance(payload.get("cwd"), str):
+            roots[payload["cwd"]] = "$REPO"
+        if isinstance(payload.get("scratchpad_dir"), str):
+            # Claude's scratchpad: its parent also names the project, and a
+            # model may write there instead of the repo.
+            scratchpad = pathlib.Path(payload["scratchpad_dir"])
+            roots[str(scratchpad)] = "$SCRATCH"
+            roots[str(scratchpad.parent.parent)] = "$SCRATCH"
+    roots[str(pathlib.Path.home())] = "$HOME"
+    # macOS resolves /tmp, so a tool path may use either spelling of the repo.
+    for root, name in list(roots.items()):
+        if root.startswith("/private/"):
+            roots[root.removeprefix("/private")] = name
+        elif os.path.realpath(root) != root:
+            roots[os.path.realpath(root)] = name
+
+    def scrub(text: str) -> str:
+        # Longest first: a repo can sit inside the home directory.
+        for root in sorted(roots, key=len, reverse=True):
+            text = text.replace(root, roots[root])
+        for original, replacement in aliases.items():
+            text = text.replace(original, replacement)
+        return redact_pii_text(text)
+
+    def scrub_value(value: Any) -> Any:
+        return scrub(value) if isinstance(value, str) else value
+
+    lines: list[tuple[float, dict[str, Any]]] = []
+    for timestamp, payload in parsed:
+        hook = {key: scrub_value(payload[key]) for key in HOOK_TRACE_KEYS if key in payload}
+        # Claude hands a finished worker's result to the parent as a user
+        # prompt, so its text is model output.
+        if str(payload.get("prompt", "")).startswith(HOOK_TRACE_TASK_NOTIFICATION):
+            hook["prompt"] = HOOK_TRACE_TASK_NOTIFICATION
+        for key in ("session_id", "agent_id", "tool_use_id", "transcript_path", "cwd"):
+            if isinstance(payload.get(key), str):
+                hook[key] = scrub(payload[key])
+        if isinstance(payload.get("tool_input"), dict):
+            tool_input = payload["tool_input"]
+            hook["tool_input"] = {key: scrub_value(tool_input[key]) for key in HOOK_TRACE_TOOL_INPUT_KEYS if key in tool_input}
+        if isinstance(payload.get("tool_response"), dict):
+            tool_response = payload["tool_response"]
+            hook["tool_response"] = {
+                key: scrub_value(tool_response[key]) for key in HOOK_TRACE_TOOL_RESPONSE_KEYS if key in tool_response
+            }
+        lines.append((timestamp, {"hook": hook}))
+    previous_title = None
+    for observation in sorted(observations, key=lambda item: ((item.timestamp or 0), item.offset)):
+        if observation.kind == "title" and observation.text != previous_title:
+            previous_title = observation.text
+            lines.append((observation.timestamp or 0, {"title": scrub(observation.text)}))
+        elif observation.kind == "input":
+            lines.append((observation.timestamp or 0, {"input": observation.text}))
+    if not lines:
+        return []
+    start = min(timestamp for timestamp, _ in lines)
+    ordered = sorted(lines, key=lambda item: item[0])
+    return [{"t": round(timestamp - start, 2), **line} for timestamp, line in ordered]
+
+
+def missing_workflow_contract_detail(records: list[TraceRecord]) -> str | None:
+    """None when the trace shows the order Zentty's workflow handling depends
+    on: a SubagentStart without files or a path, then a hook from inside the
+    agent that sees them under subagents/workflows/<run id>/."""
+    snapshots = [
+        record.extra["workflow_hook"]
+        for record in records
+        if isinstance(record.extra, dict) and isinstance(record.extra.get("workflow_hook"), dict)
+    ]
+    stop_paths: dict[str, str] = {}
+    for snapshot in snapshots:
+        hook = snapshot["hook"]
+        path = hook.get("agent_transcript_path") or ""
+        if hook.get("hook_event_name") == "SubagentStop" and "/subagents/workflows/" in path:
+            stop_paths[hook.get("agent_id") or ""] = path
+    if not stop_paths:
+        return "no SubagentStop named a transcript under subagents/workflows/"
+    starts = [s for s in snapshots if s["hook"].get("hook_event_name") == "SubagentStart" and s["hook"].get("agent_id") in stop_paths]
+    if any("agent_transcript_path" in s["hook"] for s in starts):
+        return "SubagentStart now carries agent_transcript_path; the derived path may no longer be needed"
+    if starts and all(s["files"] for s in starts):
+        return "every workflow agent already had files at SubagentStart; the recorded hook order changed"
+    for agent_id, path in stop_paths.items():
+        seen = any(
+            s["hook"].get("agent_id") == agent_id
+            and s["hook"].get("hook_event_name") != "SubagentStop"
+            and path in s["files"]
+            for s in snapshots
+        )
+        if not seen:
+            return f"no hook from inside workflow agent {agent_id} saw its transcript before SubagentStop"
+    return None
+
+
 def missing_nested_subagent_detail(observations: list[dict[str, Any]]) -> str | None:
     """None when the captured subagent hooks prove a nested spawn: at least
     two starts with distinct agent ids, at least two stops, and every stop id
@@ -1606,6 +1912,10 @@ def subagent_contract_failure(
         detail = missing_nested_subagent_detail(observations)
         if detail:
             return "missing-nested-subagent", detail
+    if expectation.workflow_contract_required:
+        detail = missing_workflow_contract_detail(records)
+        if detail:
+            return "workflow-contract", detail
     return None
 
 
@@ -1814,7 +2124,18 @@ class TraceRecorder:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.trace_path = self.run_dir / "trace.jsonl"
         self._records: list[TraceRecord] = []
+        self._hook_trace_payloads: dict[tuple[str | None, str], list[tuple[float, str]]] = {}
         self._lock = threading.Lock()
+
+    def append_hook_trace_payload(self, agent: str | None, scenario: str, payload: str) -> None:
+        """Keeps the raw hook in memory only; `sanitized_hook_trace` decides
+        what reaches disk."""
+        with self._lock:
+            self._hook_trace_payloads.setdefault((agent, scenario), []).append((time.time(), payload))
+
+    def hook_trace_payloads(self, agent: str | None, scenario: str) -> list[tuple[float, str]]:
+        with self._lock:
+            return list(self._hook_trace_payloads.get((agent, scenario), []))
 
     def append(self, record: TraceRecord) -> None:
         with self._lock:
@@ -1858,6 +2179,7 @@ class CaptureServer:
         self._thread: threading.Thread | None = None
         self._active = 0
         self._active_lock = threading.Lock()
+        self._workflow_trace_lock = threading.Lock()
         self.current_agent: str | None = None
 
     def start(self) -> None:
@@ -2040,6 +2362,17 @@ class CaptureServer:
         subagent_extra = subagent_trace_extra(agent, hook.event_name, stdin_payload if isinstance(stdin_payload, str) else None)
         if subagent_extra:
             extra = {**(extra or {}), **subagent_extra}
+        profile = self.profiles.get(agent or "")
+        expectation = profile.expectations.get(self.scenario) if profile else None
+        if expectation and expectation.workflow_contract_required:
+            snapshot = workflow_hook_snapshot(stdin_payload if isinstance(stdin_payload, str) else None)
+            if snapshot:
+                extra = {**(extra or {}), "workflow_hook": snapshot}
+                with self._workflow_trace_lock:
+                    with (self.run_dir / "claude-workflow-trace.jsonl").open("a", encoding="utf-8") as trace:
+                        trace.write(json.dumps(snapshot, sort_keys=True) + "\n")
+        if expectation and expectation.hook_trace and isinstance(stdin_payload, str):
+            self.recorder.append_hook_trace_payload(agent, self.scenario, stdin_payload)
         self.recorder.append(
             TraceRecord(
                 kind="hook",
@@ -2268,7 +2601,21 @@ class LaunchPlanner:
         return True
 
     def _plan_claude(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
-        hook_command = f'"{shell_escape_double_quoted(cli_path)}" ipc agent-event --adapter=claude'
+        if arguments[:1] == ["attach"]:
+            # Mirror AgentLaunchBootstrap.claudeAttachPlan: the attach client
+            # launches as given and the wrapper announces the re-home first.
+            session_id = arguments[1].strip().lower() if len(arguments) > 1 else ""
+            prelaunch = []
+            if len(session_id) >= 8 and not session_id.startswith("-"):
+                prelaunch.append(
+                    {
+                        "subcommand": "agent-event",
+                        "arguments": ["--adapter=claude"],
+                        "standardInput": compact_json({"hook_event_name": CLAUDE_ATTACH_EVENT, "session_id": session_id}),
+                    }
+                )
+            return self._launch_plan(executable, arguments, {}, unset=["CLAUDECODE"], prelaunch=prelaunch)
+        hook_command = claude_hook_command(cli_path, environment)
         settings = {"hooks": {}}
         # Mirror AgentLaunchBootstrap.claudePlan event-for-event, timeouts
         # included: SessionEnd is short so a hung IPC cannot hold the exit,
@@ -2301,6 +2648,11 @@ class LaunchPlanner:
         # PreToolUse, so the sidebar can leave "Needs input" once work resumes.
         for event in ("PostToolUse", "PostToolUseFailure"):
             settings["hooks"][event] = [{"matcher": "", "hooks": [{"type": "command", "command": hook_command, "timeout": 5}]}]
+        # Mirror AgentLaunchBootstrap.claudeAgentTeamsSettingsEnvironment: an
+        # agent-teams pane repeats the teams switch in the overlay so a user
+        # settings `env` entry cannot turn it off.
+        if environment.get("ZENTTY_TMUX_SHIM") == "1" and environment.get("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS") == "1":
+            settings["env"] = {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"}
         planned = ["--session-id", str(uuid.uuid4()).lower(), "--settings", compact_json(settings)] + arguments
         return self._launch_plan(executable, planned, {"ZENTTY_AGENT_TOOL": "claude"}, unset=["CLAUDECODE"])
 
@@ -2373,27 +2725,33 @@ class LaunchPlanner:
         )
 
     def _plan_copilot(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
+        # Mirrors AgentLaunchBootstrap.prepareCopilotOverlay: Copilot ignores
+        # hooks in config.json and loads every *.json in $COPILOT_HOME/hooks/.
         overlay = self._overlay_dir("copilot") / "home"
         source = config_source_dir(environment, "COPILOT_HOME", ".copilot")
-        symlink_directory_contents_skipping(source, overlay, {"config.json"})
-        config = read_json_object(source / "config.json")
-        config["version"] = 1
-        hooks = config.get("hooks") if isinstance(config.get("hooks"), dict) else {}
+        symlink_directory_contents_skipping(source, overlay, {"hooks"})
+        overlay_hooks = overlay / "hooks"
+        overlay_hooks.mkdir(parents=True, exist_ok=True)
+        if (source / "hooks").is_dir():
+            symlink_directory_contents_skipping(source / "hooks", overlay_hooks, {"zentty.json"})
+            renamed = overlay_hooks / "user-zentty.json"
+            if (source / "hooks" / "zentty.json").exists() and not (renamed.exists() or renamed.is_symlink()):
+                renamed.symlink_to(source / "hooks" / "zentty.json")
+        hooks: dict[str, Any] = {}
         for event, arg, timeout in (
             ("sessionStart", "session-start", 10),
             ("sessionEnd", "session-end", 10),
             ("userPromptSubmitted", "user-prompt-submitted", 10),
             ("preToolUse", "pre-tool-use", 5),
             ("postToolUse", "post-tool-use", 5),
+            ("postToolUseFailure", "post-tool-use-failure", 5),
+            ("notification", "notification", 5),
+            ("agentStop", "agent-stop", 10),
             ("errorOccurred", "error-occurred", 10),
         ):
             command = f'"{shell_escape_double_quoted(cli_path)}" ipc agent-event --adapter=copilot {arg} || true'
-            entries = hooks.get(event) if isinstance(hooks.get(event), list) else []
-            if not any(isinstance(entry, dict) and entry.get("type") == "command" and entry.get("bash") == command for entry in entries):
-                entries.append({"type": "command", "bash": command, "timeoutSec": timeout})
-            hooks[event] = entries
-        config["hooks"] = hooks
-        write_json(overlay / "config.json", config)
+            hooks[event] = [{"type": "command", "bash": command, "timeoutSec": timeout}]
+        write_json(overlay_hooks / "zentty.json", {"version": 1, "hooks": hooks})
         return self._launch_plan(executable, arguments, {"ZENTTY_AGENT_TOOL": "copilot", "COPILOT_HOME": str(overlay)})
 
     def _plan_cursor(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
@@ -2472,6 +2830,68 @@ class LaunchPlanner:
                 "ZENTTY_DEVIN_CONFIG_OVERLAY": str(overlay),
                 "ZENTTY_DEVIN_CONFIG_SOURCE": str(source),
             },
+        )
+
+    def _plan_muse(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
+        """Mirror of AgentLaunchBootstrap.musePlan: TBH_MANAGED_HOOKS_PATH
+        replaces settings.json's managed_hooks_path, so the overlay is the
+        user's managed hooks file plus the Zentty hooks, and a per-run
+        `-c managed_hooks_env_vars=[...]` lets the routing env through Muse's
+        hook env scrub (inserted after `exec`, prepended otherwise)."""
+        command = f'"{shell_escape_double_quoted(cli_path)}" ipc agent-event --adapter=muse'
+        hook_specs = (
+            ("SessionStart", 10, False), ("SessionEnd", 5, False), ("UserPromptSubmit", 10, False),
+            ("PreToolUse", 5, False), ("ToolUseStart", 5, True), ("PostToolUse", 5, False),
+            ("PostToolUseFailure", 5, False), ("PostToolBatch", 5, False), ("PermissionRequest", 10, False),
+            ("Notification", 10, False), ("SubagentStart", 5, False), ("SubagentStop", 5, False),
+            ("PreCompact", 10, False), ("PostCompact", 10, False), ("Stop", 10, False),
+            ("StopFailure", 10, False), ("Interrupt", 5, True),
+        )
+        config_home = pathlib.Path(
+            str(environment.get("XDG_CONFIG_HOME") or pathlib.Path(str(environment.get("HOME") or pathlib.Path.home())) / ".config")
+        )
+        settings = read_jsonc_object(config_home / "muse" / "settings.json")
+        source_path = str(environment.get("TBH_MANAGED_HOOKS_PATH") or "")
+        if source_path and _is_zentty_runtime_path(source_path):
+            # A nested launch inherits the parent's overlay; fall back to settings.
+            source_path = ""
+        if not source_path and isinstance(settings.get("managed_hooks_path"), str):
+            source_path = settings["managed_hooks_path"]
+            home = str(environment.get("HOME") or pathlib.Path.home())
+            for prefix in ("~/", "$HOME/", "${HOME}/"):
+                if source_path.startswith(prefix):
+                    source_path = str(pathlib.Path(home) / source_path[len(prefix):])
+                    break
+        hooks_file = read_jsonc_object(pathlib.Path(source_path)) if source_path else {}
+        hooks = hooks_file.get("hooks") if isinstance(hooks_file.get("hooks"), dict) else {}
+        for event, timeout, is_async in hook_specs:
+            groups = hooks.get(event) if isinstance(hooks.get(event), list) else []
+            if not any(
+                isinstance(group, dict)
+                and any(isinstance(hook, dict) and hook.get("command") == command for hook in group.get("hooks") or [])
+                for group in groups
+            ):
+                handler: dict[str, Any] = {"type": "command", "command": command, "timeout": timeout}
+                if is_async:
+                    handler["async"] = True
+                groups.append({"matcher": "", "hooks": [handler]})
+            hooks[event] = groups
+        hooks_file["hooks"] = hooks
+        overlay = self._overlay_dir("muse") / "managed-hooks.json"
+        write_json(overlay, hooks_file)
+
+        forwarded, user_names = _extract_muse_hook_env_allowlist(arguments)
+        configured = settings.get("managed_hooks_env_vars") if isinstance(settings.get("managed_hooks_env_vars"), list) else []
+        allowlist = list(dict.fromkeys([*configured, *user_names, *MUSE_HOOK_ENV_VARS]))
+        inserted = ["-c", "managed_hooks_env_vars=" + json.dumps(allowlist, separators=(",", ":"))]
+        if forwarded[:1] == ["exec"]:
+            launch_arguments = ["exec", *inserted, *forwarded[1:]]
+        else:
+            launch_arguments = [*inserted, *forwarded]
+        return self._launch_plan(
+            executable,
+            launch_arguments,
+            {"ZENTTY_AGENT_TOOL": "muse", "TBH_MANAGED_HOOKS_PATH": str(overlay)},
         )
 
     def _plan_droid(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
@@ -2560,7 +2980,10 @@ class LaunchPlanner:
         return probe_kimi_variant(executable) or "legacy"
 
     def _plan_opencode(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
-        return self._plan_opencode_family(
+        generation = self.profile.opencode_generation or probe_opencode_generation(executable) or "v1"
+        if generation == "v2":
+            return self._plan_opencode_v2(executable, arguments, environment, cli_path)
+        plan = self._plan_opencode_family(
             tool_id="opencode",
             display_name="OpenCode",
             env_prefix="OPENCODE",
@@ -2570,6 +2993,40 @@ class LaunchPlanner:
             environment=environment,
             cli_path=cli_path,
         )
+        self._pin_opencode_bench_model()
+        return plan
+
+    def _pin_opencode_bench_model(self) -> None:
+        config_file = self._overlay_dir("opencode") / "config" / "opencode.json"
+        config = read_json_object(config_file)
+        config.setdefault("model", os.environ.get("ZENTTY_BENCH_OPENCODE_MODEL") or OPENCODE_BENCH_MODEL)
+        write_json(config_file, config)
+
+    def _plan_opencode_v2(self, executable: str, arguments: list[str], environment: dict[str, Any], cli_path: str) -> dict[str, Any]:
+        """OpenCode v2 (`@opencode/cli`): the v2 plugin, a `--standalone`
+        private server (mirrors AgentLaunchBootstrap), and bench-only
+        isolation. v2 shares v1's data paths (`opencode.db`) and keeps a
+        background service in its state dir, so data/state/cache live in the
+        overlay and the bench never migrates or reuses the user's install.
+        With no auth there, the pinned free model is what makes it run."""
+        plan = self._plan_opencode_family(
+            tool_id="opencode",
+            display_name="OpenCode",
+            env_prefix="OPENCODE",
+            config_dir_name="opencode",
+            executable=executable,
+            arguments=opencode_standalone_arguments(arguments),
+            environment=environment,
+            cli_path=cli_path,
+            plugin_dir_name="v2-plugins",
+        )
+        self._pin_opencode_bench_model()
+        overlay_root = self._overlay_dir("opencode")
+        for variable, leaf in (("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")):
+            directory = overlay_root / "xdg" / leaf
+            directory.mkdir(parents=True, exist_ok=True)
+            plan["setEnvironment"][variable] = str(directory)
+        return plan
 
     def _plan_opencode_family(
         self,
@@ -2581,6 +3038,7 @@ class LaunchPlanner:
         arguments: list[str],
         environment: dict[str, Any],
         cli_path: str,
+        plugin_dir_name: str = "plugins",
     ) -> dict[str, Any]:
         """Shared plan for every `opencode-plugin` family manifest (opencode,
         kilo, …). Mirrors AgentLaunchBootstrap.openCodeFamilyPlan: the overlay
@@ -2594,7 +3052,7 @@ class LaunchPlanner:
         source = pathlib.Path(source_path) if source_path else None
         if source:
             copy_directory_contents(source, overlay)
-        plugin = self.resources_dir / "opencode" / "plugins" / "zentty-opencode-zentty.js" if self.resources_dir else None
+        plugin = self.resources_dir / "opencode" / plugin_dir_name / "zentty-opencode-zentty.js" if self.resources_dir else None
         if plugin and plugin.exists():
             plugins = overlay / "plugins"
             plugins.mkdir(parents=True, exist_ok=True)
@@ -3106,6 +3564,7 @@ def load_profiles(path: pathlib.Path) -> dict[str, AgentProfile]:
                 forbidden_events=list(value.get("forbidden_events", [])),
                 required_terminal_phases=list(value.get("required_terminal_phases", [])),
                 forbidden_terminal_phases=list(value.get("forbidden_terminal_phases", [])),
+                title_spinner_phases=bool(value.get("title_spinner_phases", False)),
                 expected_task_progress=value.get("expected_task_progress")
                 if isinstance(value.get("expected_task_progress"), dict)
                 else None,
@@ -3126,7 +3585,10 @@ def load_profiles(path: pathlib.Path) -> dict[str, AgentProfile]:
                 subagent_model_required=bool(value.get("subagent_model_required", True)),
                 event_order=parse_event_order(profile_path.name, name, value.get("event_order")),
                 subagent_nested_required=bool(value.get("subagent_nested_required", False)),
+                workflow_contract_required=bool(value.get("workflow_contract_required", False)),
+                hook_trace=bool(value.get("hook_trace", False)),
                 resume_roundtrip=bool(value.get("resume_roundtrip", False)),
+                daemon_pane_routing=bool(value.get("daemon_pane_routing", False)),
             )
         profile = AgentProfile(
             name=raw["name"],
@@ -3138,9 +3600,11 @@ def load_profiles(path: pathlib.Path) -> dict[str, AgentProfile]:
             input_by_scenario={name: list(values) for name, values in raw.get("input_by_scenario", {}).items()},
             environment_by_scenario=parse_environment_by_scenario(profile_path.name, raw.get("environment_by_scenario")),
             repeat_by_scenario={name: int(count) for name, count in raw.get("repeat_by_scenario", {}).items()},
+            repo_files_by_scenario={name: dict(files) for name, files in raw.get("repo_files_by_scenario", {}).items()},
             skip_patterns=list(raw.get("skip_patterns", [])),
             tool=str(raw.get("tool") or raw["name"]),
             kimi_variant=raw.get("kimi_variant") if raw.get("kimi_variant") in ("legacy", "modern") else None,
+            opencode_generation=raw.get("opencode_generation") if raw.get("opencode_generation") in ("v1", "v2") else None,
         )
         profiles[profile.name] = profile
     return profiles
@@ -3220,6 +3684,96 @@ def materialize_manifest_wrappers(
             script_path.chmod(0o755)
         directories[tool_id] = directory
     return directories
+
+
+DAEMON_STARTER_PANE_ID = "agent-bench-daemon-starter-pane"
+DAEMON_STARTER_WORKLANE_ID = "agent-bench-daemon-starter-worklane"
+# Not a live process: the hook CLI must drop it instead of tracking it.
+DAEMON_STARTER_CLAUDE_PID = "999999"
+DAEMON_ATTACH_PANE_ID = "agent-bench-attach-pane"
+DAEMON_ATTACH_WORKLANE_ID = "agent-bench-attach-worklane"
+CLAUDE_ATTACH_EVENT = "ZenttyAttach"
+DAEMON_STARTER_PROMPT = "Reply with exactly: ZENTTY_AGENT_BENCH_DAEMON_STARTED"
+CLAUDE_DAEMON_PROCESS_PATTERN = re.compile(r"(?:^|/)claude (?:daemon run|bg-pty-host|bg-spare)(?:\s|$)")
+BACKGROUNDED_SESSION_PATTERN = re.compile(r"backgrounded\s+\S\s+([0-9a-f]{8})\b")
+
+
+def parse_claude_daemon_pids(ps_output: str) -> set[int]:
+    pids: set[int] = set()
+    for line in ps_output.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if pid.isdigit() and CLAUDE_DAEMON_PROCESS_PATTERN.search(command.strip()):
+            pids.add(int(pid))
+    return pids
+
+
+def claude_daemon_pids() -> set[int]:
+    result = subprocess.run(["ps", "-axo", "pid=,command="], text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    return parse_claude_daemon_pids(result.stdout)
+
+
+def stop_claude_daemon_processes(excluding: set[int], grace: float = 10.0) -> None:
+    # A transient daemon exits on its own once its last session stops, but it
+    # can leave pre-warmed spare hosts behind. Only processes that appeared
+    # during the scenario are signalled.
+    for signal_number in (None, signal.SIGTERM, signal.SIGKILL):
+        for pid in claude_daemon_pids() - excluding if signal_number else ():
+            try:
+                os.kill(pid, signal_number)
+            except OSError:
+                pass
+        deadline = time.time() + grace
+        while time.time() < deadline and claude_daemon_pids() - excluding:
+            time.sleep(0.5)
+
+
+def backgrounded_session_ids(output: str) -> list[str]:
+    return BACKGROUNDED_SESSION_PATTERN.findall(ANSI_ESCAPE_PATTERN.sub("", output))
+
+
+def daemon_routing_violations(
+    records: list[TraceRecord],
+    expected_pane: str,
+    expected_worklane: str,
+    starter_claude_pid: str,
+) -> list[str]:
+    violations: list[str] = []
+    hooks = [record for record in records if record.kind == "hook" and record.event_name != CLAUDE_ATTACH_EVENT]
+    if not hooks:
+        return ["no hook events captured"]
+    for record in hooks:
+        environment = record.environment or {}
+        label = record.event_name or "hook"
+        pane = environment.get("ZENTTY_PANE_ID")
+        worklane = environment.get("ZENTTY_WORKLANE_ID")
+        if pane != expected_pane:
+            violations.append(f"{label} routed to pane {pane!r}, expected {expected_pane!r}")
+        elif worklane != expected_worklane:
+            violations.append(f"{label} routed to worklane {worklane!r}, expected {expected_worklane!r}")
+        elif environment.get("ZENTTY_CLAUDE_PID") == starter_claude_pid:
+            violations.append(f"{label} kept the daemon starter's ZENTTY_CLAUDE_PID")
+    return violations
+
+
+def attach_announcement_violations(
+    records: list[TraceRecord],
+    session_id: str,
+    expected_pane: str,
+    expected_worklane: str,
+) -> list[str]:
+    announcements = [record for record in records if record.kind == "hook" and record.event_name == CLAUDE_ATTACH_EVENT]
+    if len(announcements) != 1:
+        return [f"expected one {CLAUDE_ATTACH_EVENT} from `claude attach`, captured {len(announcements)}"]
+    record = announcements[0]
+    environment = record.environment or {}
+    violations: list[str] = []
+    if parse_json_object(record.standard_input).get("session_id") != session_id:
+        violations.append(f"{CLAUDE_ATTACH_EVENT} did not name session {session_id}")
+    if environment.get("ZENTTY_PANE_ID") != expected_pane or environment.get("ZENTTY_WORKLANE_ID") != expected_worklane:
+        violations.append(f"{CLAUDE_ATTACH_EVENT} came from pane {environment.get('ZENTTY_PANE_ID')!r}, expected {expected_pane!r}")
+    if parse_positive_int(environment.get("ZENTTY_CLAUDE_PID")) is None:
+        violations.append(f"{CLAUDE_ATTACH_EVENT} carried no attach client pid")
+    return violations
 
 
 def missing_manifest_wrapper(wrapper_dir: pathlib.Path | None, profile: AgentProfile) -> str | None:
@@ -3378,6 +3932,8 @@ class BenchRunner:
             return self._run_synthetic_scenario(agent, scenario, env)
         if profile.expectations[scenario].resume_roundtrip:
             return self._run_resume_roundtrip_scenario(agent, scenario, env)
+        if profile.expectations[scenario].daemon_pane_routing:
+            return self._run_daemon_pane_routing_scenario(agent, scenario, env)
         if profile.tool in self.manifests:
             missing = missing_manifest_wrapper(self.manifest_wrapper_dirs.get(profile.tool), profile)
         else:
@@ -3388,7 +3944,7 @@ class BenchRunner:
                 [],
                 [],
             )
-        if profile.tool == "kimi" and profile.kimi_variant in ("legacy", "modern"):
+        if profile_pins_binary_variant(profile):
             names = list(dict.fromkeys([profile.command] + profile.real_binary_names))
             wrapper_candidates = all_which_candidates(names, env["PATH"])
             command = wrapper_candidates[0] if wrapper_candidates else None
@@ -3396,9 +3952,10 @@ class BenchRunner:
                 return self._finalize_result(self._skip_or_fail(agent, scenario, f"none of {', '.join(names)} found", "binary-skip"), [], [])
             real_command, real_skip_message = resolve_agent_binary(profile, filtered_inherited_path(env["PATH"]))
             if not real_command:
-                return self._finalize_result(self._skip_or_fail(agent, scenario, real_skip_message or "kimi binary not found", "binary-skip"), [], [])
+                return self._finalize_result(self._skip_or_fail(agent, scenario, real_skip_message or f"{profile.tool} binary not found", "binary-skip"), [], [])
             env["PATH"] = prioritize_path_entry_after_zentty_resources(env["PATH"], str(pathlib.Path(real_command).parent))
-            env["ZENTTY_KIMI_VARIANT"] = profile.kimi_variant
+            if profile.tool == "kimi":
+                env["ZENTTY_KIMI_VARIANT"] = profile.kimi_variant
             env["ZENTTY_REAL_BINARY"] = real_command
         else:
             command, skip_message = resolve_agent_binary(profile, env["PATH"])
@@ -3482,6 +4039,141 @@ class BenchRunner:
             agent_tool=profile.tool,
         )
         return self._finalize_result(result, self.recorder.records(), observations)
+
+    def _run_daemon_pane_routing_scenario(self, agent: str, scenario: str, env: dict[str, str]) -> ScenarioResult:
+        # Regression guard for dedene/zentty#121. Claude runs background
+        # sessions under one per-user daemon that keeps the environment of
+        # whichever pane started it. Phase 1 starts that daemon with the real
+        # binary under a foreign pane identity. Phase 2 launches `claude --bg`
+        # through the wrapper as the bench pane. Every hook the capture server
+        # then sees must carry the bench pane, not the daemon's.
+        env = dict(env)
+        profile = self.profiles[agent]
+        expectation = profile.expectations[scenario]
+        if profile.tool != "claude":
+            return self._finalize_result(
+                self._skip_or_fail(agent, scenario, "daemon_pane_routing is only defined for claude", "scenario-skip"), [], []
+            )
+        if missing := missing_agent_wrapper_resource(self._resolved_app_path, profile):
+            return self._finalize_result(self._skip_or_fail(agent, scenario, missing, "missing-wrapper"), [], [])
+        command, skip_message = resolve_agent_binary(profile, env["PATH"])
+        real_command, real_skip_message = resolve_agent_binary(profile, filtered_inherited_path(env["PATH"]))
+        if not command or not real_command:
+            detail = skip_message or real_skip_message or "claude binary not found"
+            return self._finalize_result(self._skip_or_fail(agent, scenario, detail, "binary-skip"), [], [])
+        preexisting = claude_daemon_pids()
+        if preexisting:
+            detail = "a Claude background daemon or session is already running; refusing to share or stop it"
+            return self._finalize_result(self._skip_or_fail(agent, scenario, detail, "scenario-skip"), [], [])
+
+        version = run_version(command, profile.version_args, env)
+        self.recorder.append(TraceRecord(kind="version", agent=agent, scenario=scenario, extra={"version": version}))
+        repo = self._make_repo(agent, scenario)
+        try:
+            ensure_claude_workspace_trust(repo)
+        except OSError as error:
+            self.recorder.append(
+                TraceRecord(kind="note", agent=agent, scenario=scenario, extra={"claude_workspace_trust_error": str(error)})
+            )
+
+        starter_env = dict(env)
+        starter_env["ZENTTY_PANE_ID"] = DAEMON_STARTER_PANE_ID
+        starter_env["ZENTTY_WORKLANE_ID"] = DAEMON_STARTER_WORKLANE_ID
+        starter_env["ZENTTY_PANE_TOKEN"] = "agent-bench-daemon-starter-token"
+        starter_env["ZENTTY_CLAUDE_PID"] = DAEMON_STARTER_CLAUDE_PID
+        session_ids: list[str] = []
+        launched_ids: list[str] = []
+        observations: list[TerminalObservation] = []
+        try:
+            starter = run_pty(
+                [real_command, "--setting-sources", "project,local", "--bg", DAEMON_STARTER_PROMPT],
+                env=starter_env,
+                cwd=repo,
+                inputs=[],
+                timeout=self.args.timeout,
+                transcript_path=self.run_dir / f"{agent}-{scenario}-daemon-starter.terminal.log",
+            )
+            session_ids.extend(backgrounded_session_ids(starter.output))
+            if starter.timed_out or not session_ids:
+                skip = matches_any(starter.output, profile.skip_patterns)
+                detail = "could not start the Claude daemon with `claude --bg`"
+                kind = "auth-skip" if skip else "process-timeout" if starter.timed_out else "scenario-skip"
+                return self._finalize_result(self._skip_or_fail(agent, scenario, detail, kind), [], [])
+
+            launched = run_pty(
+                [command] + profile.launch_args_by_scenario.get(scenario, []),
+                env=env,
+                cwd=repo,
+                inputs=[],
+                timeout=self.args.timeout,
+                transcript_path=self.run_dir / f"{agent}-{scenario}.terminal.log",
+            )
+            observations.extend(launched.terminal_observations)
+            session_ids.extend(backgrounded_session_ids(launched.output))
+            deadline = time.time() + self.args.timeout
+            while time.time() < deadline:
+                if not validate_scenario(agent, expectation, self.recorder.records(), agent_tool=profile.tool).missing_events:
+                    break
+                time.sleep(0.5)
+
+            # Phase 3: `claude attach` from a third pane. The client fires no
+            # hooks; the wrapper has to announce the re-home itself.
+            launched_ids = backgrounded_session_ids(launched.output)
+            if launched_ids:
+                attach_env = dict(env)
+                attach_env["ZENTTY_PANE_ID"] = DAEMON_ATTACH_PANE_ID
+                attach_env["ZENTTY_WORKLANE_ID"] = DAEMON_ATTACH_WORKLANE_ID
+                attached = run_pty(
+                    [command, "attach", launched_ids[0]],
+                    env=attach_env,
+                    cwd=repo,
+                    inputs=[],
+                    timeout=min(self.args.timeout, 60),
+                    transcript_path=self.run_dir / f"{agent}-{scenario}-attach.terminal.log",
+                    # Detaching (Ctrl-C twice) drops into the agents view
+                    # instead of exiting, so end the client once it has
+                    # attached and the announcement is on record.
+                    completion_predicate=lambda output, _observations: (
+                        "ZENTTY_AGENT_BENCH_OK" in output
+                        and any(record.event_name == CLAUDE_ATTACH_EVENT for record in self.recorder.records())
+                    ),
+                )
+                observations.extend(attached.terminal_observations)
+        finally:
+            for session_id in session_ids:
+                subprocess.run(
+                    [real_command, "stop", session_id],
+                    env=starter_env,
+                    cwd=repo,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
+            stop_claude_daemon_processes(excluding=preexisting)
+
+        records = [record for record in self.recorder.records() if record.agent == agent and record.scenario == scenario]
+        result = validate_scenario(agent, expectation, records, agent_tool=profile.tool)
+        if result.passed:
+            violations = daemon_routing_violations(
+                records,
+                expected_pane=env["ZENTTY_PANE_ID"],
+                expected_worklane=env["ZENTTY_WORKLANE_ID"],
+                starter_claude_pid=DAEMON_STARTER_CLAUDE_PID,
+            )
+            if not violations:
+                violations = attach_announcement_violations(
+                    records,
+                    session_id=(launched_ids or [""])[0],
+                    expected_pane=DAEMON_ATTACH_PANE_ID,
+                    expected_worklane=DAEMON_ATTACH_WORKLANE_ID,
+                )
+            if violations:
+                result.passed = False
+                result.status = "fail"
+                result.result_kind = "wrong-pane-routing"
+                result.detail = "; ".join(violations[:3])
+        return self._finalize_result(result, records, observations)
 
     def _run_synthetic_scenario(self, agent: str, scenario: str, env: dict[str, str]) -> ScenarioResult:
         # Synthetic scenarios bypass the agent binary entirely. They pipe a
@@ -3700,12 +4392,22 @@ class BenchRunner:
             result_kind=result_kind,
         )
 
+    def _write_hook_trace(self, result: ScenarioResult, observations: list[TerminalObservation]) -> None:
+        payloads = self.recorder.hook_trace_payloads(result.agent, result.scenario)
+        if not payloads:
+            return
+        path = self.run_dir / f"{result.agent}-{result.scenario}-hook-trace.jsonl"
+        with path.open("w", encoding="utf-8") as trace:
+            for line in sanitized_hook_trace(payloads, observations):
+                trace.write(json.dumps(line, sort_keys=True, ensure_ascii=False) + "\n")
+
     def _finalize_result(
         self,
         result: ScenarioResult,
         records: list[TraceRecord],
         observations: list[TerminalObservation],
     ) -> ScenarioResult:
+        self._write_hook_trace(result, observations)
         result.terminal_final_phase = terminal_final_phase(observations)
         result.terminal_post_scripted_input_phase = terminal_phase_after_scripted_input(result.agent, result.scenario, observations)
         result.terminal_phase_sequence = terminal_phase_sequence(observations)
@@ -3775,6 +4477,11 @@ class BenchRunner:
         repo = self.run_dir / "repos" / f"{agent}-{scenario}"
         repo.mkdir(parents=True, exist_ok=True)
         (repo / "README.md").write_text("Zentty agent bench temporary repository.\n", encoding="utf-8")
+        profile = self.profiles.get(agent)
+        for relative_path, contents in (profile.repo_files_by_scenario.get(scenario, {}) if profile else {}).items():
+            path = repo / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
         subprocess.run(["git", "init"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return repo
 
@@ -3804,7 +4511,6 @@ class BenchRunner:
                     "Pass --app-path to a fresh build product or run without --no-build."
                 )
             raise SystemExit("--no-build requires --app-path when build/Debug/Zentty.app is absent")
-        subprocess.run(["xcodebuild", "-project", "Zentty.xcodeproj", "-scheme", "Zentty", "-destination", "platform=macOS", "build"], cwd=REPO_ROOT, check=True)
         settings = subprocess.run(
             ["xcodebuild", "-project", "Zentty.xcodeproj", "-scheme", "Zentty", "-showBuildSettings"],
             cwd=REPO_ROOT,
@@ -3813,10 +4519,25 @@ class BenchRunner:
             stdout=subprocess.PIPE,
         ).stdout
         values = parse_build_settings(settings)
+        team_id = values.get("DEVELOPMENT_TEAM", "")
+        requested_signing = getattr(self.args, "signing", "auto")
+        signing = resolve_signing_mode(requested_signing, team_id)
+        if signing == "ad-hoc" and requested_signing == "auto":
+            print(
+                f"agent-bench: no Apple Development identity for team {team_id}; building with ad-hoc signing "
+                "(pass --signing team to force team signing)",
+                file=sys.stderr,
+            )
+        subprocess.run(
+            ["xcodebuild", "-project", "Zentty.xcodeproj", "-scheme", "Zentty", "-destination", "platform=macOS", "build"]
+            + xcodebuild_signing_overrides(signing),
+            cwd=REPO_ROOT,
+            check=True,
+        )
         return pathlib.Path(values["BUILT_PRODUCTS_DIR"]) / values.get("FULL_PRODUCT_NAME", "Zentty.app")
 
     def _base_environment(self, resources_dir: pathlib.Path) -> dict[str, str]:
-        env = os.environ.copy()
+        env = without_parent_agent_session(os.environ)
         wrapper_dirs = [resources_dir / "bin" / agent for agent in SUPPORTED_AGENTS]
         wrapper_dirs = [path for path in wrapper_dirs if path.exists()]
         shared = resources_dir / "bin" / "shared"
@@ -3981,6 +4702,11 @@ def run_pty(
     os.close(slave)
     start = time.monotonic()
     sent = [False] * len(inputs)
+    # When each input's `match` first appeared; an optional `delay` (seconds)
+    # counts from there, for TUIs that ignore keys typed the instant a prompt
+    # opens.
+    matched_at: list[float | None] = [None] * len(inputs)
+    last_input_offset = 0
     output = bytearray()
     terminal_observations: list[TerminalObservation] = []
     seen_terminal_offsets: set[tuple[int, str]] = set()
@@ -4007,11 +4733,20 @@ def run_pty(
             for index, item in enumerate(inputs):
                 if sent[index]:
                     continue
+                after_previous = bool(item.get("after_previous"))
+                if after_previous and not all(sent[:index]):
+                    continue
                 match = item.get("match")
                 if isinstance(match, str) and match:
                     text_so_far = output.decode("utf-8", errors="replace")
-                    if not re.search(match, text_so_far, flags=re.I | re.S):
+                    # `after_previous` looks only at output since the last
+                    # input, for a dialog that repeats an earlier one's words.
+                    if not scripted_input_matches(match, text_so_far[last_input_offset:] if after_previous else text_so_far):
                         continue
+                if matched_at[index] is None:
+                    matched_at[index] = now
+                if now - (matched_at[index] or now) < float(item.get("delay", 0)):
+                    continue
                 if now - start >= float(item.get("after", 0)):
                     text_so_far = output.decode("utf-8", errors="replace")
                     os.write(master, str(item.get("text", "")).encode("utf-8"))
@@ -4024,6 +4759,7 @@ def run_pty(
                         )
                     )
                     sent[index] = True
+                    last_input_offset = len(text_so_far)
             ready, _, _ = select.select([master], [], [], 0.05)
             if ready:
                 try:
@@ -4072,6 +4808,18 @@ def run_pty(
         return PtyResult(exit_code, False, text, terminal_observations=terminal_observations)
     finally:
         os.close(master)
+
+
+def scripted_input_match_text(output: str) -> str:
+    """The terminal stream as `input_by_scenario` matches see it: word gaps
+    drawn with cursor moves become spaces and other CSI sequences go, so a
+    multi-word match works on a redraw. OSC titles stay matchable."""
+    return strip_ansi_sequences(TERMINAL_CURSOR_GAP_PATTERN.sub(" ", output))
+
+
+def scripted_input_matches(pattern: str, output: str) -> bool:
+    flags = re.I | re.S
+    return bool(re.search(pattern, output, flags=flags) or re.search(pattern, scripted_input_match_text(output), flags=flags))
 
 
 def scripted_input_label(item: dict[str, Any]) -> str:
@@ -4131,9 +4879,25 @@ def resolve_agent_binary(
             if probe(candidate) == profile.kimi_variant:
                 return candidate, None
         return None, f"no {profile.kimi_variant} kimi binary found"
+    if profile.tool == "opencode" and profile.opencode_generation in ("v1", "v2"):
+        probe = variant_probe or probe_opencode_generation
+        for candidate in candidates:
+            if probe(candidate) == profile.opencode_generation:
+                return candidate, None
+        return None, f"no opencode {profile.opencode_generation} binary found"
     if candidates:
         return candidates[0], None
     return None, f"none of {', '.join(names)} found"
+
+
+def profile_pins_binary_variant(profile: AgentProfile) -> bool:
+    """Profiles that share a binary name with an incompatible sibling (kimi
+    legacy/modern, opencode v1/v2) pick the real binary by probing it."""
+    if profile.tool == "kimi":
+        return profile.kimi_variant in ("legacy", "modern")
+    if profile.tool == "opencode":
+        return profile.opencode_generation in ("v1", "v2")
+    return False
 
 
 def all_which_candidates(names: list[str], path_value: str) -> list[str]:
@@ -4186,6 +4950,72 @@ def is_modern_kimi_help_output(help_text: str) -> bool:
     return "--config-file" not in strip_ansi_sequences(help_text)
 
 
+def probe_opencode_generation(executable: str) -> str | None:
+    """Mirror of OpenCodeGenerationProbe: v1 prints `1.18.35`, v2 prints
+    `opencode v2.0.26`. Unprobeable binaries (e.g. a skipped postinstall
+    placeholder) return None so a pinned profile skips them."""
+    cached = OPENCODE_GENERATION_PROBE_CACHE.get(executable)
+    if cached:
+        return cached
+    env = os.environ.copy()
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
+    try:
+        result = subprocess.run(
+            [executable, "--version"],
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    generation = parse_opencode_generation(result.stdout) if result.returncode == 0 else None
+    if generation:
+        OPENCODE_GENERATION_PROBE_CACHE[executable] = generation
+    return generation
+
+
+def parse_opencode_generation(version_output: str) -> str | None:
+    match = re.search(r"(\d+)\.\d+", strip_ansi_sequences(version_output))
+    if not match:
+        return None
+    return "v2" if int(match.group(1)) >= 2 else "v1"
+
+
+OPENCODE_V2_SUBCOMMANDS = {
+    "upgrade", "update", "uninstall", "acp", "api", "debug", "auth", "mcp", "plugin",
+    "models", "stats", "mini", "run", "session", "service", "reload", "pair", "serve",
+}
+OPENCODE_V2_SESSION_SUBCOMMANDS = {"run", "mini"}
+OPENCODE_V2_ROOT_FLAGS_WITH_VALUE = {"--session", "-s", "--prompt", "--server", "--log-level", "--completions"}
+
+
+def opencode_standalone_arguments(arguments: list[str]) -> list[str]:
+    """Mirror of OpenCodeGeneration.standaloneArguments: v2 session launches get
+    a private `--standalone` server so the plugin runs with the pane's env
+    instead of inside the shared background service."""
+    if any(arg in ("--standalone", "--server") or arg.startswith("--server=") for arg in arguments):
+        return list(arguments)
+    if any(arg in ("--help", "-h", "--version", "-v") for arg in arguments):
+        return list(arguments)
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--":
+            break
+        if argument.startswith("-"):
+            index += 2 if argument in OPENCODE_V2_ROOT_FLAGS_WITH_VALUE else 1
+            continue
+        if argument not in OPENCODE_V2_SUBCOMMANDS:
+            break
+        if argument not in OPENCODE_V2_SESSION_SUBCOMMANDS:
+            return list(arguments)
+        return arguments[: index + 1] + ["--standalone"] + arguments[index + 1 :]
+    return ["--standalone"] + list(arguments)
+
+
 def strip_ansi_sequences(text: str) -> str:
     return ANSI_ESCAPE_PATTERN.sub("", text)
 
@@ -4201,6 +5031,96 @@ def parse_build_settings(output: str) -> dict[str, str]:
             continue
         values[key] = value
     return values
+
+
+SIGNING_MODES = ("auto", "team", "ad-hoc")
+# Debug builds sign automatically with the project's DEVELOPMENT_TEAM, which
+# needs that team's development certificate. Contributors outside the team
+# fall back to ad-hoc signing; the app has no entitlements that need a profile.
+AD_HOC_SIGNING_OVERRIDES = (
+    "CODE_SIGN_IDENTITY=-",
+    "CODE_SIGN_STYLE=Manual",
+    "DEVELOPMENT_TEAM=",
+    "PROVISIONING_PROFILE_SPECIFIER=",
+)
+DEVELOPMENT_IDENTITY_PREFIXES = ("Apple Development:", "Mac Developer:")
+CODESIGNING_IDENTITY_PATTERN = re.compile(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"(.*)"\s*$')
+CERTIFICATE_PEM_PATTERN = re.compile(
+    r"SHA-1 hash: ([0-9A-F]{40})\s(?:(?!SHA-1 hash:).)*?(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)",
+    re.S,
+)
+SUBJECT_TEAM_ID_PATTERN = re.compile(r"(?:^|[/,])\s*OU\s*=\s*([A-Z0-9]+)")
+
+
+def parse_development_identity_hashes(find_identity_output: str) -> list[str]:
+    """SHA-1 hashes of valid development identities from `security find-identity -v`."""
+    hashes = []
+    for line in find_identity_output.splitlines():
+        match = CODESIGNING_IDENTITY_PATTERN.match(line)
+        if match and match.group(2).startswith(DEVELOPMENT_IDENTITY_PREFIXES):
+            hashes.append(match.group(1))
+    return hashes
+
+
+def parse_certificate_pems(find_certificate_output: str) -> dict[str, str]:
+    """SHA-1 hash -> PEM from `security find-certificate -a -Z -p`."""
+    return {match.group(1): match.group(2) for match in CERTIFICATE_PEM_PATTERN.finditer(find_certificate_output)}
+
+
+def parse_subject_team_id(subject: str) -> str | None:
+    """Team ID (the OU component) from an `openssl x509 -noout -subject` line."""
+    match = SUBJECT_TEAM_ID_PATTERN.search(subject)
+    return match.group(1) if match else None
+
+
+def has_development_identity_for_team(team_id: str) -> bool | None:
+    """Whether the keychain holds a usable development identity for team_id.
+
+    Identity names carry the member ID, not the team ID, so the team comes
+    from each certificate's subject OU. Returns None when the keychain can't
+    be inspected, so callers keep the default signing.
+    """
+    try:
+        identities = subprocess.run(
+            ["security", "find-identity", "-v", "-p", "codesigning"],
+            check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ).stdout
+        hashes = parse_development_identity_hashes(identities)
+        if not hashes:
+            return False
+        certificates = parse_certificate_pems(
+            subprocess.run(
+                ["security", "find-certificate", "-a", "-Z", "-p"],
+                check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ).stdout
+        )
+        for identity_hash in hashes:
+            pem = certificates.get(identity_hash)
+            if pem is None:
+                continue
+            subject = subprocess.run(
+                ["openssl", "x509", "-noout", "-subject"],
+                input=pem, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ).stdout
+            if parse_subject_team_id(subject) == team_id:
+                return True
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    return False
+
+
+def resolve_signing_mode(requested: str, team_id: str, detector=None) -> str:
+    """Pick "team" or "ad-hoc" signing for the bench build."""
+    if requested != "auto":
+        return requested
+    if not team_id:
+        return "team"
+    detector = detector or has_development_identity_for_team
+    return "ad-hoc" if detector(team_id) is False else "team"
+
+
+def xcodebuild_signing_overrides(mode: str) -> list[str]:
+    return list(AD_HOC_SIGNING_OVERRIDES) if mode == "ad-hoc" else []
 
 
 def app_has_agent_bench_resources(app_path: pathlib.Path) -> bool:
@@ -4562,6 +5482,48 @@ def read_jsonc_object(path: pathlib.Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _is_zentty_runtime_path(path: str) -> bool:
+    """Mirror of ZenttyRuntimePaths.isRuntimeOverlayPath."""
+    standardized = os.path.normpath(path)
+    return "/.config/zentty/run/" in standardized or "/Library/Caches/Zentty/" in standardized
+
+
+def _extract_muse_hook_env_allowlist(arguments: list[str]) -> tuple[list[str], list[str]]:
+    """Mirror of AgentLaunchBootstrap.extractMuseHookEnvAllowlist: a user
+    `-c managed_hooks_env_vars=[...]` is folded into ours, since Muse refuses
+    a run that sets one key twice."""
+    prefix = "managed_hooks_env_vars="
+
+    def parsed(assignment: str) -> list[str] | None:
+        if not assignment.startswith(prefix):
+            return None
+        try:
+            values = json.loads(assignment[len(prefix):])
+        except ValueError:
+            return None
+        return [str(value) for value in values] if isinstance(values, list) else None
+
+    forwarded: list[str] = []
+    names: list[str] = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--":
+            forwarded.extend(arguments[index:])
+            break
+        if argument in ("-c", "--config") and index + 1 < len(arguments) and (values := parsed(arguments[index + 1])) is not None:
+            names.extend(values)
+            index += 2
+            continue
+        if argument.startswith("--config=") and (values := parsed(argument[len("--config="):])) is not None:
+            names.extend(values)
+            index += 1
+            continue
+        forwarded.append(argument)
+        index += 1
+    return forwarded, names
+
+
 def _extract_devin_config_override(arguments: list[str]) -> tuple[list[str], str | None]:
     """Python mirror of AgentLaunchBootstrap.extractDevinConfigOverride."""
     forwarded: list[str] = []
@@ -4785,6 +5747,31 @@ def amp_option_name(argument: str) -> str:
     return argument.split("=", 1)[0] if argument.startswith("--") else argument
 
 
+CLAUDE_HOOK_ROUTING_KEYS = (
+    "ZENTTY_INSTANCE_SOCKET",
+    "ZENTTY_INSTANCE_ID",
+    "ZENTTY_WINDOW_ID",
+    "ZENTTY_WORKLANE_ID",
+    "ZENTTY_PANE_ID",
+    "ZENTTY_PANE_TOKEN",
+)
+
+
+def claude_hook_command(cli_path: str, environment: dict[str, Any]) -> str:
+    # Mirror AgentLaunchBootstrap.claudeHookCommand: the command carries the
+    # launch pane's routing so a daemon-run session does not use the daemon's.
+    command = f'"{shell_escape_double_quoted(cli_path)}" ipc agent-event --adapter=claude'
+
+    def value(key: str) -> str:
+        return str(environment.get(key) or "").strip()
+
+    if not all(value(key) for key in ("ZENTTY_WORKLANE_ID", "ZENTTY_PANE_ID", "ZENTTY_PANE_TOKEN")):
+        return command
+    unset = [f"-u {key}" for key in CLAUDE_HOOK_ROUTING_KEYS if not value(key)]
+    assignments = [f'{key}="{shell_escape_double_quoted(value(key))}"' for key in CLAUDE_HOOK_ROUTING_KEYS if value(key)]
+    return " ".join(["/usr/bin/env", *unset, *assignments, command])
+
+
 def shell_escape_double_quoted(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
 
@@ -4841,11 +5828,19 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--strict", action="store_true", help="Treat skips as failures.")
     run.add_argument("--no-build", action="store_true", help="Do not build Zentty first.")
     run.add_argument("--app-path", help="Path to Zentty.app to use.")
+    run.add_argument(
+        "--signing",
+        choices=SIGNING_MODES,
+        default="auto",
+        help="Code signing for the bench build: auto falls back to ad-hoc when the keychain has no "
+        "development identity for the project's team.",
+    )
     run.add_argument("--run-dir", help="Directory for traces and reports.")
 
     self_test = sub.add_parser("self-test", help="Exercise the capture server without model calls.")
     self_test.add_argument("--no-build", action="store_true")
     self_test.add_argument("--app-path")
+    self_test.add_argument("--signing", choices=SIGNING_MODES, default="auto")
     self_test.add_argument("--run-dir")
     self_test.add_argument("--agents", default="codex")
     self_test.add_argument("--scenarios", default="smoke")

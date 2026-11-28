@@ -7,8 +7,21 @@ enum AppConfigTOML {
         var hasShortcutValue = false
     }
 
+    /// Outcome of decoding one `key = value` line in a known section. Boolean
+    /// literals keep the decoders terse: `true` applied, `false` invalid.
+    private enum AssignmentResult: ExpressibleByBooleanLiteral {
+        case applied
+        case unknownKey
+        case invalid
+
+        init(booleanLiteral value: Bool) {
+            self = value ? .applied : .invalid
+        }
+    }
+
     private enum Section: Equatable {
         case root
+        case unknown
         case sidebar
         case paneLayout
         case panes
@@ -29,7 +42,10 @@ enum AppConfigTOML {
         case agentTeams
         case agentCaffeination
         case agentLists
+        case agents
+        case agentHistory
         case menuBar
+        case floats
         case agentIntegrations
         case agentIntegrationStates
     }
@@ -38,6 +54,7 @@ enum AppConfigTOML {
         var lines: [String] = []
 
         lines.append("[sidebar]")
+        lines.append("show_overlays = \(config.sidebar.showOverlays)")
         lines.append("width = \(format(number: config.sidebar.width))")
         lines.append("visibility = \(encode(string: config.sidebar.visibility.rawValue))")
         lines.append("")
@@ -57,6 +74,8 @@ enum AppConfigTOML {
         lines.append("focus_follows_mouse = \(config.panes.focusFollowsMouse)")
         lines.append("focus_follows_mouse_delay = \(encode(string: config.panes.focusFollowsMouseDelay.rawValue))")
         lines.append("focus_on_1password_prompt = \(config.panes.focusOnOnePasswordPrompt)")
+        lines.append("return_after_1password_prompt = \(config.panes.returnAfterOnePasswordPrompt)")
+        lines.append("program_status = \(config.panes.programStatusEnabled)")
         lines.append("")
 
         if config.appearance != .default {
@@ -96,7 +115,7 @@ enum AppConfigTOML {
                 lines.append("[[open_with.custom_apps]]")
                 lines.append("id = \(encode(string: app.id))")
                 lines.append("name = \(encode(string: app.name))")
-                lines.append("path = \(encode(string: app.appPath))")
+                lines.append("path = \(encode(string: portablePath(app.appPath)))")
                 lines.append("")
             }
 
@@ -118,7 +137,7 @@ enum AppConfigTOML {
                 lines.append("[[server_detection.custom_browsers]]")
                 lines.append("id = \(encode(string: browser.id))")
                 lines.append("name = \(encode(string: browser.name))")
-                lines.append("path = \(encode(string: browser.appPath))")
+                lines.append("path = \(encode(string: portablePath(browser.appPath)))")
                 if let bundleIdentifier = browser.bundleIdentifier, !bundleIdentifier.isEmpty {
                     lines.append("bundle_identifier = \(encode(string: bundleIdentifier))")
                 }
@@ -158,6 +177,7 @@ enum AppConfigTOML {
         if let customDisplayName = config.notifications.customSoundDisplayName {
             lines.append("custom_sound_display_name = \(encode(string: customDisplayName))")
         }
+        lines.append("inline_reply = \(config.notifications.inlineReply)")
 
         lines.append("")
         lines.append("[confirmations]")
@@ -184,6 +204,7 @@ enum AppConfigTOML {
         lines.append("")
         lines.append("[restore]")
         lines.append("restore_workspace_on_launch = \(config.restore.restoreWorkspaceOnLaunch)")
+        lines.append("scrollback = \(config.restore.restoreScrollback)")
 
         lines.append("")
         lines.append("[agent_teams]")
@@ -199,8 +220,22 @@ enum AppConfigTOML {
         lines.append("always_show_subagent_lists = \(config.agentLists.alwaysShowSubagentLists)")
 
         lines.append("")
+        lines.append("[agents]")
+        lines.append("fork_destination = \(encode(string: config.agents.forkDestination.rawValue))")
+
+        lines.append("")
+        lines.append("[agent_history]")
+        lines.append("excluded_folders = \(encode(strings: config.agentHistory.excludedFolders.map(portablePath)))")
+        lines.append("allow_agents_all_projects = \(config.agentHistory.allowAgentsAllProjects)")
+
+        lines.append("")
         lines.append("[menu_bar]")
         lines.append("show_status_item = \(config.menuBar.showStatusItem)")
+
+        lines.append("")
+        lines.append("[floats]")
+        lines.append("auto_pop_needs_input = \(config.floats.autoPopNeedsInput)")
+        lines.append("pip_size = \(encode(string: config.floats.pipSize.rawValue))")
 
         lines.append("")
         lines.append("[agent_integrations]")
@@ -215,6 +250,7 @@ enum AppConfigTOML {
             }
         }
 
+        lines = config.preservedTOML.merged(into: lines)
         return lines.joined(separator: "\n") + "\n"
     }
 
@@ -225,10 +261,16 @@ enum AppConfigTOML {
         var serverCustomBrowsers: [ServerBrowserCustomApp] = []
         var decodedShortcutBindings: [DecodedShortcutBinding] = []
 
+        var preserved = AppConfigPreservedTOML()
+        var sectionHeader = ""
+
         for rawLine in source.components(separatedBy: .newlines) {
             let line = stripComment(from: rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else {
                 continue
+            }
+            if line.hasPrefix("[") {
+                sectionHeader = line
             }
 
             if line == "[sidebar]" {
@@ -316,8 +358,20 @@ enum AppConfigTOML {
                 section = .agentLists
                 continue
             }
+            if line == "[agents]" {
+                section = .agents
+                continue
+            }
+            if line == "[agent_history]" {
+                section = .agentHistory
+                continue
+            }
             if line == "[menu_bar]" {
                 section = .menuBar
+                continue
+            }
+            if line == "[floats]" {
+                section = .floats
                 continue
             }
             if line == "[agent_integrations]" {
@@ -328,112 +382,97 @@ enum AppConfigTOML {
                 section = .agentIntegrationStates
                 continue
             }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                section = .unknown
+                preserved.beginUnknownSection(header: line)
+                continue
+            }
+            let preservedLine = rawLine.trimmingCharacters(in: .whitespaces)
+            if section == .unknown {
+                preserved.appendLineToLastUnknownSection(preservedLine)
+                continue
+            }
             guard let assignment = parseAssignment(line) else {
                 return nil
             }
 
+            let result: AssignmentResult
             switch section {
             case .sidebar:
-                guard decodeSidebarAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeSidebarAssignment(assignment, into: &config)
             case .paneLayout:
-                guard decodePaneLayoutAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodePaneLayoutAssignment(assignment, into: &config)
             case .panes:
-                guard decodePanesAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodePanesAssignment(assignment, into: &config)
             case .appearance:
-                guard decodeAppearanceAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeAppearanceAssignment(assignment, into: &config)
             case .openWith:
-                guard decodeOpenWithAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeOpenWithAssignment(assignment, into: &config)
             case .serverDetection:
-                guard decodeServerDetectionAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeServerDetectionAssignment(assignment, into: &config)
             case .errorReporting:
-                guard decodeErrorReportingAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeErrorReportingAssignment(assignment, into: &config)
             case .customApp(let index):
-                guard customApps.indices.contains(index) else {
+                guard customApps.indices.contains(index),
+                      decodeCustomAppAssignment(assignment, into: &customApps[index]) else {
                     return nil
                 }
-                guard decodeCustomAppAssignment(assignment, into: &customApps[index]) else {
-                    return nil
-                }
+                result = .applied
             case .serverCustomBrowser(let index):
-                guard serverCustomBrowsers.indices.contains(index) else {
+                guard serverCustomBrowsers.indices.contains(index),
+                      decodeServerCustomBrowserAssignment(assignment, into: &serverCustomBrowsers[index]) else {
                     return nil
                 }
-                guard decodeServerCustomBrowserAssignment(assignment, into: &serverCustomBrowsers[index]) else {
-                    return nil
-                }
+                result = .applied
             case .shortcutBinding(let index):
-                guard decodedShortcutBindings.indices.contains(index) else {
+                guard decodedShortcutBindings.indices.contains(index),
+                      decodeShortcutAssignment(assignment, into: &decodedShortcutBindings[index]) else {
                     return nil
                 }
-                guard decodeShortcutAssignment(assignment, into: &decodedShortcutBindings[index]) else {
-                    return nil
-                }
-            case .shortcuts:
-                continue
+                result = .applied
             case .notifications:
-                guard decodeNotificationsAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeNotificationsAssignment(assignment, into: &config)
             case .confirmations:
-                guard decodeConfirmationsAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeConfirmationsAssignment(assignment, into: &config)
             case .clipboard:
-                guard decodeClipboardAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeClipboardAssignment(assignment, into: &config)
             case .worklanes:
-                guard decodeWorklanesAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeWorklanesAssignment(assignment, into: &config)
             case .updates:
-                guard decodeUpdatesAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeUpdatesAssignment(assignment, into: &config)
             case .restore:
-                guard decodeRestoreAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeRestoreAssignment(assignment, into: &config)
             case .agentTeams:
-                guard decodeAgentTeamsAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeAgentTeamsAssignment(assignment, into: &config)
             case .agentCaffeination:
-                guard decodeAgentCaffeinationAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeAgentCaffeinationAssignment(assignment, into: &config)
             case .agentLists:
-                guard decodeAgentListsAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeAgentListsAssignment(assignment, into: &config)
+            case .agents:
+                result = decodeAgentsAssignment(assignment, into: &config)
+            case .agentHistory:
+                result = decodeAgentHistoryAssignment(assignment, into: &config)
             case .menuBar:
-                guard decodeMenuBarAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeMenuBarAssignment(assignment, into: &config)
+            case .floats:
+                result = decodeFloatsAssignment(assignment, into: &config)
             case .agentIntegrations:
-                guard decodeAgentIntegrationsAssignment(assignment, into: &config) else {
-                    return nil
-                }
+                result = decodeAgentIntegrationsAssignment(assignment, into: &config)
             case .agentIntegrationStates:
-                guard decodeAgentIntegrationStatesAssignment(assignment, into: &config) else {
-                    return nil
-                }
-            case .root:
+                result = decodeAgentIntegrationStatesAssignment(assignment, into: &config)
+            case .root, .shortcuts:
+                result = .unknownKey
+            case .unknown:
                 continue
+            }
+
+            switch result {
+            case .applied:
+                continue
+            case .unknownKey:
+                preserved.appendExtraLine(preservedLine, toSectionHeader: section == .root ? "" : sectionHeader)
+            case .invalid:
+                return nil
             }
         }
 
@@ -456,14 +495,18 @@ enum AppConfigTOML {
         config.openWith.customApps = customApps
         config.serverDetection.customBrowsers = serverCustomBrowsers
         config.shortcuts.bindings = shortcuts
+        config.preservedTOML = preserved
         return config
     }
 
     private static func decodeSidebarAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
+        case "show_overlays":
+            guard let value = decodeBool(assignment.value) else { return false }
+            config.sidebar.showOverlays = value
         case "width":
             guard let value = Double(assignment.value) else {
                 return false
@@ -476,7 +519,7 @@ enum AppConfigTOML {
             }
             config.sidebar.visibility = visibility
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -485,7 +528,7 @@ enum AppConfigTOML {
     private static func decodePaneLayoutAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "laptop":
             guard let raw = decodeString(assignment.value),
@@ -518,7 +561,7 @@ enum AppConfigTOML {
             }
             config.paneLayout.visibleSplitWindowWidth = width
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -527,7 +570,7 @@ enum AppConfigTOML {
     private static func decodeOpenWithAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "primary_target_id":
             guard let value = decodeString(assignment.value), !value.isEmpty else {
@@ -540,7 +583,7 @@ enum AppConfigTOML {
             }
             config.openWith.enabledTargetIDs = values
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -549,7 +592,7 @@ enum AppConfigTOML {
     private static func decodeServerDetectionAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "passive_detection_enabled":
             guard let value = decodeBool(assignment.value) else {
@@ -572,7 +615,7 @@ enum AppConfigTOML {
             }
             config.serverDetection.ignoredPortRules = values
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -581,7 +624,7 @@ enum AppConfigTOML {
     private static func decodeAppearanceAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "local_theme_name":
             guard let value = decodeString(assignment.value) else {
@@ -623,7 +666,7 @@ enum AppConfigTOML {
             }
             config.appearance.sidebarSelectionEmphasis = emphasis
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -632,7 +675,7 @@ enum AppConfigTOML {
     private static func decodePanesAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "show_labels":
             guard let value = decodeBool(assignment.value) else {
@@ -675,8 +718,18 @@ enum AppConfigTOML {
                 return false
             }
             config.panes.focusOnOnePasswordPrompt = value
+        case "return_after_1password_prompt":
+            guard let value = decodeBool(assignment.value) else {
+                return false
+            }
+            config.panes.returnAfterOnePasswordPrompt = value
+        case "program_status":
+            guard let value = decodeBool(assignment.value) else {
+                return false
+            }
+            config.panes.programStatusEnabled = value
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -701,7 +754,7 @@ enum AppConfigTOML {
             guard let decoded = decodeString(assignment.value) else {
                 return false
             }
-            app.appPath = decoded
+            app.appPath = (decoded as NSString).expandingTildeInPath
         default:
             return true
         }
@@ -728,7 +781,7 @@ enum AppConfigTOML {
             guard let decoded = decodeString(assignment.value) else {
                 return false
             }
-            browser.appPath = decoded
+            browser.appPath = (decoded as NSString).expandingTildeInPath
         case "bundle_identifier":
             guard let decoded = decodeString(assignment.value) else {
                 return false
@@ -744,7 +797,7 @@ enum AppConfigTOML {
     private static func decodeErrorReportingAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "enabled":
             guard let value = decodeBool(assignment.value) else {
@@ -752,7 +805,7 @@ enum AppConfigTOML {
             }
             config.errorReporting.enabled = value
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -765,7 +818,7 @@ enum AppConfigTOML {
         switch assignment.key {
         case "command_id":
             guard let raw = decodeString(assignment.value),
-                  let commandID = AppCommandID(rawValue: raw) else {
+                  let commandID = AppCommandID(configValue: raw) else {
                 return false
             }
 
@@ -794,7 +847,7 @@ enum AppConfigTOML {
     private static func decodeNotificationsAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "sound_name":
             guard let value = decodeString(assignment.value) else {
@@ -806,8 +859,13 @@ enum AppConfigTOML {
                 return false
             }
             config.notifications.customSoundDisplayName = value
+        case "inline_reply":
+            guard let value = decodeBool(assignment.value) else {
+                return false
+            }
+            config.notifications.inlineReply = value
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -816,7 +874,7 @@ enum AppConfigTOML {
     private static func decodeUpdatesAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "channel":
             guard let raw = decodeString(assignment.value),
@@ -825,7 +883,7 @@ enum AppConfigTOML {
             }
             config.updates.channel = channel
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -834,7 +892,7 @@ enum AppConfigTOML {
     private static func decodeConfirmationsAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "confirm_before_closing_pane":
             guard let value = decodeBool(assignment.value) else { return false }
@@ -846,7 +904,7 @@ enum AppConfigTOML {
             guard let value = decodeBool(assignment.value) else { return false }
             config.confirmations.confirmBeforeQuitting = value
         default:
-            return true
+            return .unknownKey
         }
         return true
     }
@@ -854,7 +912,7 @@ enum AppConfigTOML {
     private static func decodeClipboardAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "always_clean_copies":
             guard let value = decodeBool(assignment.value) else { return false }
@@ -885,7 +943,43 @@ enum AppConfigTOML {
             guard let value = decodeBool(assignment.value) else { return false }
             config.clipboard.showCopyMarkdownCommand = value
         default:
-            return true
+            return .unknownKey
+        }
+
+        return true
+    }
+
+    private static func decodeAgentsAssignment(
+        _ assignment: (key: String, value: String),
+        into config: inout AppConfig
+    ) -> AssignmentResult {
+        switch assignment.key {
+        case "fork_destination":
+            guard let raw = decodeString(assignment.value),
+                  let destination = AgentForkDestination(rawValue: raw) else {
+                return false
+            }
+            config.agents.forkDestination = destination
+        default:
+            return .unknownKey
+        }
+
+        return true
+    }
+
+    private static func decodeAgentHistoryAssignment(
+        _ assignment: (key: String, value: String),
+        into config: inout AppConfig
+    ) -> AssignmentResult {
+        switch assignment.key {
+        case "excluded_folders":
+            guard let folders = decodeStringArray(assignment.value) else { return false }
+            config.agentHistory.excludedFolders = folders.map { ($0 as NSString).expandingTildeInPath }
+        case "allow_agents_all_projects":
+            guard let value = decodeBool(assignment.value) else { return false }
+            config.agentHistory.allowAgentsAllProjects = value
+        default:
+            return .unknownKey
         }
 
         return true
@@ -894,7 +988,7 @@ enum AppConfigTOML {
     private static func decodeWorklanesAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "new_worklane_placement":
             guard let raw = decodeString(assignment.value),
@@ -903,7 +997,7 @@ enum AppConfigTOML {
             }
             config.worklanes.newWorklanePlacement = placement
         default:
-            return true
+            return .unknownKey
         }
 
         return true
@@ -912,13 +1006,16 @@ enum AppConfigTOML {
     private static func decodeRestoreAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "restore_workspace_on_launch":
             guard let value = decodeBool(assignment.value) else { return false }
             config.restore.restoreWorkspaceOnLaunch = value
+        case "scrollback":
+            guard let value = decodeBool(assignment.value) else { return false }
+            config.restore.restoreScrollback = value
         default:
-            return true
+            return .unknownKey
         }
         return true
     }
@@ -926,13 +1023,13 @@ enum AppConfigTOML {
     private static func decodeAgentTeamsAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "enabled":
             guard let value = decodeBool(assignment.value) else { return false }
             config.agentTeams.enabled = value
         default:
-            return true
+            return .unknownKey
         }
         return true
     }
@@ -940,13 +1037,13 @@ enum AppConfigTOML {
     private static func decodeAgentCaffeinationAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "enabled":
             guard let value = decodeBool(assignment.value) else { return false }
             config.agentCaffeination.enabled = value
         default:
-            return true
+            return .unknownKey
         }
         return true
     }
@@ -954,7 +1051,7 @@ enum AppConfigTOML {
     private static func decodeAgentListsAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "always_show_task_lists":
             guard let value = decodeBool(assignment.value) else { return false }
@@ -963,7 +1060,7 @@ enum AppConfigTOML {
             guard let value = decodeBool(assignment.value) else { return false }
             config.agentLists.alwaysShowSubagentLists = value
         default:
-            return true
+            return .unknownKey
         }
         return true
     }
@@ -971,13 +1068,13 @@ enum AppConfigTOML {
     private static func decodeAgentIntegrationsAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "grandfathered_v1":
             guard let value = decodeBool(assignment.value) else { return false }
             config.agentIntegrations.grandfatheredV1 = value
         default:
-            return true
+            return .unknownKey
         }
         return true
     }
@@ -985,14 +1082,15 @@ enum AppConfigTOML {
     private static func decodeAgentIntegrationStatesAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         // key = agent id (`AgentBootstrapTool.id`); value = quoted state.
         guard let raw = decodeString(assignment.value) else { return false }
-        // Unknown/future state values are skipped (not stored) so an older app
-        // reading a newer config never discards the whole file; recognized
-        // values are stored under the raw agent key, which keeps the section
-        // forward-compatible with agents this build doesn't know yet.
-        guard let state = AgentIntegrationState(rawValue: raw) else { return true }
+        // Unknown/future state values are kept as preserved lines (not modeled)
+        // so an older app reading a newer config neither discards the whole
+        // file nor drops the value on save; recognized values are stored under
+        // the raw agent key, which keeps the section forward-compatible with
+        // agents this build doesn't know yet.
+        guard let state = AgentIntegrationState(rawValue: raw) else { return .unknownKey }
         config.agentIntegrations.states[assignment.key] = state
         return true
     }
@@ -1000,7 +1098,7 @@ enum AppConfigTOML {
     private static func decodeMenuBarAssignment(
         _ assignment: (key: String, value: String),
         into config: inout AppConfig
-    ) -> Bool {
+    ) -> AssignmentResult {
         switch assignment.key {
         case "show_status_item":
             guard let value = decodeBool(assignment.value) else { return false }
@@ -1008,7 +1106,27 @@ enum AppConfigTOML {
         case "indicator_style", "hide_idle_panes", "show_waiting_count_on_icon", "click_focuses_waiting_pane":
             return true
         default:
-            return true
+            return .unknownKey
+        }
+        return true
+    }
+
+    private static func decodeFloatsAssignment(
+        _ assignment: (key: String, value: String),
+        into config: inout AppConfig
+    ) -> AssignmentResult {
+        switch assignment.key {
+        case "auto_pop_needs_input":
+            guard let value = decodeBool(assignment.value) else { return false }
+            config.floats.autoPopNeedsInput = value
+        case "pip_size":
+            guard let raw = decodeString(assignment.value),
+                  let size = AppConfig.Floats.PipSize(rawValue: raw) else {
+                return false
+            }
+            config.floats.pipSize = size
+        default:
+            return .unknownKey
         }
         return true
     }
@@ -1019,6 +1137,12 @@ enum AppConfigTOML {
         case "false": return false
         default: return nil
         }
+    }
+
+    /// App paths under the home folder are written as `~/…` so config.toml
+    /// still works on a Mac with a different user name; decode expands them.
+    private static func portablePath(_ path: String) -> String {
+        (path as NSString).abbreviatingWithTildeInPath
     }
 
     private static func parseAssignment(_ line: String) -> (key: String, value: String)? {

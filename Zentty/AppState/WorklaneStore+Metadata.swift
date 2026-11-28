@@ -5,8 +5,26 @@ private let stopSignalLogger = Logger(subsystem: "be.zenjoy.zentty", category: "
 private let codexRestartLogger = Logger(subsystem: "be.zenjoy.zentty", category: "CodexRestart")
 
 extension WorklaneStore {
-    // Suppress stale title ticks briefly after a ready-title-forced idle transition.
-    private static let codexTitleIdleSuppressionWindow: TimeInterval = 1
+    func terminalOpenURLDecision(
+        paneID: PaneID,
+        target: String,
+        kind: TerminalOpenURLKind
+    ) -> TerminalOpenURLDecision? {
+        guard let index = worklaneIndex(containingPane: paneID) else { return nil }
+        let worklane = worklanes[index]
+        let auxiliary = worklane.auxiliaryStateByPaneID[paneID]
+        let location = PaneTerminalLocationResolver.snapshot(
+            metadata: auxiliary?.metadata,
+            shellContext: auxiliary?.shellContext,
+            requestWorkingDirectory: nonInheritedSessionWorkingDirectory(for: paneID, in: worklane)
+        )
+        return TerminalOpenURLPolicy.decision(
+            for: target,
+            kind: kind,
+            workingDirectory: location.workingDirectory
+        )
+    }
+
     private static let codexReadyNotificationRecoveryWindow: TimeInterval = 10
     private static let codexQuestionRetryDelayNanoseconds: [UInt64] = [
         0,
@@ -19,9 +37,7 @@ extension WorklaneStore {
     func updateMetadata(paneID: PaneID, metadata: TerminalMetadata) {
         terminalDiagnostics.recordStoreMetadataUpdate(paneID: paneID)
 
-        guard let worklaneIndex = worklanes.firstIndex(where: { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == paneID })
-        }) else {
+        guard let worklaneIndex = self.worklaneIndex(containingPane: paneID) else {
             return
         }
 
@@ -44,6 +60,7 @@ extension WorklaneStore {
             metadataChangeKind: metadataChangeKind,
             auxiliaryState: previousAuxiliaryState
         )
+        trackClaudeCodeTitleAnimation(paneID: paneID, metadata: metadata, in: &worklane)
 
         // Volatile-title fast path. When the classifier recognizes a pure
         // supported-agent title tick (phase+subject signature unchanged, only
@@ -157,6 +174,12 @@ extension WorklaneStore {
             metadata: metadata,
             in: &worklane
         )
+        completeMuseTurnIfTitleSettled(
+            paneID: paneID,
+            previousMetadata: previousMetadata,
+            metadata: metadata,
+            in: &worklane
+        )
         invalidateGitContextIfNeeded(for: paneID, in: &worklane)
         let prePresentationState = worklane.auxiliaryStateByPaneID[paneID]?.agentStatus?.state.rawValue ?? "<nil>"
         stopSignalLogger.debug(
@@ -216,9 +239,7 @@ extension WorklaneStore {
         paneID: PaneID,
         destination: SSHDestination?
     ) {
-        guard let worklaneIndex = worklanes.firstIndex(where: { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == paneID })
-        }) else {
+        guard let worklaneIndex = self.worklaneIndex(containingPane: paneID) else {
             return
         }
 
@@ -271,10 +292,6 @@ extension WorklaneStore {
 
     func clearPaneState(for paneID: PaneID, in worklane: inout WorklaneState) {
         worklane.auxiliaryStateByPaneID.removeValue(forKey: paneID)
-    }
-
-    func clearStatusDerivedState(for paneID: PaneID, in worklane: inout WorklaneState) {
-        worklane.auxiliaryStateByPaneID[paneID]?.agentStatus = nil
     }
 
     func clearBranchDerivedState(for paneID: PaneID, in worklane: inout WorklaneState) {
@@ -691,6 +708,24 @@ extension WorklaneStore {
         codexResolver.titleIdleSuppressionIsActive(raw, now: now)
     }
 
+    private func trackClaudeCodeTitleAnimation(
+        paneID: PaneID,
+        metadata: TerminalMetadata,
+        in worklane: inout WorklaneState
+    ) {
+        switch TerminalMetadataChangeClassifier.diagnosticAgentStatusTitleSignature(
+            metadata.title,
+            recognizedTool: .claudeCode
+        )?.phase {
+        case .running:
+            worklane.auxiliaryStateByPaneID[paneID, default: PaneAuxiliaryState()].raw.claudeCodeTitleHasAnimated = true
+        case nil:
+            worklane.auxiliaryStateByPaneID[paneID]?.raw.claudeCodeTitleHasAnimated = false
+        case .idle, .starting, .needsInput:
+            break
+        }
+    }
+
     /// When a Claude Code session is blocked on a permission / question prompt
     /// and the terminal title flips from the idle glyph "✳" (which Claude shows
     /// while the dialog is open) to a spinner glyph, the user has answered and
@@ -739,7 +774,11 @@ extension WorklaneStore {
         stopSignalLogger.debug(
             "metadata.claudeSpinnerResume pane=\(paneID.rawValue, privacy: .public) title=\(metadata.title ?? "<nil>", privacy: .public)"
         )
-        clearClaudeHookInteractionContext(sessionID: existingStatus.sessionID, promptText: existingStatus.text)
+        clearClaudeHookInteractionContext(
+            sessionID: existingStatus.sessionID,
+            promptText: existingStatus.text,
+            promptID: existingStatus.interactionPromptID
+        )
     }
 
     /// The hook bridge keeps the open prompt in its session store so a sibling
@@ -750,15 +789,15 @@ extension WorklaneStore {
     ///
     /// Only the prompt this pane was showing is cleared: the spinner title can
     /// land after the bridge has already stored the *next* PermissionRequest,
-    /// and that one must survive.
-    private func clearClaudeHookInteractionContext(sessionID: String?, promptText: String?) {
+    /// and that one must survive, even when it reads the same.
+    private func clearClaudeHookInteractionContext(sessionID: String?, promptText: String?, promptID: String?) {
         guard let sessionID, !sessionID.isEmpty,
               let sessionStore = claudeHookSessionStoreProvider()
         else {
             return
         }
         do {
-            try sessionStore.clearInteractionContext(sessionID: sessionID, ifTextMatches: promptText)
+            try sessionStore.clearInteractionContext(sessionID: sessionID, ifTextMatches: promptText, shownPromptID: promptID)
         } catch {
             stopSignalLogger.error(
                 "metadata.claudeSpinnerResume clearInteractionContext failed session=\(sessionID, privacy: .public) error=\(String(describing: error), privacy: .public)"
@@ -787,6 +826,20 @@ extension WorklaneStore {
                 recognizedTool: .claudeCode
             ),
             signature.phase == .idle,
+            worklane.auxiliaryStateByPaneID[paneID]?.raw.claudeCodeTitleHasAnimated == true
+        else {
+            return false
+        }
+
+        return beginClaudeCodeInterruptGrace(paneID: paneID, in: &worklane)
+    }
+
+    /// Ends a running Claude Code turn the user interrupted once the stop
+    /// grace window expires, unless a hook in the meantime shows Claude still
+    /// working. The resulting idle does not surface "Agent ready".
+    @discardableResult
+    func beginClaudeCodeInterruptGrace(paneID: PaneID, in worklane: inout WorklaneState) -> Bool {
+        guard
             var auxiliaryState = worklane.auxiliaryStateByPaneID[paneID],
             let existingStatus = auxiliaryState.agentStatus,
             existingStatus.tool == .claudeCode,
@@ -808,9 +861,6 @@ extension WorklaneStore {
         auxiliaryState.agentStatus = AgentStatusReconciliation.hydratedStatus(
             auxiliaryState.agentReducerState.reducedStatus(now: now),
             existingStatus: existingStatus
-        )
-        auxiliaryState.raw.codexTitleIdleSuppressionUntil = Date().addingTimeInterval(
-            PaneAgentReducerState.stopGraceWindow + Self.codexTitleIdleSuppressionWindow
         )
         worklane.auxiliaryStateByPaneID[paneID] = auxiliaryState
         scheduleAgentStatusSweep(
@@ -973,9 +1023,7 @@ extension WorklaneStore {
     }
 
     func updateGitContext(paneID: PaneID, gitContext: PaneGitContext?) {
-        guard let worklaneIndex = worklanes.firstIndex(where: { worklane in
-            worklane.paneStripState.panes.contains(where: { $0.id == paneID })
-        }) else {
+        guard let worklaneIndex = self.worklaneIndex(containingPane: paneID) else {
             return
         }
 
@@ -999,12 +1047,20 @@ extension WorklaneStore {
     }
 
     func recomputePresentation(for paneID: PaneID, in worklane: inout WorklaneState) {
-        guard let pane = worklane.paneStripState.panes.first(where: { $0.id == paneID }) else {
+        guard let pane = worklane.pane(id: paneID) else {
             return
         }
 
         clearExpiredCodexTitleIdleSuppression(for: paneID, in: &worklane)
         clearExpiredCodexInterruptSuppression(for: paneID, in: &worklane)
+        if let snapshot = worklane.auxiliaryStateByPaneID[paneID]?.raw.foregroundAgentSnapshot {
+            if worklane.auxiliaryStateByPaneID[paneID]?.raw.shellContext?.scope == .remote
+                || worklane.auxiliaryStateByPaneID[paneID]?.raw.foregroundSSHDestination != nil {
+                worklane.auxiliaryStateByPaneID[paneID]?.raw.foregroundAgentSnapshot = nil
+            } else {
+                worklane.auxiliaryStateByPaneID[paneID]?.raw.reconcileForegroundAgent(snapshot)
+            }
+        }
         let previousPresentation = worklane.auxiliaryStateByPaneID[paneID]?.presentation
         let raw = worklane.auxiliaryStateByPaneID[paneID]?.raw ?? PaneRawState()
         let presentation = PanePresentationNormalizer.normalize(
@@ -1016,16 +1072,23 @@ extension WorklaneStore {
                 : nil
         )
         worklane.auxiliaryStateByPaneID[paneID, default: PaneAuxiliaryState()].presentation = presentation
+        dropSpentCheckBackReminder(for: paneID, in: &worklane)
 
         // Bridge: when the presentation phase resolves to an active state
         // (.running, .needsInput) but the raw agentStatus hasn't recorded
         // that it was ever running, propagate the observation. This closes
         // the gap for agents like Copilot where "running" is derived from
-        // OSC progress at the presentation layer, not from hook events.
+        // OSC progress at the presentation layer, not from hook events. The
+        // reducer session gets it too: the sweep rewrites agentStatus from the
+        // reducer, and an explicit idle drops a session that never ran.
         if presentation.isWorking,
-           worklane.auxiliaryStateByPaneID[paneID]?.agentStatus != nil,
-           worklane.auxiliaryStateByPaneID[paneID]?.agentStatus?.hasObservedRunning == false {
+           let status = worklane.auxiliaryStateByPaneID[paneID]?.agentStatus,
+           status.hasObservedRunning == false {
             worklane.auxiliaryStateByPaneID[paneID]?.agentStatus?.hasObservedRunning = true
+            if let sessionID = status.sessionID {
+                worklane.auxiliaryStateByPaneID[paneID]?.agentReducerState
+                    .sessionsByID[sessionID]?.hasObservedRunning = true
+            }
         }
 
         // Bridge: when the presentation phase transitions from actively
@@ -1037,7 +1100,9 @@ extension WorklaneStore {
         if previousPresentation?.isWorking == true,
            presentation.runtimePhase == .idle,
            worklane.auxiliaryStateByPaneID[paneID]?.agentStatus != nil,
-           !codexTitleIdleSuppressionIsActive(raw) {
+           !codexTitleIdleSuppressionIsActive(raw),
+           worklane.auxiliaryStateByPaneID[paneID]?.agentReducerState
+               .presentedSessionIsInterrupted(now: currentDateProvider()) != true {
             let bridgePrevPhase = previousPresentation?.runtimePhase.rawValue ?? "<nil>"
             let bridgeTool = worklane.auxiliaryStateByPaneID[paneID]?.agentStatus?.tool.displayName ?? "<nil>"
             stopSignalLogger.debug(
@@ -1060,7 +1125,7 @@ extension WorklaneStore {
     ) {
         guard
             let worklaneIndex = worklanes.firstIndex(where: { $0.id == paneReference.worklaneID }),
-            worklanes[worklaneIndex].paneStripState.panes.contains(where: { $0.id == paneReference.paneID })
+            worklanes[worklaneIndex].containsPane(id: paneReference.paneID)
         else {
             return
         }
@@ -1107,9 +1172,16 @@ extension WorklaneStore {
 
         waitingPaneReferencesByPath[workingDirectory, default: []].insert(paneReference)
         guard pendingGitContextPaths.insert(workingDirectory).inserted else {
+            if forceReload {
+                reloadRequestedGitContextPaths.insert(workingDirectory)
+            }
             return
         }
 
+        startGitContextResolve(for: workingDirectory)
+    }
+
+    private func startGitContextResolve(for workingDirectory: String) {
         let resolver = gitContextResolver
         Task { [weak self] in
             let gitContext = await resolver.resolve(for: workingDirectory)
@@ -1126,6 +1198,12 @@ extension WorklaneStore {
         _ gitContext: PaneGitContext?,
         forWorkingDirectory workingDirectory: String
     ) {
+        // Waiters and pending state stay put for the rerun.
+        if reloadRequestedGitContextPaths.remove(workingDirectory) != nil {
+            startGitContextResolve(for: workingDirectory)
+            return
+        }
+
         pendingGitContextPaths.remove(workingDirectory)
         let paneReferences = waitingPaneReferencesByPath.removeValue(forKey: workingDirectory) ?? []
 
@@ -1143,7 +1221,7 @@ extension WorklaneStore {
         for paneReference in paneReferences {
             guard
                 let worklaneIndex = worklanes.firstIndex(where: { $0.id == paneReference.worklaneID }),
-                worklanes[worklaneIndex].paneStripState.panes.contains(where: { $0.id == paneReference.paneID })
+                worklanes[worklaneIndex].containsPane(id: paneReference.paneID)
             else {
                 continue
             }

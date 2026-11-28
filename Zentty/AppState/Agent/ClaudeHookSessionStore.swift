@@ -38,6 +38,10 @@ struct ClaudeHookSessionRecord: Codable, Equatable {
     /// A PostToolUse from a different agent context is a sibling and must
     /// leave the prompt alone.
     var lastStructuredInteractionAgentID: String? = nil
+    /// Minted for each stored prompt and carried to the pane on its payload.
+    /// Delivery to the app lags the hook, so only this tells which prompt the
+    /// pane was showing when a spinner title says it was answered.
+    var structuredInteractionPromptID: String? = nil
     /// Unclaimed PreToolUse announcements per agent context (Bash/Write/Edit
     /// matcher set), oldest first, keyed by `agent_id` with `""` for the
     /// parent. A PermissionRequest for the same tool in the same context
@@ -48,6 +52,9 @@ struct ClaudeHookSessionRecord: Codable, Equatable {
     var lastNotificationText: String?
     var tasks: [ClaudeTaskRecord] = []
     var updatedAt: TimeInterval
+    /// Set while a `claude attach` client shows this session in another pane.
+    /// The pane fields above then name the attached pane.
+    var attachment: ClaudeHookSessionAttachment? = nil
 
     var windowID: WindowID? {
         windowIDRawValue.map(WindowID.init)
@@ -102,6 +109,22 @@ struct ClaudeHookSessionRecord: Codable, Equatable {
 
 /// The tool call a PreToolUse announced, kept until the PermissionRequest
 /// that may follow claims it.
+/// A background session opened with `claude attach` reports to the attaching
+/// pane for as long as the attach client lives, then goes back home.
+struct ClaudeHookSessionAttachment: Codable, Equatable {
+    var clientPID: Int32
+    var homeWindowIDRawValue: String?
+    var homeWorklaneIDRawValue: String
+    var homePaneIDRawValue: String
+    var homePID: Int32?
+}
+
+struct ClaudeHookSessionAttachResult {
+    let record: ClaudeHookSessionRecord
+    /// The pane the session reported to until now, when it is a different one.
+    let previousTarget: (windowID: WindowID?, worklaneID: WorklaneID, paneID: PaneID)?
+}
+
 struct ClaudePreToolUseSlot: Codable, Equatable {
     /// Announcements per agent context beyond this are not recorded: the
     /// prompt inherits the oldest matching entry, so it is the newest that
@@ -130,17 +153,19 @@ extension ClaudeHookSessionRecord {
         case lastStructuredInteractionToolUseID
         case lastStructuredInteractionToolName
         case lastStructuredInteractionAgentID
+        case structuredInteractionPromptID
         case preToolUseSlotsByAgentID
         case lastNotificationText
         case tasks
         case tasksByID
         case updatedAt
+        case attachment
     }
 
     /// Records written by an older build lack the newer keys. Synthesized
-    /// decoding would throw on those, `loadState` would fall back to an empty
-    /// file and the next save would wipe every live session, so every field
-    /// added after the first release decodes as optional here.
+    /// decoding would throw on those and `loadState` would set the whole file
+    /// aside, losing every live session, so every field added after the first
+    /// release decodes as optional here.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         sessionID = try container.decode(String.self, forKey: .sessionID)
@@ -158,6 +183,7 @@ extension ClaudeHookSessionRecord {
         lastStructuredInteractionToolUseID = try container.decodeIfPresent(String.self, forKey: .lastStructuredInteractionToolUseID)
         lastStructuredInteractionToolName = try container.decodeIfPresent(String.self, forKey: .lastStructuredInteractionToolName)
         lastStructuredInteractionAgentID = try container.decodeIfPresent(String.self, forKey: .lastStructuredInteractionAgentID)
+        structuredInteractionPromptID = try container.decodeIfPresent(String.self, forKey: .structuredInteractionPromptID)
         do {
             preToolUseSlotsByAgentID = try container.decodeIfPresent([String: [ClaudePreToolUseSlot]].self, forKey: .preToolUseSlotsByAgentID) ?? [:]
         } catch {
@@ -179,6 +205,7 @@ extension ClaudeHookSessionRecord {
                 .map { ClaudeTaskRecord(id: $0.key, subject: "", status: $0.value ? .done : .pending) }
         }
         updatedAt = try container.decodeIfPresent(TimeInterval.self, forKey: .updatedAt) ?? 0
+        attachment = try? container.decodeIfPresent(ClaudeHookSessionAttachment.self, forKey: .attachment)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -198,10 +225,12 @@ extension ClaudeHookSessionRecord {
         try container.encodeIfPresent(lastStructuredInteractionToolUseID, forKey: .lastStructuredInteractionToolUseID)
         try container.encodeIfPresent(lastStructuredInteractionToolName, forKey: .lastStructuredInteractionToolName)
         try container.encodeIfPresent(lastStructuredInteractionAgentID, forKey: .lastStructuredInteractionAgentID)
+        try container.encodeIfPresent(structuredInteractionPromptID, forKey: .structuredInteractionPromptID)
         try container.encode(preToolUseSlotsByAgentID, forKey: .preToolUseSlotsByAgentID)
         try container.encodeIfPresent(lastNotificationText, forKey: .lastNotificationText)
         try container.encode(tasks, forKey: .tasks)
         try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encodeIfPresent(attachment, forKey: .attachment)
     }
 }
 
@@ -217,14 +246,17 @@ final class ClaudeHookSessionStore {
     private let fileManager: FileManager
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
+    private let isProcessAlive: (Int32) -> Bool
 
     init(
         stateURL: URL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        isProcessAlive: @escaping (Int32) -> Bool = ClaudeHookSessionStore.processIsAlive
     ) {
         self.stateURL = stateURL
         self.lockURL = stateURL.appendingPathExtension("lock")
         self.fileManager = fileManager
+        self.isProcessAlive = isProcessAlive
         self.encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     }
 
@@ -262,7 +294,7 @@ final class ClaudeHookSessionStore {
         let stateURL: URL
         if let appSupportDirectory = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             stateURL = appSupportDirectory
-                .appendingPathComponent("Zentty", isDirectory: true)
+                .appendingPathComponent(ZenttyBuildFlavor.current.libraryFolderName, isDirectory: true)
                 .appendingPathComponent("claude-hook-sessions.json", isDirectory: false)
         } else {
             stateURL = fileManager.temporaryDirectory.appendingPathComponent("zentty-claude-hook-sessions.json")
@@ -272,8 +304,79 @@ final class ClaudeHookSessionStore {
 
     func lookup(sessionID: String) throws -> ClaudeHookSessionRecord? {
         try withLockedState { state in
-            state.sessions[normalized(sessionID)]
+            let key = normalized(sessionID)
+            guard var record = state.sessions[key] else {
+                return nil
+            }
+            if returnHomeIfDetached(&record) {
+                state.sessions[key] = record
+            }
+            return record
         }
+    }
+
+    /// Re-homes the one session whose id starts with `sessionIDPrefix` to the
+    /// pane running `claude attach`. Returns `nil` when no single session
+    /// matches: one launched outside Zentty has no record and no hooks.
+    func attach(
+        sessionIDPrefix: String,
+        windowID: WindowID?,
+        worklaneID: WorklaneID,
+        paneID: PaneID,
+        clientPID: Int32
+    ) throws -> ClaudeHookSessionAttachResult? {
+        let prefix = normalized(sessionIDPrefix).lowercased()
+        guard prefix.count >= ClaudeLaunchPolicy.minimumAttachIDLength else {
+            return nil
+        }
+
+        return try withLockedState { state in
+            let matchingKeys = state.sessions.keys.filter { $0.lowercased().hasPrefix(prefix) }
+            guard matchingKeys.count == 1, let key = matchingKeys.first, var record = state.sessions[key] else {
+                return nil
+            }
+            _ = returnHomeIfDetached(&record)
+
+            let previousTarget = (windowID: record.windowID, worklaneID: record.worklaneID, paneID: record.paneID)
+            let movesPane = previousTarget.worklaneID != worklaneID || previousTarget.paneID != paneID
+            // A second attach while the first client still runs keeps the
+            // original home.
+            record.attachment = ClaudeHookSessionAttachment(
+                clientPID: clientPID,
+                homeWindowIDRawValue: record.attachment?.homeWindowIDRawValue ?? record.windowIDRawValue,
+                homeWorklaneIDRawValue: record.attachment?.homeWorklaneIDRawValue ?? record.worklaneIDRawValue,
+                homePaneIDRawValue: record.attachment?.homePaneIDRawValue ?? record.paneIDRawValue,
+                homePID: record.attachment.map(\.homePID) ?? record.pid
+            )
+            record.windowIDRawValue = windowID?.rawValue
+            record.worklaneIDRawValue = worklaneID.rawValue
+            record.paneIDRawValue = paneID.rawValue
+            record.pid = clientPID
+            record.updatedAt = Date().timeIntervalSince1970
+            state.sessions[key] = record
+            return ClaudeHookSessionAttachResult(record: record, previousTarget: movesPane ? previousTarget : nil)
+        }
+    }
+
+    /// Once the attach client is gone the session reports to its launch pane
+    /// again. Checked on read because detaching fires no hook.
+    private func returnHomeIfDetached(_ record: inout ClaudeHookSessionRecord) -> Bool {
+        guard let attachment = record.attachment, !isProcessAlive(attachment.clientPID) else {
+            return false
+        }
+        record.windowIDRawValue = attachment.homeWindowIDRawValue
+        record.worklaneIDRawValue = attachment.homeWorklaneIDRawValue
+        record.paneIDRawValue = attachment.homePaneIDRawValue
+        record.pid = attachment.homePID
+        record.attachment = nil
+        return true
+    }
+
+    static func processIsAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else {
+            return false
+        }
+        return kill(pid, 0) == 0 || errno == EPERM
     }
 
     func upsert(
@@ -340,6 +443,8 @@ final class ClaudeHookSessionStore {
         }
     }
 
+    /// Returns the stored prompt's identity for its payload to carry.
+    @discardableResult
     func rememberStructuredInteraction(
         sessionID: String,
         windowID: WindowID? = nil,
@@ -354,13 +459,13 @@ final class ClaudeHookSessionStore {
         toolName: String? = nil,
         agentID: String? = nil,
         consumedPreToolUseID: String? = nil
-    ) throws {
+    ) throws -> String? {
         let normalizedSessionID = normalized(sessionID)
         guard !normalizedSessionID.isEmpty else {
-            return
+            return nil
         }
 
-        try withLockedState { state in
+        return try withLockedState { state in
             let now = Date().timeIntervalSince1970
             var record = state.sessions[normalizedSessionID] ?? ClaudeHookSessionRecord(
                 sessionID: normalizedSessionID,
@@ -394,6 +499,8 @@ final class ClaudeHookSessionStore {
             record.lastStructuredInteractionToolUseID = normalizedOptional(toolUseID)
             record.lastStructuredInteractionToolName = normalizedOptional(toolName)
             record.lastStructuredInteractionAgentID = normalizedOptional(agentID)
+            let promptID = UUID().uuidString
+            record.structuredInteractionPromptID = promptID
             if let consumedPreToolUseID = normalizedOptional(consumedPreToolUseID) {
                 let key = ClaudeHookSessionRecord.preToolUseSlotKey(agentID: agentID)
                 var slots = record.preToolUseSlotsByAgentID[key] ?? []
@@ -405,6 +512,7 @@ final class ClaudeHookSessionStore {
             record.lastNotificationText = nil
             record.updatedAt = now
             state.sessions[normalizedSessionID] = record
+            return promptID
         }
     }
 
@@ -500,8 +608,10 @@ final class ClaudeHookSessionStore {
     /// resume in the app races the next PermissionRequest: if the bridge has
     /// already stored a newer prompt, this leaves it alone. The pane may be
     /// showing the Notification message that arrived for the prompt rather
-    /// than the prompt text itself, so both count as a match.
-    func clearInteractionContext(sessionID: String, ifTextMatches text: String?) throws {
+    /// than the prompt text itself, so both count as a match. Text cannot tell
+    /// apart two prompts that read the same, so a stored prompt other than
+    /// `shownPromptID` is left alone too.
+    func clearInteractionContext(sessionID: String, ifTextMatches text: String?, shownPromptID: String?) throws {
         let normalizedSessionID = normalized(sessionID)
         guard !normalizedSessionID.isEmpty, let expectedText = normalizedOptional(text) else {
             return
@@ -512,6 +622,9 @@ final class ClaudeHookSessionStore {
                   record.structuredInteractionText == expectedText
                     || record.lastNotificationText == expectedText
             else {
+                return
+            }
+            if let storedPromptID = record.structuredInteractionPromptID, storedPromptID != shownPromptID {
                 return
             }
             clearInteractionContext(in: &record, keepsPreToolUseSlots: true)
@@ -526,6 +639,7 @@ final class ClaudeHookSessionStore {
         record.lastStructuredInteractionToolUseID = nil
         record.lastStructuredInteractionToolName = nil
         record.lastStructuredInteractionAgentID = nil
+        record.structuredInteractionPromptID = nil
         if !keepsPreToolUseSlots {
             record.preToolUseSlotsByAgentID.removeAll()
         }
@@ -593,6 +707,30 @@ final class ClaudeHookSessionStore {
             record.updatedAt = Date().timeIntervalSince1970
             state.sessions[normalizedSessionID] = record
             return progress(from: record.tasks)
+        }
+    }
+
+    /// `TaskUpdate` with status `deleted` drops the task from the list.
+    /// Returns the progress to send, or nil when nothing was removed.
+    @discardableResult
+    func removeTask(sessionID: String, taskID: String) throws -> PaneAgentTaskProgress? {
+        let normalizedSessionID = normalized(sessionID)
+        let normalizedTaskID = normalized(taskID)
+        guard !normalizedSessionID.isEmpty, !normalizedTaskID.isEmpty else {
+            return nil
+        }
+
+        return try withLockedState { state in
+            guard var record = state.sessions[normalizedSessionID],
+                  record.tasks.contains(where: { $0.id == normalizedTaskID }) else {
+                return nil
+            }
+            record.tasks.removeAll { $0.id == normalizedTaskID }
+            record.updatedAt = Date().timeIntervalSince1970
+            state.sessions[normalizedSessionID] = record
+            // Optional taskProgress cannot distinguish "clear" from "unchanged";
+            // a complete sentinel overwrites and hides the stale list.
+            return progress(from: record.tasks) ?? PaneAgentTaskProgress(doneCount: 1, totalCount: 1)
         }
     }
 
@@ -703,17 +841,38 @@ final class ClaudeHookSessionStore {
         }
         defer { flock(descriptor, LOCK_UN) }
 
-        var state = loadState()
+        var state = try loadState()
         let result = try body(&state)
         try saveState(state)
         return result
     }
 
-    private func loadState() -> ClaudeHookSessionStoreFile {
-        guard let data = try? Data(contentsOf: stateURL) else {
+    /// Every load is followed by a save, so an empty result replaces the file.
+    /// A file that cannot be read throws and stays. One that reads but cannot
+    /// be decoded is set aside so hooks keep working on a fresh store.
+    private func loadState() throws -> ClaudeHookSessionStoreFile {
+        guard fileManager.fileExists(atPath: stateURL.path) else {
             return ClaudeHookSessionStoreFile()
         }
-        return (try? decoder.decode(ClaudeHookSessionStoreFile.self, from: data)) ?? ClaudeHookSessionStoreFile()
+        let data = try Data(contentsOf: stateURL)
+        do {
+            return try decoder.decode(ClaudeHookSessionStoreFile.self, from: data)
+        } catch {
+            try quarantineStateFile()
+            return ClaudeHookSessionStoreFile()
+        }
+    }
+
+    /// Keeps a single copy under a fixed name: a build that keeps failing to
+    /// decode must not pile up files. Logs no error text, which can quote
+    /// session content.
+    private func quarantineStateFile() throws {
+        let quarantineURL = stateURL.deletingPathExtension().appendingPathExtension("corrupt.json")
+        if fileManager.fileExists(atPath: quarantineURL.path) {
+            try fileManager.removeItem(at: quarantineURL)
+        }
+        try fileManager.moveItem(at: stateURL, to: quarantineURL)
+        claudeHookSessionStoreLogger.error("Set aside undecodable hook session store as \(quarantineURL.lastPathComponent, privacy: .public)")
     }
 
     private func saveState(_ state: ClaudeHookSessionStoreFile) throws {

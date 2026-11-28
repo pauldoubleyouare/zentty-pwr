@@ -56,11 +56,24 @@ resolve_zig_command() {
     return
   fi
 
+  # Homebrew ships the newest Zig as plain `zig` and older ones as `zig@X.Y`,
+  # so try both. The zig on PATH may be pinned for another checkout's lock.
   local major_minor="${zig_version%.*}"
-  local formula="zig@${major_minor}"
-  local formula_prefix
-  if command -v brew >/dev/null 2>&1 && formula_prefix="$(brew --prefix "${formula}" 2>/dev/null)"; then
-    local candidate="${formula_prefix}/bin/zig"
+  local formula formula_prefix
+  if command -v brew >/dev/null 2>&1; then
+    for formula in "zig@${major_minor}" zig; do
+      formula_prefix="$(brew --prefix "${formula}" 2>/dev/null)" || continue
+      local candidate="${formula_prefix}/bin/zig"
+      if [[ -x "${candidate}" && "$("${candidate}" version)" == "${zig_version}" ]]; then
+        echo "${candidate}"
+        return
+      fi
+    done
+  fi
+
+  local mise_prefix
+  if command -v mise >/dev/null 2>&1 && mise_prefix="$(mise where "zig@${zig_version}" 2>/dev/null)"; then
+    local candidate="${mise_prefix}/zig"
     if [[ -x "${candidate}" && "$("${candidate}" version)" == "${zig_version}" ]]; then
       echo "${candidate}"
       return
@@ -80,7 +93,7 @@ resolve_zig_command() {
   fi
 
   echo "Missing required Zig version ${zig_version}." >&2
-  echo "Install it with: brew install zig OR sudo port install zig" >&2
+  echo "Install it with: brew install zig OR mise install zig@${zig_version} OR sudo port install zig" >&2
   exit 1
 }
 
@@ -111,9 +124,11 @@ if METAL_COMPONENT_INFO="$(xcodebuild -showComponent MetalToolchain 2>/dev/null)
   fi
 fi
 
-BUILD_ENV=()
+# Always keep at least `env` in the array: expanding an empty array with
+# "${BUILD_ENV[@]}" trips `set -u` on macOS's bash 3.2.
+BUILD_ENV=(env)
 if [[ -n "${METAL_TOOLCHAINS}" ]]; then
-  BUILD_ENV=(env "TOOLCHAINS=${METAL_TOOLCHAINS}")
+  BUILD_ENV+=("TOOLCHAINS=${METAL_TOOLCHAINS}")
 fi
 
 has_gettext=0
@@ -170,6 +185,11 @@ fi
 
 mkdir -p "${ARTIFACT_DEST}"
 rsync -a --delete "${ARTIFACT_SOURCE}/" "${ARTIFACT_DEST}/"
+
+# Record which lock this framework was built for. The "Verify GhosttyKit" build
+# phase fails when it no longer matches scripts/ghosttykit.lock. Kept inside the
+# xcframework so it travels with every copy of it (wtp hook, cp -R, ditto).
+"${SCRIPT_DIR}/ghosttykit-inputs" "${REPO_ROOT}" > "${ARTIFACT_DEST}/.ghosttykit-inputs"
 
 echo "Built GhosttyKit.xcframework"
 echo "Revision: ${revision}"

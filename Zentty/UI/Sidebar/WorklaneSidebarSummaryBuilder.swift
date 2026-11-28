@@ -68,25 +68,25 @@ enum WorklaneSidebarSummaryBuilder {
         for worklanes: [WorklaneState],
         activeWorklaneID: WorklaneID,
         focusOverride: WorklaneSidebarFocusOverride? = nil,
-        serverContextsByWorklaneID: [WorklaneID: WorklaneServerContext] = [:]
+        serverContextsByWorklaneID: [WorklaneID: WorklaneServerContext] = [:],
+        showsTemporaryFloats: Bool = true
     ) -> [WorklaneSidebarSummary] {
         let focusOverride = validFocusOverride(focusOverride, in: worklanes)
         let effectiveActiveWorklaneID = focusOverride?.worklaneID ?? activeWorklaneID
-        let identitiesByWorklaneID = Dictionary(
-            uniqueKeysWithValues: worklanes.map { worklane in
-                (worklane.id, worklaneIdentity(for: worklane, focusOverride: focusOverride))
-            }
-        )
-        let baseSummaries = worklanes.enumerated().map { index, worklane in
-            summary(
+        let resolved = worklanes.enumerated().map { index, worklane in
+            memoizedSummary(
                 for: worklane,
                 isActive: worklane.id == effectiveActiveWorklaneID,
-                identity: identitiesByWorklaneID[worklane.id],
                 displayOrder: index + 1,
                 focusOverride: focusOverride,
-                serverContext: serverContextsByWorklaneID[worklane.id]
+                serverContext: serverContextsByWorklaneID[worklane.id],
+                showsTemporaryFloats: showsTemporaryFloats
             )
         }
+        let identitiesByWorklaneID = Dictionary(
+            uniqueKeysWithValues: zip(worklanes, resolved).map { ($0.id, $1.identity) }
+        )
+        let baseSummaries = resolved.map(\.summary)
 
         return disambiguatedSummaries(
             baseSummaries,
@@ -100,13 +100,62 @@ enum WorklaneSidebarSummaryBuilder {
         isActive: Bool,
         serverContext: WorklaneServerContext? = nil
     ) -> WorklaneSidebarSummary {
-        summary(
+        memoizedSummary(
             for: worklane,
             isActive: isActive,
-            identity: worklaneIdentity(for: worklane),
             displayOrder: 1,
-            serverContext: serverContext
+            focusOverride: nil,
+            serverContext: serverContext,
+            showsTemporaryFloats: true
+        ).summary
+    }
+
+    private typealias ResolvedSummary = (identity: WorklaneSidebarIdentity, summary: WorklaneSidebarSummary)
+
+    private static let summaryMemo = WorklaneSidebarSummaryMemo<ResolvedSummary>()
+
+    /// How many worklane summaries were built from scratch (memo misses).
+    static var summaryBuildCountForTesting: Int {
+        summaryMemo.buildCount
+    }
+
+    static func resetSummaryMemoForTesting() {
+        summaryMemo.removeAll()
+    }
+
+    private static func memoizedSummary(
+        for worklane: WorklaneState,
+        isActive: Bool,
+        displayOrder: Int,
+        focusOverride: WorklaneSidebarFocusOverride?,
+        serverContext: WorklaneServerContext?,
+        showsTemporaryFloats: Bool
+    ) -> ResolvedSummary {
+        let focusOverride = focusOverride?.worklaneID == worklane.id ? focusOverride : nil
+        let key = WorklaneSidebarSummaryMemo<ResolvedSummary>.Key(
+            worklane: worklane,
+            isActive: isActive,
+            displayOrder: displayOrder,
+            focusOverride: focusOverride,
+            serverContext: serverContext,
+            showsTemporaryFloats: showsTemporaryFloats
         )
+
+        return summaryMemo.value(for: key) {
+            let identity = worklaneIdentity(for: worklane, focusOverride: focusOverride)
+            return (
+                identity: identity,
+                summary: summary(
+                    for: worklane,
+                    isActive: isActive,
+                    identity: identity,
+                    displayOrder: displayOrder,
+                    focusOverride: focusOverride,
+                    serverContext: serverContext,
+                    showsTemporaryFloats: showsTemporaryFloats
+                )
+            )
+        }
     }
 
     private static func summary(
@@ -115,17 +164,21 @@ enum WorklaneSidebarSummaryBuilder {
         identity: WorklaneSidebarIdentity?,
         displayOrder: Int,
         focusOverride: WorklaneSidebarFocusOverride? = nil,
-        serverContext: WorklaneServerContext? = nil
+        serverContext: WorklaneServerContext? = nil,
+        showsTemporaryFloats: Bool = true
     ) -> WorklaneSidebarSummary {
-        let orderedPaneContexts = orderedPaneContexts(for: worklane)
-        let focusedPaneID = effectiveFocusedPaneID(
+        let orderedPaneContexts = orderedPaneContexts(for: worklane, showsTemporaryFloats: showsTemporaryFloats)
+        // Row highlight follows keyboard focus (a focused float included);
+        // the worklane's name and detail lines follow the strip so they don't
+        // flip each time a float takes focus.
+        let identityPaneID = effectiveIdentityPaneID(
             for: worklane,
             focusOverride: focusOverride
         )
         let paneRows = paneRows(
             for: worklane,
             orderedPaneContexts: orderedPaneContexts,
-            focusedPaneID: focusedPaneID,
+            focusedPaneID: effectiveFocusedPaneID(for: worklane, focusOverride: focusOverride),
             serverContext: serverContext
         )
         let isWorking = paneRows.contains(where: \.isWorking) || worklaneIsWorking(for: worklane)
@@ -138,14 +191,14 @@ enum WorklaneSidebarSummaryBuilder {
         let primaryText = identity.primaryText
         let focusedPaneLineIndex = focusedPaneLineIndex(
             orderedPaneContexts: orderedPaneContexts,
-            focusedPaneID: focusedPaneID
+            focusedPaneID: identityPaneID
         )
         let topLabel = worklane.title
         let sidebarDetailLines = detailLines(
             for: worklane,
             primaryText: primaryText,
             orderedPaneContexts: orderedPaneContexts,
-            focusedPaneID: focusedPaneID
+            focusedPaneID: identityPaneID
         )
         let statusPresentation = paneRows.isEmpty
             ? sidebarStatusPresentation(
@@ -256,42 +309,52 @@ enum WorklaneSidebarSummaryBuilder {
         focusedPaneID: PaneID?,
         serverContext: WorklaneServerContext?
     ) -> [WorklaneSidebarPaneRow] {
-        let isSinglePane = orderedPaneContexts.count == 1
-
-        return orderedPaneContexts.map { paneContext in
-            let isFocused = focusedPaneID == paneContext.paneID
-            let statusPresentation = paneSidebarStatusPresentation(for: paneContext.presentation)
-            let paneIdentity = paneIdentity(
-                pane: paneContext.pane,
-                metadata: paneContext.metadata,
-                for: paneContext.presentation,
-                isSinglePane: isSinglePane,
-                style: .paneRow,
-                fallbackTitle: paneContext.pane.title
-            )
-
-            return WorklaneSidebarPaneRow(
-                paneID: paneContext.paneID,
-                primaryText: paneIdentity.primaryText,
-                usesCustomTitle: paneIdentity.usesCustomTitle,
-                animatesLocalCodexSpinner: paneIdentity.animatesLocalCodexSpinner,
-                trailingText: paneIdentity.trailingText,
-                detailText: paneIdentity.detailText,
-                statusText: statusPresentation.statusText,
-                statusSymbolName: statusPresentation.statusSymbolName,
-                attentionState: statusPresentation.attentionState,
-                interactionKind: statusPresentation.interactionKind,
-                interactionLabel: statusPresentation.interactionLabel,
-                interactionSymbolName: statusPresentation.interactionSymbolName,
-                isFocused: isFocused,
-                isWorking: statusPresentation.isWorking,
-                taskProgress: statusPresentation.taskProgress,
-                subagents: paneContext.presentation.subagents,
-                serverPorts: serverPorts(for: paneContext.paneID, serverContext: serverContext),
-                isRemotePane: paneContext.presentation.isRemotePane,
-                remotePaneLabel: remotePaneLabel(for: paneContext.presentation)
-            )
+        orderedPaneContexts.map { paneContext in
+            var row = paneRow(for: paneContext, isFocused: focusedPaneID == paneContext.paneID,
+                              isSinglePane: orderedPaneContexts.count == 1, serverContext: serverContext)
+            row.floatMode = worklane.floatingPane(id: paneContext.paneID).map { WorklaneSidebarFloatMode($0.mode) }
+            row.isTemporaryFloat = !worklane.isPersistent(paneContext.paneID)
+            return row
         }
+    }
+
+    static func paneRow(
+        for paneContext: WorklanePaneContext,
+        isFocused: Bool,
+        isSinglePane: Bool = false,
+        serverContext: WorklaneServerContext? = nil
+    ) -> WorklaneSidebarPaneRow {
+        let statusPresentation = paneSidebarStatusPresentation(for: paneContext.presentation)
+        let paneIdentity = paneIdentity(
+            pane: paneContext.pane,
+            metadata: paneContext.metadata,
+            for: paneContext.presentation,
+            isSinglePane: isSinglePane,
+            style: .paneRow,
+            fallbackTitle: paneContext.pane.title
+        )
+
+        return WorklaneSidebarPaneRow(
+            paneID: paneContext.paneID,
+            primaryText: paneIdentity.primaryText,
+            usesCustomTitle: paneIdentity.usesCustomTitle,
+            animatesLocalCodexSpinner: paneIdentity.animatesLocalCodexSpinner,
+            trailingText: paneIdentity.trailingText,
+            detailText: paneIdentity.detailText,
+            statusText: statusPresentation.statusText,
+            statusSymbolName: statusPresentation.statusSymbolName,
+            attentionState: statusPresentation.attentionState,
+            interactionKind: statusPresentation.interactionKind,
+            interactionLabel: statusPresentation.interactionLabel,
+            interactionSymbolName: statusPresentation.interactionSymbolName,
+            isFocused: isFocused,
+            isWorking: statusPresentation.isWorking,
+            taskProgress: statusPresentation.taskProgress,
+            subagents: paneContext.presentation.subagents,
+            serverPorts: serverPorts(for: paneContext.paneID, serverContext: serverContext),
+            isRemotePane: paneContext.presentation.isRemotePane,
+            remotePaneLabel: remotePaneLabel(for: paneContext.presentation)
+        )
     }
 
     private static func remotePaneLabel(for presentation: PanePresentationState) -> String? {
@@ -328,7 +391,7 @@ enum WorklaneSidebarSummaryBuilder {
     }
 
     private static func worklaneIsWorking(for worklane: WorklaneState) -> Bool {
-        worklane.paneStripState.panes.contains { pane in
+        worklane.allPanes.contains { pane in
             paneIsWorkingInSidebar(paneID: pane.id, worklane: worklane)
         }
     }
@@ -345,7 +408,7 @@ enum WorklaneSidebarSummaryBuilder {
     }
 
     private static func worklaneAgentTool(for worklane: WorklaneState) -> AgentTool? {
-        for pane in worklane.paneStripState.panes {
+        for pane in worklane.allPanes {
             if let recognized = worklane.paneContext(for: pane.id)?.presentation.recognizedTool {
                 return recognized
             }
@@ -355,7 +418,7 @@ enum WorklaneSidebarSummaryBuilder {
     }
 
     private static func workingAgentTool(for worklane: WorklaneState) -> AgentTool? {
-        for pane in worklane.paneStripState.panes {
+        for pane in worklane.allPanes {
             guard let presentation = worklane.paneContext(for: pane.id)?.presentation,
                   presentation.isWorking else {
                 continue
@@ -376,7 +439,7 @@ enum WorklaneSidebarSummaryBuilder {
 
         if let focusedPaneContext = focusedPaneContext(
             orderedPaneContexts: orderedPaneContexts,
-            focusedPaneID: effectiveFocusedPaneID(for: worklane, focusOverride: focusOverride)
+            focusedPaneID: effectiveIdentityPaneID(for: worklane, focusOverride: focusOverride)
         ) {
             return identity(for: focusedPaneContext, isSinglePane: isSinglePane)
                 ?? fallbackIdentity(for: focusedPaneContext)
@@ -388,7 +451,7 @@ enum WorklaneSidebarSummaryBuilder {
         }
 
         return WorklaneSidebarIdentity(
-            paneID: worklane.paneStripState.focusedPaneID,
+            paneID: worklane.focusedPaneID,
             primaryText: "Shell",
             cwdPath: nil,
             isCwdDerived: false
@@ -406,7 +469,7 @@ enum WorklaneSidebarSummaryBuilder {
             return []
         }
 
-        let focusedPaneID = candidateFocusedPaneID ?? worklane.paneStripState.focusedPaneID
+        let focusedPaneID = candidateFocusedPaneID ?? effectiveIdentityPaneID(for: worklane, focusOverride: nil)
         let candidates = paneContexts.compactMap { paneContext -> PaneDetailCandidate? in
             guard paneContext.paneID != focusedPaneID else {
                 return nil
@@ -822,6 +885,9 @@ enum WorklaneSidebarSummaryBuilder {
         if presentation.isReady {
             return .ready
         }
+        if presentation.isCheckBack {
+            return .checkBack
+        }
 
         switch presentation.runtimePhase {
         case .idle, .starting:
@@ -916,9 +982,15 @@ enum WorklaneSidebarSummaryBuilder {
         paneContext.presentation.cwd
     }
 
-    private static func orderedPaneContexts(for worklane: WorklaneState) -> [WorklanePaneContext] {
-        worklane.paneStripState.panes.compactMap { pane in
-            worklane.paneContext(for: pane.id)
+    /// Strip panes in strip order, then floats in creation order. With the
+    /// sidebar's `show_overlays` off, temporary (overlay) floats are left out.
+    private static func orderedPaneContexts(
+        for worklane: WorklaneState,
+        showsTemporaryFloats: Bool = true
+    ) -> [WorklanePaneContext] {
+        worklane.allPanes.compactMap { pane in
+            guard showsTemporaryFloats || worklane.isPersistent(pane.id) else { return nil }
+            return worklane.paneContext(for: pane.id)
         }
     }
 
@@ -928,7 +1000,7 @@ enum WorklaneSidebarSummaryBuilder {
     ) -> WorklaneSidebarFocusOverride? {
         guard let focusOverride,
               let worklane = worklanes.first(where: { $0.id == focusOverride.worklaneID }),
-              worklane.paneStripState.panes.contains(where: { $0.id == focusOverride.paneID })
+              worklane.containsPane(id: focusOverride.paneID)
         else {
             return nil
         }
@@ -941,7 +1013,20 @@ enum WorklaneSidebarSummaryBuilder {
         focusOverride: WorklaneSidebarFocusOverride?
     ) -> PaneID? {
         guard focusOverride?.worklaneID == worklane.id else {
-            return worklane.paneStripState.focusedPaneID
+            return worklane.focusedPaneID
+        }
+
+        return focusOverride?.paneID
+    }
+
+    /// The pane that names the worklane: the strip focus, or the keyboard
+    /// focus (a float) when the worklane has no tiles.
+    private static func effectiveIdentityPaneID(
+        for worklane: WorklaneState,
+        focusOverride: WorklaneSidebarFocusOverride?
+    ) -> PaneID? {
+        guard focusOverride?.worklaneID == worklane.id else {
+            return worklane.paneStripState.focusedPaneID ?? worklane.focusedPaneID
         }
 
         return focusOverride?.paneID
@@ -1116,6 +1201,8 @@ enum WorklaneSidebarSummaryBuilder {
             return "exclamationmark.circle"
         case .ready:
             return "checkmark.circle.fill"
+        case .checkBack:
+            return PaneCheckBackReminder.statusSymbolName
         }
     }
 
@@ -1147,6 +1234,8 @@ enum WorklaneSidebarSummaryBuilder {
             return "Stopped early"
         case .ready:
             return "Agent ready"
+        case .checkBack:
+            return PaneCheckBackReminder.statusText
         case .running:
             return "Running"
         }
@@ -1164,7 +1253,7 @@ enum WorklaneSidebarSummaryBuilder {
             return (statusText, nil)
         }
 
-        let suffix = " (\(taskProgress.doneCount)/\(taskProgress.totalCount))"
+        let suffix = taskProgress.statusSuffix
         guard statusText.hasSuffix(suffix) else {
             return (statusText, nil)
         }

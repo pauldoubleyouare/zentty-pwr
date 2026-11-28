@@ -12,6 +12,7 @@ final class CommandPaletteController {
     private var recentCommands = RecentCommandsTracker()
     private var lastFocusedPanePath: String?
     private var taskRunnerActionsByID: [String: TaskRunnerAction] = [:]
+    private var disabledCommandItemIDs: Set<CommandPaletteItemID> = []
     var onExecute: ((AppAction) -> Void)?
     var onOpenWith: ((_ stableID: String, _ workingDirectory: String) -> Void)?
     var onOpenServer: ((_ serverID: String) -> Void)?
@@ -59,8 +60,11 @@ final class CommandPaletteController {
             focusedPanePath: focusedPanePath,
             focusedPaneCopyTarget: focusedPaneCopyTarget,
             focusedBranchName: focusedBranchName,
-            rightPaneCommandPresentation: rightPaneCommandPresentation
+            rightPaneCommandPresentation: rightPaneCommandPresentation,
+            focusedPaneUnreadToggle: availabilityContext.focusedPaneUnreadToggle,
+            focusedPaneAgentFork: availabilityContext.focusedPaneAgentFork
         )
+        disabledCommandItemIDs = CommandPaletteItemBuilder.disabledCommandItemIDs(in: commandItems)
         let openWithItems = CommandPaletteItemBuilder.buildOpenWithItems(
             targets: openWithTargets,
             focusedPanePath: focusedPanePath,
@@ -227,11 +231,21 @@ final class CommandPaletteController {
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         }, completionHandler: {
-            MainActorShim.assumeIsolated {
-                parentWindow.removeChildWindow(panel)
-                panel.orderOut(nil)
-            }
+            MainActorShim.assumeIsolated { Self.detach(panel, from: parentWindow) }
         })
+        // The window animator only ticks while the display draws. With the display off the
+        // fade never ends, so the panel also leaves on the clock. Every show() builds a new
+        // panel, so a late detach can't touch a reopened palette.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.fadeOutDeadline) {
+            MainActorShim.assumeIsolated { Self.detach(panel, from: parentWindow) }
+        }
+    }
+
+    private static let fadeOutDeadline: TimeInterval = 0.25
+
+    private static func detach(_ panel: NSPanel, from parent: NSWindow) {
+        parent.removeChildWindow(panel)
+        panel.orderOut(nil)
     }
 
     func updateTheme(_ theme: ZenttyTheme) {
@@ -240,6 +254,11 @@ final class CommandPaletteController {
     }
 
     private func executeItem(_ itemID: CommandPaletteItemID) {
+        // A dimmed command row only explains why it can't run; selecting it
+        // keeps the palette open and stays out of the recents.
+        guard !disabledCommandItemIDs.contains(itemID) else {
+            return
+        }
         if itemID.shouldRecordAsRecentCommand {
             recentCommands.record(itemID)
         }

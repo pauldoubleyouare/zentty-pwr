@@ -370,6 +370,72 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         XCTAssertEqual(moves.map(\.1), [.up, .down])
     }
 
+    func test_worklaneContextMenu_offersAgentHistoryWhenWired_andInvokesCallbackWithWorklaneID() throws {
+        let event = try makeContextMenuEvent()
+        let row = makeRow()
+        var requested: [WorklaneID] = []
+        row.onAgentHistoryRequested = { worklaneID in
+            requested.append(worklaneID)
+        }
+        row.configure(
+            with: makeSummary(primaryText: "Claude Code"),
+            theme: ZenttyTheme.fallback(for: nil),
+            animated: false
+        )
+
+        let menu = try XCTUnwrap(row.menu(for: event))
+        XCTAssertEqual(
+            menuTitles(menu),
+            [
+                "Rename Worklane…",
+                "Close Worklane",
+                "Worklane Color",
+                "Bookmark Worklane…",
+                "Save as Preset…",
+                "Agent History for This Project",
+            ]
+        )
+        let historyIndex = menu.indexOfItem(withTitle: "Agent History for This Project")
+        XCTAssertGreaterThan(historyIndex, 0)
+        XCTAssertTrue(menu.items[historyIndex - 1].isSeparatorItem)
+        let history = menu.items[historyIndex]
+        XCTAssertNotNil(history.image)
+
+        NSApp.sendAction(try XCTUnwrap(history.action), to: history.target, from: history)
+
+        XCTAssertEqual(requested, [WorklaneID("worklane-main")])
+    }
+
+    func test_worklaneContextMenu_omitsAgentHistoryWhenNotWired() throws {
+        let row = makeRow()
+        row.configure(
+            with: makeSummary(primaryText: "Claude Code"),
+            theme: ZenttyTheme.fallback(for: nil),
+            animated: false
+        )
+
+        let menu = try XCTUnwrap(row.menu(for: try makeContextMenuEvent()))
+
+        XCTAssertNil(menu.item(withTitle: "Agent History for This Project"))
+    }
+
+    func test_paneRowContextMenu_neverOffersAgentHistory() throws {
+        let row = makeRow(width: 320, height: 110)
+        row.onAgentHistoryRequested = { _ in }
+        row.configure(
+            with: makeSummary(
+                primaryText: "Claude Code",
+                paneRows: [makePaneRow(isFocused: true)]
+            ),
+            theme: ZenttyTheme.fallback(for: nil),
+            animated: false
+        )
+
+        let menu = try XCTUnwrap(row.debugMenuForTesting(.firstPaneRow, event: try makeContextMenuEvent()))
+
+        XCTAssertNil(menu.item(withTitle: "Agent History for This Project"))
+    }
+
     func test_paneRowContextMenu_sharesWorklaneItemsAndIncludesPaneOnlyItems() throws {
         let row = makeRow(width: 320, height: 110)
         row.setWorklaneMoveAvailability(.init(canMoveUp: true, canMoveDown: true))
@@ -451,6 +517,53 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
 
         XCTAssertEqual(requestedPaneID, paneID)
+    }
+
+    func test_paneRowContextMenu_offersUnreadToggleAndInvokesPaneCallback() throws {
+        let row = makeRow(width: 320, height: 110)
+        let paneID = PaneID("worklane-main-pane")
+        var toggle: PaneUnreadToggle = .markUnread
+        var requestedPaneID: PaneID?
+        row.unreadToggleProvider = { $0 == paneID ? toggle : nil }
+        row.onToggleUnreadRequested = { requestedPaneID = $0 }
+        row.configure(
+            with: makeSummary(
+                primaryText: "Claude Code",
+                paneRows: [makePaneRow(isFocused: true)]
+            ),
+            theme: ZenttyTheme.fallback(for: nil),
+            animated: false
+        )
+
+        let menu = try XCTUnwrap(row.debugMenuForTesting(.firstPaneRow, event: try makeContextMenuEvent()))
+        XCTAssertEqual(menu.items[0].title, "Mark as Unread")
+        XCTAssertNotNil(menu.items[0].image)
+        XCTAssertTrue(menu.items[1].isSeparatorItem)
+
+        NSApp.sendAction(try XCTUnwrap(menu.items[0].action), to: menu.items[0].target, from: menu.items[0])
+        XCTAssertEqual(requestedPaneID, paneID)
+
+        toggle = .markRead
+        let readMenu = try XCTUnwrap(row.debugMenuForTesting(.firstPaneRow, event: try makeContextMenuEvent()))
+        XCTAssertEqual(readMenu.items[0].title, "Mark as Read")
+    }
+
+    func test_paneRowContextMenu_hidesUnreadToggleWhenUnavailable() throws {
+        let row = makeRow(width: 320, height: 110)
+        row.unreadToggleProvider = { _ in nil }
+        row.configure(
+            with: makeSummary(
+                primaryText: "Claude Code",
+                paneRows: [makePaneRow(isFocused: true)]
+            ),
+            theme: ZenttyTheme.fallback(for: nil),
+            animated: false
+        )
+
+        let menu = try XCTUnwrap(row.debugMenuForTesting(.firstPaneRow, event: try makeContextMenuEvent()))
+
+        XCTAssertNil(menu.item(withTitle: "Mark as Unread"))
+        XCTAssertNil(menu.item(withTitle: "Mark as Read"))
     }
 
     func test_paneRowContextMenu_showsClosePaneOnlyWhenMultiplePanesExist() throws {
@@ -1277,6 +1390,37 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         XCTAssertNotEqual(
             readyRow.debugSnapshotForTesting.statusTextColor.srgbClamped,
             stoppedRow.debugSnapshotForTesting.statusTextColor.srgbClamped)
+    }
+
+    func test_worklane_row_uses_check_back_color_distinct_from_ready() {
+        let row = makeRow(width: 320, height: 110)
+        let theme = ZenttyTheme.fallback(for: nil)
+
+        row.configure(
+            with: makeSummary(
+                primaryText: "Claude Code",
+                paneRows: [
+                    WorklaneSidebarPaneRow(
+                        paneID: PaneID("worklane-main-check-back"),
+                        primaryText: "Claude Code",
+                        trailingText: "main",
+                        detailText: nil,
+                        statusText: "Check back",
+                        statusSymbolName: "checkmark.circle.fill",
+                        attentionState: .checkBack,
+                        isFocused: false,
+                        isWorking: false
+                    )
+                ]
+            ),
+            theme: theme,
+            animated: false
+        )
+
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, ["Check back"])
+        XCTAssertEqual(
+            row.debugSnapshotForTesting.statusTextColor.srgbClamped, theme.statusCheckBack.srgbClamped)
+        XCTAssertNotEqual(theme.statusCheckBack.srgbClamped, theme.statusReady.srgbClamped)
     }
 
     func test_worklane_row_moves_long_branch_to_lower_metadata_row_when_width_is_tight() throws {

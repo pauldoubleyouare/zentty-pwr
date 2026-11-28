@@ -24,8 +24,15 @@ protocol AppActionRouterEnvironment: AnyObject {
     func routeCopyRaw()
     func routeCopyMarkdown()
     func routeJumpToLatestNotification()
+    func routeToggleFocusedPaneUnread()
     func routePaneCommand(_ command: PaneCommand)
     func routeMoveFocusedPaneToNewWindow()
+    func routeToggleFloat()
+    func routeMinimizeFloat()
+    func routePipFloat()
+    func routeToggleFloatingPanes()
+    func routeNewFloat()
+    func routeCycleFloatFocus()
     func routeNavigateBack()
     func routeNavigateForward()
     func routeShowCommandPalette()
@@ -40,6 +47,7 @@ protocol AppActionRouterEnvironment: AnyObject {
     func routeCloseWindow()
     func routeReloadConfig()
     func routeOpenBookmarksPopover()
+    func routeShowAgentHistory()
 }
 
 /// Translates an `AppAction` into the matching environment call. Pure routing:
@@ -89,10 +97,24 @@ struct AppActionRouter {
             environment.routeCopyMarkdown()
         case .jumpToLatestNotification:
             environment.routeJumpToLatestNotification()
+        case .toggleFocusedPaneUnread:
+            environment.routeToggleFocusedPaneUnread()
         case .pane(let command):
             environment.routePaneCommand(command)
         case .moveFocusedPaneToNewWindow:
             environment.routeMoveFocusedPaneToNewWindow()
+        case .toggleFloat:
+            environment.routeToggleFloat()
+        case .minimizeFloat:
+            environment.routeMinimizeFloat()
+        case .pipFloat:
+            environment.routePipFloat()
+        case .toggleFloatingPanes:
+            environment.routeToggleFloatingPanes()
+        case .newFloat:
+            environment.routeNewFloat()
+        case .cycleFloatFocus:
+            environment.routeCycleFloatFocus()
         case .navigateBack:
             environment.routeNavigateBack()
         case .navigateForward:
@@ -121,6 +143,8 @@ struct AppActionRouter {
             environment.routeReloadConfig()
         case .openBookmarksPopover:
             environment.routeOpenBookmarksPopover()
+        case .showAgentHistory:
+            environment.routeShowAgentHistory()
         }
     }
 }

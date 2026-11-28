@@ -502,7 +502,6 @@ final class AgentEventBridgeTests: XCTestCase {
         XCTAssertEqual(payloads[0].state, .running)
         XCTAssertEqual(payloads[0].lifecycleEvent, .toolActivity)
         XCTAssertEqual(payloads[0].sessionID, "parent-1")
-        XCTAssertTrue(try store.hasOpenSubagents(sessionID: "parent-1"))
     }
 
     func test_cursor_adapter_subagent_stop_keeps_parent_running() throws {
@@ -512,7 +511,7 @@ final class AgentEventBridgeTests: XCTestCase {
             environment: defaultEnvironment,
             taskStore: store
         )
-        // Cursor's subagentStop payload often omits subagent_id; count must still clear.
+        // Cursor's subagentStop payload often omits subagent_id; the parent must keep running.
         let payloads = try AgentEventBridge.cursorAdapter(
             data: Data(#"{"hook_event_name":"subagentStop","parent_conversation_id":"parent-1","status":"completed"}"#.utf8),
             environment: defaultEnvironment,
@@ -522,34 +521,6 @@ final class AgentEventBridgeTests: XCTestCase {
         XCTAssertEqual(payloads.count, 1)
         XCTAssertEqual(payloads[0].state, .running)
         XCTAssertEqual(payloads[0].lifecycleEvent, .toolActivity)
-        XCTAssertFalse(try store.hasOpenSubagents(sessionID: "parent-1"))
-    }
-
-    func test_cursor_subagent_stop_ignores_tool_call_id_and_clears_by_count() throws {
-        let directoryURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directoryURL) }
-        let stateURL = directoryURL.appendingPathComponent("cursor-task-sessions.json")
-
-        let store = CursorTaskStore(stateURL: stateURL)
-        _ = try AgentEventBridge.cursorAdapter(
-            data: Data(#"{"hook_event_name":"subagentStart","parent_conversation_id":"parent-1","subagent_id":"sub-1"}"#.utf8),
-            environment: defaultEnvironment,
-            taskStore: store
-        )
-        // tool_call_id must not be treated as subagent identity; count still clears.
-        _ = try AgentEventBridge.cursorAdapter(
-            data: Data(#"{"hook_event_name":"subagentStop","parent_conversation_id":"parent-1","tool_call_id":"tc-other","status":"completed"}"#.utf8),
-            environment: defaultEnvironment,
-            taskStore: store
-        )
-
-        let reloaded = CursorTaskStore(stateURL: stateURL)
-        XCTAssertFalse(
-            try reloaded.hasOpenSubagents(sessionID: "parent-1"),
-            "stop without subagent_id must clear open count without resurrecting stale ids on reload"
-        )
     }
 
     func test_cursor_parent_stop_is_authoritative_even_with_open_subagents() throws {
@@ -571,7 +542,6 @@ final class AgentEventBridgeTests: XCTestCase {
         ) {
             reducerState.apply(payload, now: startedAt.addingTimeInterval(1))
         }
-        XCTAssertTrue(try store.hasOpenSubagents(sessionID: "parent-1"))
 
         let stopPayloads = try AgentEventBridge.cursorAdapter(
             data: Data(#"{"hook_event_name":"stop","conversation_id":"parent-1","status":"completed"}"#.utf8),
@@ -585,10 +555,6 @@ final class AgentEventBridgeTests: XCTestCase {
         XCTAssertEqual(
             reducerState.reducedStatus(now: startedAt.addingTimeInterval(2))?.state,
             .idle
-        )
-        XCTAssertFalse(
-            try store.hasOpenSubagents(sessionID: "parent-1"),
-            "authoritative stop must clear stale open-subagent bookkeeping"
         )
     }
 
@@ -1934,18 +1900,28 @@ final class AgentEventBridgeTests: XCTestCase {
         XCTAssertEqual(payloads[0].sessionID, "ffed296c-1964-4fc6-b831-efd206b7399f")
     }
 
+    func test_copilot_adapter_pre_tool_use_builtin_ask_user_tool_is_question() throws {
+        let json = #"{"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","toolName": "ask_user", "toolArgs": "{\"question\": \"Which branch?\", \"choices\": [\"main\", \"dev\"]}"}"#
+        let payloads = try AgentEventBridge.copilotAdapter(data: json.data(using: .utf8)!, defaultEventName: "pre-tool-use", environment: copilotEnvironment())
+
+        XCTAssertEqual(payloads.count, 1)
+        XCTAssertEqual(payloads[0].state, .needsInput)
+        XCTAssertEqual(payloads[0].interactionKind, .question)
+        XCTAssertEqual(payloads[0].text, "Which branch?")
+    }
+
     func test_copilot_adapter_pre_tool_use_non_question_is_noop() throws {
         let json = #"{"toolName": "ReadFile"}"#
         let payloads = try AgentEventBridge.copilotAdapter(data: json.data(using: .utf8)!, defaultEventName: "pre-tool-use", environment: copilotEnvironment())
         XCTAssertTrue(payloads.isEmpty)
     }
 
-    func test_copilot_adapter_post_tool_use_question_resets_to_idle() throws {
+    func test_copilot_adapter_post_tool_use_question_resumes_running() throws {
         let json = #"{"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","toolName": "AskUserQuestion"}"#
         let payloads = try AgentEventBridge.copilotAdapter(data: json.data(using: .utf8)!, defaultEventName: "post-tool-use", environment: copilotEnvironment())
 
         XCTAssertEqual(payloads.count, 1)
-        XCTAssertEqual(payloads[0].state, .idle)
+        XCTAssertEqual(payloads[0].state, .running)
         XCTAssertEqual(payloads[0].interactionKind, .none)
         XCTAssertEqual(payloads[0].sessionID, "ffed296c-1964-4fc6-b831-efd206b7399f")
     }
@@ -1994,14 +1970,11 @@ final class AgentEventBridgeTests: XCTestCase {
         XCTAssertEqual(payloads[0].lifecycleEvent, .update)
     }
 
-    func test_claude_adapter_subagent_stop_is_regular_update() throws {
+    func test_claude_adapter_anonymous_subagent_stop_without_worker_is_ignored() throws {
         let json = #"{"hook_event_name": "SubagentStop", "session_id": "cs1"}"#
         let payloads = try claudeAdapterPayloads(data: json.data(using: .utf8)!, environment: claudeEnvironment())
 
-        // A subagent finishing is not the parent's turn ending: the parent
-        // still has to consume the result, so the pane stays running.
-        XCTAssertEqual(payloads[0].state, .running)
-        XCTAssertEqual(payloads[0].lifecycleEvent, .update)
+        XCTAssertTrue(payloads.isEmpty, "an unregistered anonymous stop is not evidence that the parent resumed")
     }
 
     func test_claude_adapter_user_prompt_submit_sets_running() throws {

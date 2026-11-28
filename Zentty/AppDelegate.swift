@@ -7,13 +7,44 @@ import UserNotifications
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum RestoreSnapshot {
         static let debounceNanoseconds: UInt64 = 350_000_000
+        static let setAsideToastMessage = "Couldn’t reopen your workspace. It was set aside."
+        static let setAsideFailedToastMessage = "Couldn’t reopen your workspace. It’s still saved."
+        /// Nothing else tells the user their workspace didn't come back.
+        static let setAsideToastDuration: TimeInterval = 6
     }
 
     private static let logger = Logger(subsystem: "be.zenjoy.zentty", category: "SessionRestore")
+    private static let notificationReplyLogger = Logger(subsystem: "be.zenjoy.zentty", category: "NotificationReply")
     private static var isHostedTestMode: Bool {
         CommandLine.arguments.contains("-ApplePersistenceIgnoreState")
             || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
+
+    /// The real config file means the real app: its restore state lives with
+    /// the other per-Mac state. A config store pointed elsewhere (tests, tools)
+    /// keeps restore state beside it, so it never touches the user's session.
+    private static func sessionStateDirectoryURL(for configStore: AppConfigStore) -> URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        guard configStore.fileURL == AppConfigStore.defaultFileURL(homeDirectoryURL: home) else {
+            return configStore.fileURL.deletingLastPathComponent()
+        }
+        return RuntimeStateRelocation.restoreStoreDirectory(
+            from: ZenttyBuildFlavor.current.configDirectoryURL(homeDirectoryURL: home),
+            to: ZenttyBuildFlavor.current.stateDirectoryURL(homeDirectoryURL: home)
+        )
+    }
+
+    /// How the quit sheet's answer reaches AppKit, which sits in `.terminateLater`
+    /// until it does.
+    var replyToQuitPrompt: (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
+
+    private enum QuitConfirmation {
+        case required
+        case alreadyGiven
+    }
+
+    /// Spent by the next `applicationShouldTerminate`, whatever it decides.
+    private var quitConfirmation = QuitConfirmation.required
 
     private let shouldOpenMainWindow: Bool
     private let configStore: AppConfigStore
@@ -21,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let appUpdateController: AppUpdateControlling
     private let sessionRestoreStore: SessionRestoreStore
     private let sessionRestorePersistence: SessionRestoreSnapshotPersistence
+    private let sessionScrollback: SessionScrollbackCoordinator
     private let windowFrameDefaults: UserDefaults
     private let notificationStore = NotificationStore()
     private lazy var paneNotificationCoordinator = PaneNotificationCoordinator(
@@ -39,6 +71,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingSnapshotSaveTask: Task<Void, Never>?
     private var snapshotSaveGeneration: UInt64 = 0
     private var isLaunchingWorkspace = false
+    private var hasFinishedLaunching = false
+    /// Folders LaunchServices asked us to open before launch finished. A cold
+    /// `open -a Zentty <dir>` delivers them ahead of
+    /// `applicationDidFinishLaunching`, which opens them once windows can exist.
+    private var pendingExternalOpenDirectories: [String] = []
     private let isSessionRestoreEnabled: Bool
     private let restoreErrorReporter: ((String) -> Void)?
 
@@ -58,9 +95,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.appUpdateController = appUpdateController
             ?? makeDefaultAppUpdateController(configStore: configStore)
         let resolvedSessionRestoreStore = sessionRestoreStore
-            ?? SessionRestoreStore(configDirectoryURL: configStore.fileURL.deletingLastPathComponent())
+            ?? SessionRestoreStore(stateDirectoryURL: Self.sessionStateDirectoryURL(for: configStore))
         self.sessionRestoreStore = resolvedSessionRestoreStore
         self.sessionRestorePersistence = SessionRestoreSnapshotPersistence(store: resolvedSessionRestoreStore)
+        self.sessionScrollback = SessionScrollbackCoordinator(
+            stateDirectoryURL: resolvedSessionRestoreStore.snapshotURL.deletingLastPathComponent()
+        )
         self.windowFrameDefaults = windowFrameDefaults
         self.isSessionRestoreEnabled = sessionRestoreEnabled
             ?? !Self.isHostedTestMode
@@ -113,6 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.applyMenuBarStatusConfig(config)
                 if self.isSessionRestoreEnabled {
                     self.handleRestorePreferenceChange(config.restore)
+                    self.applySessionScrollbackPreference(config.restore)
                 }
             }
         }
@@ -136,32 +177,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AgentIntegrationConsentPanel.present(tool: tool, completion: completion)
         }
 
+        // Agent History reads its consent off-main and starts indexing a few seconds after
+        // launch. Never in the inert test host: tests must not index the user's agent history.
+        if !Self.isHostedTestMode {
+            AgentHistoryController.shared.configure(
+                configStore: configStore,
+                paths: AgentHistoryPaths.resolve(configFileURL: configStore.fileURL)
+            )
+            AgentHistoryController.shared.scheduleStartAfterLaunch()
+        }
+
         guard shouldOpenMainWindow else { return }
 
+        var launchAction = SessionRestoreStore.LaunchAction.startFresh
         if isSessionRestoreEnabled {
-            let launchDecision: SessionRestoreStore.LaunchDecision?
+            configureSessionScrollback()
+            sessionRestoreStore.observeDeferredSetAside { [weak self] snapshotURL in
+                Task { @MainActor in self?.announceSetAsideSnapshot(at: snapshotURL) }
+            }
+            var launchDecision: SessionRestoreStore.LaunchDecision?
             do {
-                launchDecision = try sessionRestoreStore.prepareForLaunch(
+                launchAction = try sessionRestoreStore.beginLaunch(
                     restorePreferenceEnabled: configStore.current.restore.restoreWorkspaceOnLaunch
                 )
-                if let launchDecision {
+                if case .restore(let decision) = launchAction {
+                    launchDecision = decision
                     ZenttyBreadcrumbs.record(
                         category: "zentty.launch.restore",
                         message: "prepared",
                         data: [
-                            "windowCount": launchDecision.envelope.workspace.windows.count,
+                            "windowCount": decision.envelope.workspace.windows.count,
                         ]
                     )
                 }
             } catch {
                 reportRestoreError("Failed to prepare restore launch", error: error)
-                launchDecision = nil
-            }
-
-            do {
-                try sessionRestoreStore.markLaunchStarted()
-            } catch {
-                reportRestoreError("Failed to mark restore launch as started", error: error)
             }
 
             if let launchDecision, launchWorkspace(launchDecision.envelope) {
@@ -173,11 +223,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "success": true,
                     ]
                 )
-                do {
-                    try sessionRestoreStore.consumeSnapshot()
-                } catch {
-                    reportRestoreError("Failed to consume restore snapshot after successful launch", error: error)
-                }
             } else {
                 if launchDecision != nil {
                     ZenttyBreadcrumbs.record(
@@ -193,12 +238,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
-                let windowController = makeWindowController()
-                windowController.showWindow(nil)
+                showDefaultLaunchWindowIfNeeded()
             }
         } else {
-            let windowController = makeWindowController()
-            windowController.showWindow(nil)
+            showDefaultLaunchWindowIfNeeded()
+        }
+
+        // Folders from a cold `open -a Zentty <dir>` open after any restored
+        // workspace so the requested window ends up in front.
+        hasFinishedLaunching = true
+        let externalDirectories = pendingExternalOpenDirectories
+        pendingExternalOpenDirectories = []
+        openWindows(atDirectories: externalDirectories)
+        switch launchAction {
+        case .startFresh, .restore:
+            break
+        case .setAside(let snapshotURL):
+            announceSetAsideSnapshot(at: snapshotURL)
+        case .setAsideFailed:
+            announceFailedSetAside()
         }
 
         if !Self.isHostedTestMode {
@@ -206,6 +264,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if isSessionRestoreEnabled {
             scheduleWorkspaceSnapshotSave()
+        }
+    }
+
+    /// The toast is one line, so the path goes to the log. It lands in the
+    /// newest window, which is the one in front after a launch.
+    private func announceSetAsideSnapshot(at snapshotURL: URL) {
+        ZenttyBreadcrumbs.record(
+            category: "zentty.launch.restore",
+            message: "set aside",
+            data: ["success": false]
+        )
+        reportRestoreError("Set restore snapshot aside after repeated incomplete launches: \(snapshotURL.path)")
+        orderedWindowControllers.last?.showFailureToast(
+            message: RestoreSnapshot.setAsideToastMessage,
+            staysFor: RestoreSnapshot.setAsideToastDuration
+        )
+    }
+
+    /// The snapshot stays where it is, and every save tries the rename again.
+    private func announceFailedSetAside() {
+        ZenttyBreadcrumbs.record(
+            category: "zentty.launch.restore",
+            message: "set aside failed",
+            data: ["success": false]
+        )
+        reportRestoreError("Could not set restore snapshot aside; keeping it until the rename works")
+        orderedWindowControllers.last?.showFailureToast(
+            message: RestoreSnapshot.setAsideFailedToastMessage,
+            staysFor: RestoreSnapshot.setAsideToastDuration
+        )
+    }
+
+    /// The home-directory window a launch opens when nothing was restored.
+    /// Skipped when the launch came from opening a folder: that folder's
+    /// window takes its place instead of appearing next to a stray one.
+    private func showDefaultLaunchWindowIfNeeded() {
+        guard pendingExternalOpenDirectories.isEmpty else {
+            return
+        }
+        let windowController = makeWindowController()
+        windowController.showWindow(nil)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard shouldOpenMainWindow else {
+            return
+        }
+        let directories = ExternalOpenDirectories.resolve(urls)
+        guard !directories.isEmpty else {
+            return
+        }
+        guard hasFinishedLaunching else {
+            pendingExternalOpenDirectories.append(contentsOf: directories)
+            return
+        }
+        openWindows(atDirectories: directories)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func openWindows(atDirectories directories: [String]) {
+        for directory in directories {
+            let windowController = makeWindowController(initialWorkingDirectory: directory)
+            windowController.showWindow(nil)
         }
     }
 
@@ -316,7 +437,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard configStore.current.confirmations.confirmBeforeQuitting,
+        let confirmation = quitConfirmation
+        quitConfirmation = .required
+        guard confirmation == .required,
+              configStore.current.confirmations.confirmBeforeQuitting,
               let blockingController = windowControllers.values.first(where: \.anyPaneRequiresQuitConfirmation)
         else {
             return .terminateNow
@@ -355,7 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if response == .alertFirstButtonReturn {
                     self?.persistRestorePreferenceIfNeeded(from: restoreToggle)
                 }
-                NSApp.reply(toApplicationShouldTerminate: response == .alertFirstButtonReturn)
+                self?.replyToQuitPrompt(response == .alertFirstButtonReturn)
             }
             return .terminateLater
         }
@@ -367,6 +491,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         return .terminateCancel
+    }
+
+    /// The person already agreed to end the last window's panes in its Close
+    /// Window sheet, so the quit that follows must not ask a second time.
+    func acceptNextQuitWithoutPrompt() {
+        quitConfirmation = .alreadyGiven
     }
 
     /// True when quit was requested by another process (osascript, brew, etc.), not Cmd+Q/menu.
@@ -416,6 +546,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // state out from under live agents. Tearing down first also lets an
         // agent's final hook events still be delivered.
         AgentIPCServer.shared.stop()
+        if !Self.isHostedTestMode {
+            AgentHistoryController.shared.stop()
+        }
         if let configObserverID {
             configStore.removeObserver(configObserverID)
         }
@@ -431,10 +564,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    private func makeWindowController() -> MainWindowController {
+    private func makeWindowController(initialWorkingDirectory: String? = nil) -> MainWindowController {
         let controller = makeWindowController(
             windowID: makeWindowID(),
-            initialWorkspaceState: nil
+            initialWorkspaceState: nil,
+            initialWorkingDirectory: initialWorkingDirectory
         )
         scheduleWorkspaceSnapshotSave()
         return controller
@@ -443,6 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeWindowController(
         windowID: WindowID,
         initialWorkspaceState: WindowWorkspaceState?,
+        initialWorkingDirectory: String? = nil,
         runtimeRegistry: PaneRuntimeRegistry? = nil,
         initialPaneLayoutFrame: NSRect? = nil
     ) -> MainWindowController {
@@ -456,7 +591,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             notificationStore: notificationStore,
             windowIndex: index,
             initialPaneLayoutFrame: initialPaneLayoutFrame,
-            initialWorkspaceState: initialWorkspaceState
+            initialWorkspaceState: initialWorkspaceState,
+            initialWorkingDirectory: initialWorkingDirectory
         )
         let id = ObjectIdentifier(controller)
         windowControllers[id] = controller
@@ -491,6 +627,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onWorkspaceStateDidChange = { [weak self] in
             self?.scheduleWorkspaceSnapshotSave()
         }
+        wireAgentHistory(into: controller)
+        PaneEventMonitor.shared.attach(windowID: controller.windowID, store: controller.worklaneStore)
+        sessionScrollback.observe(controller.worklaneStore)
         syncMenuBarStatusSources()
         return controller
     }
@@ -536,7 +675,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sourceController: MainWindowController,
         paneID: PaneID
     ) -> WorklaneDestinationCatalog? {
-        guard let sourceWorklaneID = sourceController.worklaneID(containing: paneID) else {
+        guard let sourceWorklaneID = sourceController.worklaneID(containing: paneID),
+              !sourceController.isFloatingPane(paneID) else {
             return nil
         }
         let ordered = orderedControllers(sourceFirst: sourceController)
@@ -550,7 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let canCreateNewWorklane = sourceController.paneCount(in: sourceWorklaneID) > 1
+        let canCreateNewWorklane = sourceController.livePaneCount(in: sourceWorklaneID) > 1
         return WorklaneDestinationCatalog(groups: groups, canCreateNewWorklane: canCreateNewWorklane)
     }
 
@@ -610,13 +750,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleWindowDidClose(_ controller: MainWindowController) {
         let controllerID = ObjectIdentifier(controller)
         windowControllers.removeValue(forKey: controllerID)
+        PaneEventMonitor.shared.detach(windowID: controller.windowID)
         if lastKeyWindowControllerID == controllerID {
             lastKeyWindowControllerID = nil
         }
         notificationStore.resolveAll(windowID: controller.windowID)
         applyAuxiliaryWindowTheme()
         if windowControllers.isEmpty {
-            NSApp.terminate(nil)
+            controller.requestApplicationTermination()
         } else {
             syncMenuBarStatusSources()
             scheduleWorkspaceSnapshotSave()
@@ -725,7 +866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         generation: UInt64,
         synchronously: Bool
     ) {
-        let request = workspaceSnapshotPersistenceRequest(reason: reason)
+        let request = workspaceSnapshotPersistenceRequest(reason: reason, synchronously: synchronously)
         if synchronously {
             sessionRestorePersistence.persistSynchronously(request, generation: generation)
         } else {
@@ -733,22 +874,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func workspaceSnapshotPersistenceRequest(reason: SessionRestoreEnvelope.SaveReason) -> SessionRestorePersistenceRequest {
+    /// A synchronous save is the one on quit: saved pane output is captured
+    /// only once the snapshot is known to be kept, and its disk work finishes
+    /// before the process exits.
+    private func workspaceSnapshotPersistenceRequest(
+        reason: SessionRestoreEnvelope.SaveReason,
+        synchronously: Bool
+    ) -> SessionRestorePersistenceRequest {
         if !configStore.current.restore.restoreWorkspaceOnLaunch {
+            sessionScrollback.discardAll(synchronously: synchronously)
             return .deleteSnapshot
         }
 
         let envelope = currentSessionRestoreEnvelope(reason: reason)
-        guard let envelope else {
+        guard var envelope else {
             return .none
         }
 
         let defaultWorkingDirectory = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
         guard WorkspaceRecipeMeaningfulness.isMeaningful(envelope.workspace, defaultWorkingDirectory: defaultWorkingDirectory) else {
+            sessionScrollback.discardAll(synchronously: synchronously)
             return .deleteSnapshot
         }
 
+        envelope.workspace = sessionScrollback.prepareForSave(envelope.workspace, finalSave: synchronously)
         return .saveSnapshot(envelope)
+    }
+
+    private func configureSessionScrollback() {
+        let restoreStore = sessionRestoreStore
+        sessionScrollback.preservedFileNamesProvider = { restoreStore.setAsideScrollbackFileNames() }
+        sessionScrollback.sourcesProvider = { [weak self] in
+            self?.orderedWindowControllers.map { controller in
+                let store = controller.worklaneStore
+                return SessionScrollbackCoordinator.CaptureSource(
+                    paneIDs: store.worklanes.flatMap { $0.persistentPanes.map(\.id) },
+                    busyPaneIDs: Self.busyPaneIDs(in: store),
+                    read: { [weak store] paneID in store?.styledScrollbackProvider?(paneID) }
+                )
+            } ?? []
+        }
+        sessionScrollback.onReferencesChanged = { [weak self] in
+            self?.scheduleWorkspaceSnapshotSave()
+        }
+        applySessionScrollbackPreference(configStore.current.restore)
+        if !sessionScrollback.isEnabled {
+            // Turned off in config.toml while Zentty was not running.
+            sessionScrollback.discardAll()
+        }
+    }
+
+    private static func busyPaneIDs(in store: WorklaneStore) -> Set<PaneID> {
+        var busy = Set<PaneID>()
+        for worklane in store.worklanes {
+            for (paneID, state) in worklane.auxiliaryStateByPaneID
+            where state.shellActivityState == .commandRunning || state.isWorking {
+                busy.insert(paneID)
+            }
+        }
+        return busy
+    }
+
+    /// Saved pane output only exists alongside a restorable workspace.
+    private func applySessionScrollbackPreference(_ restore: AppConfig.Restore) {
+        sessionScrollback.setEnabled(restore.restoreWorkspaceOnLaunch && restore.restoreScrollback)
     }
 
     private func currentSessionRestoreEnvelope(reason: SessionRestoreEnvelope.SaveReason) -> SessionRestoreEnvelope? {
@@ -800,13 +989,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func syncMenuBarStatusSources() {
         guard let menuBarStatusController else { return }
-        menuBarStatusController.syncSources(orderedWindowControllers.map { controller in
+        menuBarStatusController.syncSources(agentHistoryWorklaneSources())
+    }
+
+    /// Every window's worklane store in window order: the menu bar status and Agent History's
+    /// live-session index watch the same set.
+    func agentHistoryWorklaneSources() -> [MenuBarWorklaneSource] {
+        orderedWindowControllers.map { controller in
             MenuBarWorklaneSource(
                 windowID: controller.windowID,
                 windowTitle: controller.menuBarDisplayTitle,
                 worklaneStore: controller.worklaneStore
             )
-        })
+        }
+    }
+
+    /// Lets a window's Agent History reach every window, so a pick can jump to or fork a session
+    /// running in another one.
+    private func wireAgentHistory(into controller: MainWindowController) {
+        controller.agentHistoryHostsProvider = { [weak self] in
+            guard let self else { return [] }
+            return self.orderedWindowControllers
+        }
+        controller.agentHistorySourcesProvider = { [weak self] in
+            self?.agentHistoryWorklaneSources() ?? []
+        }
+        controller.agentHistoryServices = AgentHistoryPaletteServicesAdapter.make(
+            controller: .shared, host: controller, configStore: configStore)
+        controller.agentHistorySettingsBackend = AgentHistoryController.shared
     }
 
     private func makeOnePasswordPromptFocusCoordinator() -> OnePasswordPromptFocusCoordinator {
@@ -814,6 +1024,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hooks: .init(
                 isEnabled: { [weak self] in
                     self?.configStore.current.panes.focusOnOnePasswordPrompt ?? false
+                },
+                isReturnEnabled: { [weak self] in
+                    self?.configStore.current.panes.returnAfterOnePasswordPrompt ?? false
                 },
                 sources: { [weak self] in
                     self?.onePasswordPromptPaneSources() ?? []
@@ -825,15 +1038,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 reveal: { [weak self] candidate in
                     self?.revealPaneForOnePasswordPrompt(candidate)
+                },
+                currentFocus: { [weak self] in
+                    self?.currentOnePasswordPromptFocusLocation()
+                },
+                restoreFocus: { [weak self] location in
+                    self?.restoreFocusAfterOnePasswordPrompt(location)
                 }
             )
+        )
+    }
+
+    private func currentOnePasswordPromptFocusLocation() -> OnePasswordPromptFocusLocation? {
+        guard let controller = keyWindowController,
+              let worklane = controller.worklaneStore.activeWorklane,
+              let paneID = worklane.focusedPaneID else {
+            return nil
+        }
+        return OnePasswordPromptFocusLocation(
+            windowID: controller.windowID,
+            worklaneID: worklane.id,
+            paneID: paneID
+        )
+    }
+
+    private func restoreFocusAfterOnePasswordPrompt(_ location: OnePasswordPromptFocusLocation) {
+        guard let controller = windowControllers.values.first(where: { $0.windowID == location.windowID }),
+              controller.containsPane(worklaneID: location.worklaneID, paneID: location.paneID) else {
+            return
+        }
+        controller.restoreFocusAfterOnePasswordPrompt(
+            worklaneID: location.worklaneID,
+            paneID: location.paneID
         )
     }
 
     private func onePasswordPromptPaneSources() -> [OnePasswordPromptPaneSource] {
         orderedWindowControllers.flatMap { controller in
             controller.worklaneStore.worklanes.flatMap { worklane in
-                worklane.paneStripState.panes.map { pane in
+                worklane.allPanes.map { pane in
                     OnePasswordPromptPaneSource(
                         windowID: controller.windowID,
                         worklaneID: worklane.id,
@@ -894,9 +1137,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ?? MainWindowController.defaultFrameForRestore()
             let layoutContext = MainWindowController.initialPaneLayoutContextForRestore(
                 initialFrame: paneLayoutSeedFrame,
-                config: config
+                config: config,
+                recipeSidebar: recipeWindow.sidebar
             )
-            let importedState = WorkspaceRecipeImporter.makeWorklanes(
+            var importedState = WorkspaceRecipeImporter.makeWorklanes(
                 from: recipeWindow,
                 restoreDraftWindow: envelope.restoreDraftWindow(forWindowID: recipeWindow.id),
                 windowID: WindowID(recipeWindow.id),
@@ -904,6 +1148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 processEnvironment: ProcessInfo.processInfo.environment,
                 agentTeamsEnabled: config.agentTeams.enabled
             )
+            sessionScrollback.prepareRestoredPanes(in: &importedState, from: recipeWindow)
             let controller = makeWindowController(
                 windowID: WindowID(recipeWindow.id),
                 initialWorkspaceState: importedState,
@@ -957,8 +1202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func navigateToNotification(windowID: WindowID?, worklaneID: WorklaneID, paneID: PaneID) {
-        let target = windowID.flatMap(windowController(with:))
+    private func notificationTargetController(
+        windowID: WindowID?,
+        worklaneID: WorklaneID,
+        paneID: PaneID
+    ) -> MainWindowController? {
+        windowID.flatMap(windowController(with:))
             .flatMap { controller in
                 controller.containsPane(worklaneID: worklaneID, paneID: paneID) ? controller : nil
             }
@@ -966,10 +1215,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? windowControllers.values.first {
                 $0.containsPane(worklaneID: worklaneID, paneID: paneID)
             }
+    }
 
-        guard let target else { return }
+    func navigateToNotification(windowID: WindowID?, worklaneID: WorklaneID, paneID: PaneID) {
+        guard let target = notificationTargetController(
+            windowID: windowID,
+            worklaneID: worklaneID,
+            paneID: paneID
+        ) else { return }
         let resolvedWorklaneID = target.worklaneID(containing: paneID) ?? worklaneID
         target.navigateToPane(worklaneID: resolvedWorklaneID, paneID: paneID)
+    }
+
+    /// Answers an agent notification's inline Reply. A stale reply types
+    /// nothing and opens the pane instead, so the user sees what changed.
+    func replyToNotification(
+        _ reply: String,
+        token: String?,
+        windowID: WindowID?,
+        worklaneID: WorklaneID,
+        paneID: PaneID
+    ) {
+        let target = notificationTargetController(windowID: windowID, worklaneID: worklaneID, paneID: paneID)
+        let outcome = target?.deliverAgentNotificationReply(reply, paneID: paneID, token: token)
+            ?? .stale(.paneGone)
+        switch outcome {
+        case .delivered(let resolvedWorklaneID):
+            if let target {
+                notificationStore.resolve(windowID: target.windowID, worklaneID: resolvedWorklaneID, paneID: paneID)
+            }
+        case .emptyReply:
+            Self.notificationReplyLogger.info(
+                "Ignored empty notification reply for pane \(paneID.rawValue, privacy: .public)"
+            )
+        case .stale(let reason):
+            Self.notificationReplyLogger.notice(
+                "Notification reply not typed into pane \(paneID.rawValue, privacy: .public): \(reason.rawValue, privacy: .public); jumping to pane"
+            )
+            navigateToNotification(windowID: windowID, worklaneID: worklaneID, paneID: paneID)
+        }
     }
 
     func deliverPaneNotification(_ request: PaneNotificationRequest) {
@@ -994,7 +1278,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let destinationWorklaneID = workspaceState.activeWorklaneID,
               let destinationPaneID = workspaceState.worklanes
                 .first(where: { $0.id == destinationWorklaneID })?
-                .paneStripState
                 .focusedPaneID else {
             return nil
         }
@@ -1037,6 +1320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     var windowControllerCount: Int {
         windowControllers.count
+    }
+
+    func isLastRegisteredWindow(_ controller: MainWindowController) -> Bool {
+        windowControllers.count == 1 && windowControllers[ObjectIdentifier(controller)] != nil
     }
 
     #if DEBUG
@@ -1094,23 +1381,38 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
+        typealias Key = AgentNotificationIdentifiers.UserInfoKey
         let userInfo = response.notification.request.content.userInfo
         let actionIdentifier = response.actionIdentifier
-        guard let worklaneRaw = userInfo["worklaneID"] as? String,
-              let paneRaw = userInfo["paneID"] as? String else {
+        guard let worklaneRaw = userInfo[Key.worklaneID] as? String,
+              let paneRaw = userInfo[Key.paneID] as? String else {
             return
         }
-        let windowIDRaw = userInfo["windowID"] as? String
+        let windowIDRaw = userInfo[Key.windowID] as? String
+        let replyToken = userInfo[Key.replyToken] as? String
+        let replyText = actionIdentifier == AgentNotificationIdentifiers.Action.reply
+            ? (response as? UNTextInputNotificationResponse)?.userText
+            : nil
         let shouldJump = actionIdentifier == UNNotificationDefaultActionIdentifier
-            || actionIdentifier == "JUMP"
+            || actionIdentifier == AgentNotificationIdentifiers.Action.jump
 
         await MainActor.run {
-            if shouldJump {
-                let worklaneID = WorklaneID(worklaneRaw)
-                self.navigateToNotification(
-                    windowID: windowIDRaw.map(WindowID.init),
+            let windowID = windowIDRaw.map(WindowID.init)
+            let worklaneID = WorklaneID(worklaneRaw)
+            let paneID = PaneID(paneRaw)
+            if let replyText {
+                self.replyToNotification(
+                    replyText,
+                    token: replyToken,
+                    windowID: windowID,
                     worklaneID: worklaneID,
-                    paneID: PaneID(paneRaw)
+                    paneID: paneID
+                )
+            } else if shouldJump {
+                self.navigateToNotification(
+                    windowID: windowID,
+                    worklaneID: worklaneID,
+                    paneID: paneID
                 )
             }
         }

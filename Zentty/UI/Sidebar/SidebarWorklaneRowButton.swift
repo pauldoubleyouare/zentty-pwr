@@ -102,6 +102,7 @@ final class SidebarWorklaneRowButton: NSButton {
     var onMovePaneToNewWindowRequested: ((PaneID) -> Void)?
     var onServerPortSelected: ((String) -> Void)?
     var onRunRestoredCommand: ((PaneID) -> Void)?
+    var onToggleUnreadRequested: ((PaneID) -> Void)?
     var onWorklaneColorChanged: ((WorklaneID, WorklaneColor?) -> Void)?
     var onWorklaneDragRequested: ((SidebarWorklaneRowButton, NSEvent) -> Bool)?
     /// A drag that starts on one of this row's pane rows moves that pane, not
@@ -109,10 +110,12 @@ final class SidebarWorklaneRowButton: NSButton {
     var onPaneDragRequested: ((SidebarPaneRowButton, NSEvent) -> Bool)?
     var onWorklaneMoveRequested: ((WorklaneID, SidebarWorklaneMoveDirection) -> Void)?
     var onBookmarkAction: ((WorklaneID, SidebarBookmarkRowAction) -> Void)?
+    var onAgentHistoryRequested: ((WorklaneID) -> Void)?
     var bookmarkNameLookup: ((UUID) -> String?)?
     var rightPaneCommandPresentationProvider: (() -> PaneRightCommandPresentation)?
     var moveToWorklaneCatalogProvider: ((PaneID) -> WorklaneDestinationCatalog?)?
     var restoredRerunnableCommandProvider: ((PaneID) -> String?)?
+    var unreadToggleProvider: ((PaneID) -> PaneUnreadToggle?)?
     var isOnlyWorklane = false {
         didSet {
             paneRowRenderer.setOnlyWorklane(isOnlyWorklane)
@@ -341,6 +344,7 @@ final class SidebarWorklaneRowButton: NSButton {
         menuController.onWorklaneColorChanged = onWorklaneColorChanged
         menuController.onWorklaneMoveRequested = onWorklaneMoveRequested
         menuController.onBookmarkAction = onBookmarkAction
+        menuController.onAgentHistoryRequested = onAgentHistoryRequested
         menuController.bookmarkNameLookup = bookmarkNameLookup
     }
 
@@ -352,7 +356,7 @@ final class SidebarWorklaneRowButton: NSButton {
             return nil
         }
 
-        let activePaneCount = currentSummary?.paneRows.count ?? 0
+        let activePaneCount = currentSummary?.displayPaneRows.count ?? 0
         for paneButton in paneRowButtons.prefix(activePaneCount)
         where paneButton.superview != nil && !paneButton.isHidden {
             let pointInPane = paneButton.convert(point, from: superview)
@@ -373,7 +377,7 @@ final class SidebarWorklaneRowButton: NSButton {
         let rowHovered = contains(windowPoint: windowPoint)
         setWorklaneHovered(rowHovered, animated: animated)
 
-        let activePaneCount = currentSummary?.paneRows.count ?? 0
+        let activePaneCount = currentSummary?.displayPaneRows.count ?? 0
         var anyPaneRowHovered = false
         for (index, paneButton) in paneRowButtons.enumerated() {
             if index < activePaneCount,
@@ -606,7 +610,7 @@ final class SidebarWorklaneRowButton: NSButton {
             return
         }
 
-        if summary.paneRows.isEmpty {
+        if summary.displayPaneRows.isEmpty {
             // Single-pane worklane — the volatile title lives in the worklane row's
             // top-level primary labels.
             guard primaryBaseLabel.stringValue != text else { return }
@@ -618,7 +622,7 @@ final class SidebarWorklaneRowButton: NSButton {
         paneRowRenderer.setVolatilePaneTitle(
             paneID: paneID,
             text: text,
-            paneRows: summary.paneRows
+            paneRows: summary.displayPaneRows
         )
     }
 
@@ -647,10 +651,10 @@ final class SidebarWorklaneRowButton: NSButton {
         lastConfiguredAgentLists = agentLists
 
         toggledSubagentPaneIDs = toggledSubagentPaneIDs.filter { paneID in
-            summary.paneRows.contains { $0.paneID == paneID && $0.subagents?.isEmpty == false }
+            summary.displayPaneRows.contains { $0.paneID == paneID && $0.subagents?.isEmpty == false }
         }
         toggledTaskListPaneIDs = toggledTaskListPaneIDs.filter { paneID in
-            summary.paneRows.contains { $0.paneID == paneID && $0.taskProgress?.items.isEmpty == false }
+            summary.displayPaneRows.contains { $0.paneID == paneID && $0.taskProgress?.items.isEmpty == false }
         }
         let renderPlan = SidebarWorklaneRowRenderPlan(
             summary: summary,
@@ -666,12 +670,12 @@ final class SidebarWorklaneRowButton: NSButton {
         // Align the title with pane-row text (indented inside the pane
         // button); paneless lanes render primary text un-indented, so the
         // title follows suit there.
-        topLabelLeadingConstraint?.constant = summary.paneRows.isEmpty
+        topLabelLeadingConstraint?.constant = summary.displayPaneRows.isEmpty
             ? 0
             : ShellMetrics.sidebarPaneButtonHorizontalInset
         overflowLabel.stringValue = summary.overflowText ?? ""
         contextPrefixLabel.stringValue = summary.contextPrefixText ?? ""
-        if summary.paneRows.isEmpty {
+        if summary.displayPaneRows.isEmpty {
             primaryBaseLabel.stringValue = summary.primaryText
             primaryLabel.stringValue = summary.primaryText
             applyWorklanePrimaryPresentation()
@@ -774,7 +778,7 @@ final class SidebarWorklaneRowButton: NSButton {
         let summary = currentSummary
         let canReveal =
             isVisible
-            && (summary?.paneRows.isEmpty ?? false)
+            && (summary?.displayPaneRows.isEmpty ?? false)
             && summary?.taskProgress != nil
             && statusProgressIndicator.isHidden == false
         statusProgressRevealView.setRevealed(
@@ -878,6 +882,9 @@ final class SidebarWorklaneRowButton: NSButton {
                 onRunRestoredCommandRequested: { [weak self] paneID in
                     self?.onRunRestoredCommand?(paneID)
                 },
+                onToggleUnreadRequested: { [weak self] paneID in
+                    self?.onToggleUnreadRequested?(paneID)
+                },
                 onWorklaneColorChanged: { [weak self] color in
                     guard let self, let worklaneID = self.worklaneID else { return }
                     self.onWorklaneColorChanged?(worklaneID, color)
@@ -907,6 +914,7 @@ final class SidebarWorklaneRowButton: NSButton {
                     self?.onServerPortSelected?(serverID)
                 },
                 restoredRerunnableCommandProvider: restoredRerunnableCommandProvider,
+                unreadToggleProvider: unreadToggleProvider,
                 onToggleSubagentDetails: { [weak self] paneID in
                     self?.toggleSubagentDetails(for: paneID)
                 },
@@ -952,7 +960,7 @@ final class SidebarWorklaneRowButton: NSButton {
             theme: currentTheme
         )
 
-        if summary.paneRows.isEmpty {
+        if summary.displayPaneRows.isEmpty {
             let primaryColor = SidebarWorklaneRowStyleResolver.primaryTextColor(
                 isActive: summary.isActive,
                 activeTextColor: activeTextColor,
@@ -1017,7 +1025,7 @@ final class SidebarWorklaneRowButton: NSButton {
             primaryLabel.animatedSpinnerBaseColor = nil
             primaryBaseLabel.isHidden = false
             applyPaneRowColors(
-                paneRows: summary.paneRows,
+                paneRows: summary.displayPaneRows,
                 activeTextColor: activeTextColor,
                 inactiveTextColor: inactiveTextColor
             )
@@ -1058,7 +1066,7 @@ final class SidebarWorklaneRowButton: NSButton {
         let isActive = currentSummary?.isActive ?? false
         let activeTextColor = currentTheme.sidebarButtonActiveText
         let inactiveTextColor = currentTheme.sidebarButtonInactiveText
-        if summary.paneRows.isEmpty == false {
+        if summary.displayPaneRows.isEmpty == false {
             primaryLabel.isShimmering = false
             statusLabel.isShimmering = false
             return

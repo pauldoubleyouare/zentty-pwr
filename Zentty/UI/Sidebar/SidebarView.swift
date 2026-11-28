@@ -207,6 +207,7 @@ final class SidebarView: NSView {
     var onMovePaneToNewWindowRequested: ((WorklaneID, PaneID) -> Void)?
     var onServerPortSelected: ((WorklaneID, String) -> Void)?
     var onRunRestoredCommandRequested: ((WorklaneID, PaneID) -> Void)?
+    var onToggleUnreadRequested: ((PaneID) -> Void)?
     var onWorklaneColorChanged: ((WorklaneID, WorklaneColor?) -> Void)?
     var onWorklaneReorderCommitted: ((WorklaneID, Int) -> Bool)?
     /// A pane row was dragged to a new slot. The outcome is the same value the
@@ -221,10 +222,17 @@ final class SidebarView: NSView {
     var onGlobalSearchFocusChanged: ((Bool) -> Void)?
     var onOpenBookmarksPopoverRequested: ((NSView) -> Void)?
     var onBookmarkAction: ((WorklaneID, SidebarBookmarkRowAction) -> Void)?
+    /// Nil keeps "Agent History for This Project" out of worklane menus.
+    var onAgentHistoryRequested: ((WorklaneID) -> Void)? {
+        didSet {
+            worklaneButtons.forEach(wireAgentHistoryRelay)
+        }
+    }
     var bookmarkNameLookup: ((UUID) -> String?)?
     var rightPaneCommandPresentationProvider: (() -> PaneRightCommandPresentation)?
     var moveToWorklaneCatalogProvider: ((PaneID) -> WorklaneDestinationCatalog?)?
     var restoredRerunnableCommandProvider: ((PaneID) -> String?)?
+    var unreadToggleProvider: ((PaneID) -> PaneUnreadToggle?)?
     var agentListsProvider: (() -> AppConfig.AgentLists)?
     var onCheckForUpdatesRequested: (() -> Void)?
     var onPointerEntered: (() -> Void)?
@@ -658,6 +666,18 @@ final class SidebarView: NSView {
         }
     }
 
+    /// Relays the row's Agent History request only while the sidebar itself is
+    /// wired, so unwired sidebars never offer the menu item.
+    private func wireAgentHistoryRelay(_ button: SidebarWorklaneRowButton) {
+        guard onAgentHistoryRequested != nil else {
+            button.onAgentHistoryRequested = nil
+            return
+        }
+        button.onAgentHistoryRequested = { [weak self] id in
+            self?.onAgentHistoryRequested?(id)
+        }
+    }
+
     /// Creates a new row button with all callback closures wired up.
     private func makeWorklaneButton(
         for summary: WorklaneSidebarSummary
@@ -706,6 +726,9 @@ final class SidebarView: NSView {
         button.restoredRerunnableCommandProvider = { [weak self] paneID in
             self?.restoredRerunnableCommandProvider?(paneID)
         }
+        button.unreadToggleProvider = { [weak self] paneID in
+            self?.unreadToggleProvider?(paneID)
+        }
         button.agentListsProvider = { [weak self] in
             self?.agentListsProvider?() ?? .default
         }
@@ -717,6 +740,9 @@ final class SidebarView: NSView {
         }
         button.onRunRestoredCommand = { [weak self] paneID in
             self?.onRunRestoredCommandRequested?(worklaneID, paneID)
+        }
+        button.onToggleUnreadRequested = { [weak self] paneID in
+            self?.onToggleUnreadRequested?(paneID)
         }
         button.onWorklaneColorChanged = { [weak self] id, color in
             self?.onWorklaneColorChanged?(id, color)
@@ -737,6 +763,7 @@ final class SidebarView: NSView {
         button.onBookmarkAction = { [weak self] id, action in
             self?.onBookmarkAction?(id, action)
         }
+        wireAgentHistoryRelay(button)
         button.bookmarkNameLookup = { [weak self] id in
             self?.bookmarkNameLookup?(id)
         }

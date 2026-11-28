@@ -20,11 +20,15 @@ struct ZenttyCLI: ParsableCommand {
             HSplitCommand.self,
             VSplitCommand.self,
             GridCommand.self,
+            OverlayCommandGroup.self,
+            FloatCommandGroup.self,
             PaneCommandGroup.self,
             LayoutCommand.self,
             ThemeCommandGroup.self,
             ServerCommandGroup.self,
             NotifyCommand.self,
+            EventsCommand.self,
+            HistoryCommandGroup.self,
             CodexNotifyCommand.self,
             GeminiHookCommand.self,
             AgyHookCommand.self,
@@ -238,7 +242,7 @@ struct VersionCommand: ParsableCommand {
 
 // MARK: - Pane IPC Helpers
 
-private enum PaneIPC {
+enum PaneIPC {
     static func send(
         subcommand: String,
         arguments: [String] = [],
@@ -281,26 +285,44 @@ struct SplitLayoutOptions: ParsableArguments {
     }
 }
 
+struct SplitStartupCommandOptions: ParsableArguments {
+    @Argument(parsing: .postTerminator, help: "Optional command to run in the new pane. Place it after '--'.")
+    var command: [String] = []
+
+    func commandArguments() throws -> [String] {
+        guard !command.isEmpty else { return [] }
+        let data = try JSONEncoder().encode(command)
+        return ["--command-json", String(decoding: data, as: UTF8.self)]
+    }
+}
+
 struct SplitCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "split",
-        abstract: "Split the focused pane."
+        abstract: "Split the focused pane.",
+        discussion: "Specify a direction before '--'."
     )
 
     @Argument(help: "Direction: right (default), left, up, down.")
-    var direction: String = "right"
+    var direction: String?
 
     @OptionGroup var layout: SplitLayoutOptions
     @OptionGroup var target: PaneTargetOptions
+    @OptionGroup var startup: SplitStartupCommandOptions
 
     mutating func run() throws {
+        // An empty post-terminator array cannot distinguish no boundary from a bare '--'.
+        if direction == nil, CommandLine.arguments.contains("--") {
+            throw ValidationError("Specify a split direction before '--'.")
+        }
+        let direction = direction ?? "right"
         let validDirections = ["right", "left", "up", "down"]
         guard validDirections.contains(direction) else {
             throw ValidationError("Invalid direction '\(direction)'. Use: \(validDirections.joined(separator: ", "))")
         }
         _ = try PaneIPC.send(
             subcommand: "split",
-            arguments: [direction] + layout.layoutArguments() + target.selectorArguments()
+            arguments: try [direction] + layout.layoutArguments() + target.selectorArguments() + startup.commandArguments()
         )
     }
 }
@@ -313,11 +335,12 @@ struct HSplitCommand: ParsableCommand {
 
     @OptionGroup var layout: SplitLayoutOptions
     @OptionGroup var target: PaneTargetOptions
+    @OptionGroup var startup: SplitStartupCommandOptions
 
     mutating func run() throws {
         _ = try PaneIPC.send(
             subcommand: "split",
-            arguments: ["right"] + layout.layoutArguments() + target.selectorArguments()
+            arguments: try ["right"] + layout.layoutArguments() + target.selectorArguments() + startup.commandArguments()
         )
     }
 }
@@ -330,11 +353,12 @@ struct VSplitCommand: ParsableCommand {
 
     @OptionGroup var layout: SplitLayoutOptions
     @OptionGroup var target: PaneTargetOptions
+    @OptionGroup var startup: SplitStartupCommandOptions
 
     mutating func run() throws {
         _ = try PaneIPC.send(
             subcommand: "split",
-            arguments: ["down"] + layout.layoutArguments() + target.selectorArguments()
+            arguments: try ["down"] + layout.layoutArguments() + target.selectorArguments() + startup.commandArguments()
         )
     }
 }
@@ -640,9 +664,18 @@ struct PaneCommandGroup: ParsableCommand {
             PaneListCommand.self,
             PaneFocusCommand.self,
             PaneCloseCommand.self,
+            PaneForkCommand.self,
             PaneRenameCommand.self,
             PaneZoomCommand.self,
             PaneResizeCommand.self,
+            PaneSendCommand.self,
+            PaneSendKeyCommand.self,
+            PaneReadCommand.self,
+            PaneFloatCommand.self,
+            PaneDockCommand.self,
+            PanePipCommand.self,
+            PaneMinimizeCommand.self,
+            PaneRestoreCommand.self,
         ]
     )
 }
@@ -834,6 +867,45 @@ struct WorklaneRenameCommand: ParsableCommand {
             arguments.append(contentsOf: ["--id", id])
         }
         _ = try PaneIPC.send(subcommand: "worklane-rename", arguments: arguments)
+    }
+}
+
+struct PaneForkCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "fork",
+        abstract: "Fork a pane's agent conversation into a new pane.",
+        discussion: """
+        Runs the agent's own fork command next to the source pane and leaves the original running. \
+        Opens to the right by default, or where agents.fork_destination points. Prints the new pane ID.
+        """
+    )
+
+    @Argument(help: "Pane index or ID. Defaults to the current pane.")
+    var target: String?
+
+    @Flag(name: .long, help: "Open the fork below the source pane.")
+    var down = false
+
+    @Flag(name: .long, help: "Open the fork in a new worklane.")
+    var worklane = false
+
+    @OptionGroup var selection: PaneTargetOptions
+
+    mutating func run() throws {
+        try selection.validatedForPositionalPaneSelector(target)
+        let forkArguments: AgentForkIPCArguments
+        do {
+            forkArguments = try AgentForkIPCArguments(target: target, down: down, worklane: worklane)
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
+        let response = try PaneIPC.send(
+            subcommand: "pane-fork",
+            arguments: forkArguments.ipcArguments + selection.selectorArguments()
+        )
+        if let stdout = response?.result?.stdout {
+            print(stdout, terminator: "")
+        }
     }
 }
 
@@ -1472,6 +1544,7 @@ struct IPCCommand: ParsableCommand {
         "ZENTTY_INSTANCE_ID",
         "ZENTTY_AMP_PID",
         "ZENTTY_CLAUDE_PID",
+        "CLAUDE_CODE_BRIDGE_SESSION_ID",
         "ZENTTY_CODEX_PID",
         "ZENTTY_COPILOT_PID",
         "ZENTTY_GEMINI_PID",
@@ -1482,6 +1555,10 @@ struct IPCCommand: ParsableCommand {
         "ZENTTY_HERMES_PID",
         "ZENTTY_VIBE_PID",
         "ZENTTY_DEVIN_PID",
+        "ZENTTY_MUSE_PID",
+        // Muse Code hooks run for the root session and for every child thread
+        // (subagents, internal reminder agents); the root id tells them apart.
+        "MUSE_SESSION_ID",
         "ZENTTY_SMALL_HARNESS_PID",
     ]
 
@@ -1497,7 +1574,10 @@ struct IPCCommand: ParsableCommand {
         guard Self.supportedSubcommands.contains(localSubcommand) else {
             throw ValidationError("Unsupported ipc subcommand: \(localSubcommand)")
         }
-        let environment = ProcessInfo.processInfo.environment
+        let environment = AgentHookProcessLineage.droppingInheritedPID(
+            key: "ZENTTY_CLAUDE_PID",
+            from: ProcessInfo.processInfo.environment
+        )
         // Devin writes in-session settings changes into the disposable
         // --config overlay; sync them back to the real config on every hook
         // event, before the socket guards — persistence must work even when
@@ -1632,17 +1712,34 @@ struct LaunchCommand: ParsableCommand {
         shouldDisplay: false
     )
 
-    @Argument(help: .init("Supported values: \(AgentBootstrapTool.builtinCases.map(\.id).joined(separator: ", ")), or the id of an agent manifest"))
-    var tool: String
+    @Flag(name: .customLong("teams"), help: "Run the agent in team mode: its tmux teammates open as Zentty panes.")
+    var teams = false
+
+    @Flag(name: .customLong("tmux-shim"), help: "Run any command (default: your login shell) with Zentty's tmux shim on PATH.")
+    var tmuxShim = false
+
+    @Argument(help: .init("Supported values: \(AgentBootstrapTool.builtinCases.map(\.id).joined(separator: ", ")), or the id of an agent manifest. With --tmux-shim, any command."))
+    var tool: String?
 
     @Argument(parsing: .captureForPassthrough, help: "Arguments forwarded to the real tool.")
     var arguments: [String] = []
 
     mutating func run() throws {
-        guard let tool = AgentBootstrapTool(id: tool) else {
-            throw ValidationError("Unsupported launch tool: \(tool)")
+        let environment = ProcessInfo.processInfo.environment
+        if let plan = TmuxShimEnvironment.launchPlan(
+            command: (tool.map { [$0] } ?? []) + arguments,
+            teams: teams,
+            tmuxShim: tmuxShim
+        ) {
+            try TmuxShimLauncher(environment: environment).run(plan)
         }
-        try AgentToolLauncher(tool: tool, arguments: arguments, environment: ProcessInfo.processInfo.environment).run()
+        guard let toolID = tool else {
+            throw ValidationError("Missing tool to launch.")
+        }
+        guard let tool = AgentBootstrapTool(id: toolID) else {
+            throw ValidationError("Unsupported launch tool: \(toolID)")
+        }
+        try AgentToolLauncher(tool: tool, arguments: arguments, environment: environment).run()
     }
 }
 

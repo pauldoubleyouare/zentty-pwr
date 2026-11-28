@@ -28,8 +28,15 @@ final class AppActionRouterTests: XCTestCase {
             (.copyRaw, "routeCopyRaw"),
             (.copyMarkdown, "routeCopyMarkdown"),
             (.jumpToLatestNotification, "routeJumpToLatestNotification"),
+            (.toggleFocusedPaneUnread, "routeToggleFocusedPaneUnread"),
             (.pane(.resetLayout), "routePaneCommand"),
             (.moveFocusedPaneToNewWindow, "routeMoveFocusedPaneToNewWindow"),
+            (.toggleFloat, "routeToggleFloat"),
+            (.minimizeFloat, "routeMinimizeFloat"),
+            (.pipFloat, "routePipFloat"),
+            (.toggleFloatingPanes, "routeToggleFloatingPanes"),
+            (.newFloat, "routeNewFloat"),
+            (.cycleFloatFocus, "routeCycleFloatFocus"),
             (.navigateBack, "routeNavigateBack"),
             (.navigateForward, "routeNavigateForward"),
             (.showCommandPalette, "routeShowCommandPalette"),
@@ -44,6 +51,7 @@ final class AppActionRouterTests: XCTestCase {
             (.closeWindow, "routeCloseWindow"),
             (.reloadConfig, "routeReloadConfig"),
             (.openBookmarksPopover, "routeOpenBookmarksPopover"),
+            (.showAgentHistory, "routeShowAgentHistory"),
         ]
 
         for (action, expected) in cases {
@@ -109,11 +117,18 @@ private final class MockEnvironment: AppActionRouterEnvironment {
     func routeCopyRaw() { calls.append("routeCopyRaw") }
     func routeCopyMarkdown() { calls.append("routeCopyMarkdown") }
     func routeJumpToLatestNotification() { calls.append("routeJumpToLatestNotification") }
+    func routeToggleFocusedPaneUnread() { calls.append("routeToggleFocusedPaneUnread") }
     func routePaneCommand(_ command: PaneCommand) {
         calls.append("routePaneCommand")
         lastPaneCommand = command
     }
     func routeMoveFocusedPaneToNewWindow() { calls.append("routeMoveFocusedPaneToNewWindow") }
+    func routeToggleFloat() { calls.append("routeToggleFloat") }
+    func routeMinimizeFloat() { calls.append("routeMinimizeFloat") }
+    func routePipFloat() { calls.append("routePipFloat") }
+    func routeToggleFloatingPanes() { calls.append("routeToggleFloatingPanes") }
+    func routeNewFloat() { calls.append("routeNewFloat") }
+    func routeCycleFloatFocus() { calls.append("routeCycleFloatFocus") }
     func routeNavigateBack() { calls.append("routeNavigateBack") }
     func routeNavigateForward() { calls.append("routeNavigateForward") }
     func routeShowCommandPalette() { calls.append("routeShowCommandPalette") }
@@ -131,4 +146,5 @@ private final class MockEnvironment: AppActionRouterEnvironment {
     func routeCloseWindow() { calls.append("routeCloseWindow") }
     func routeReloadConfig() { calls.append("routeReloadConfig") }
     func routeOpenBookmarksPopover() { calls.append("routeOpenBookmarksPopover") }
+    func routeShowAgentHistory() { calls.append("routeShowAgentHistory") }
 }

@@ -667,6 +667,14 @@ final class SidebarWorklaneRowLayoutTests: AppKitTestCase {
         XCTAssertGreaterThan(wideLayout.width, 0)
     }
 
+    func test_sidebar_overlay_setting_defaults_on_and_round_trips() {
+        XCTAssertTrue(AppConfig.default.sidebar.showOverlays)
+        var config = AppConfig.default
+        config.sidebar.showOverlays = false
+        XCTAssertEqual(AppConfigTOML.decode(AppConfigTOML.encode(config))?.sidebar.showOverlays, false)
+        XCTAssertEqual(AppConfigTOML.decode("[sidebar]\nwidth = 240")?.sidebar.showOverlays, true)
+    }
+
     private func makeSummary(
         topLabel: String? = nil,
         primaryText: String = "shell",

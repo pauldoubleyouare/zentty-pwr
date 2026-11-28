@@ -111,6 +111,16 @@ final class AgentStatusSupportTests: XCTestCase {
         XCTAssertEqual(AgentTool.resolveKnown(named: "Devin"), .devin)
     }
 
+    func test_agent_tool_recognizes_muse_for_explicit_and_known_tool_resolution() {
+        XCTAssertEqual(AgentTool.resolve(named: "muse"), .muse)
+        XCTAssertEqual(AgentTool.resolve(named: "Muse Code"), .muse)
+        // The launcher script execs its versioned binary, so that is the
+        // process name the terminal reports.
+        XCTAssertEqual(AgentTool.resolveKnown(named: "muse-bin-1.4.6-R6000.1"), .muse)
+        XCTAssertEqual(AgentTool.resolveKnown(named: "Muse Code"), .muse)
+        XCTAssertNotEqual(AgentTool.resolveKnown(named: "museum"), .muse)
+    }
+
     func test_agent_tool_recognizes_small_harness_for_explicit_and_known_tool_resolution() {
         XCTAssertEqual(AgentTool.resolve(named: "small-harness"), .smallHarness)
         XCTAssertEqual(AgentTool.resolve(named: "Small Harness"), .smallHarness)
@@ -371,6 +381,41 @@ final class AgentStatusSupportTests: XCTestCase {
         XCTAssertTrue(source.contains("ZENTTY_DEVIN_PID"))
     }
 
+    func test_muse_passthrough_policy_matches_muse_cli_help_snapshot() throws {
+        // Snapshot of `muse --help` verified 2026-10-12 against Muse Code
+        // 1.4.6. Only the TUI, `resume` and `exec` run sessions; every other
+        // subcommand and the early-exit flags bypass the bootstrap.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOfFile: repoRoot.appendingPathComponent("ZenttyCLI/AgentToolLauncher.swift").path,
+            encoding: .utf8
+        )
+        let start = try XCTUnwrap(source.range(of: "static let musePassthroughSubcommands"))
+        let end = try XCTUnwrap(source.range(of: "static let museEarlyExitFlags", range: start.upperBound..<source.endIndex))
+        let passthroughList = String(source[start.upperBound..<end.lowerBound])
+
+        for subcommand in [
+            "config", "export", "trace", "model-profile", "skills", "voice",
+            "plugins", "sandbox", "schema", "serve", "session-message", "mcp",
+            "auth", "login", "logout", "init",
+        ] {
+            XCTAssertTrue(
+                passthroughList.contains("\"\(subcommand)\""),
+                "musePassthroughSubcommands should contain \(subcommand)"
+            )
+        }
+        for sessionCommand in ["resume", "exec"] {
+            XCTAssertFalse(
+                passthroughList.contains("\"\(sessionCommand)\""),
+                "\(sessionCommand) runs a session and must bootstrap"
+            )
+        }
+        XCTAssertTrue(source.contains("ZENTTY_MUSE_HOOKS_DISABLED"))
+        XCTAssertTrue(source.contains("ZENTTY_MUSE_PID"))
+    }
+
     func test_agent_tool_launcher_forwards_opencode_tui_and_xdg_environment() throws {
         // AgentToolLauncher lives in the ZenttyCLI target which tests don't
         // import, so read the source file directly to protect the bootstrap
@@ -486,7 +531,7 @@ final class AgentStatusSupportTests: XCTestCase {
         let bundle = try XCTUnwrap(Bundle(url: bundleRoot))
         XCTAssertEqual(
             AgentStatusHelper.wrapperDirectoryPaths(in: bundle),
-            ["amp", "claude", "codex", "copilot", "cursor", "droid", "gemini", "grok", "kimi", "opencode", "pi", "omp", "agy", "vibe", "devin", "small-harness"].map {
+            ["amp", "claude", "codex", "copilot", "cursor", "droid", "gemini", "grok", "kimi", "opencode", "pi", "omp", "agy", "vibe", "devin", "muse", "small-harness"].map {
                 binURL.appendingPathComponent($0, isDirectory: true).path
             }
         )
@@ -1645,6 +1690,55 @@ final class AgentStatusSupportTests: XCTestCase {
         XCTAssertEqual(lastAbsolutePath(in: result.stdout), shimURL.path)
     }
 
+    func test_shell_integrations_prefer_tmux_shim_in_tmux_shim_launches() throws {
+        // `zentty launch --tmux-shim` marks its process tree with
+        // ZENTTY_TMUX_SHIM=1 instead of the Claude-specific team switch.
+        for shell in [ShellIntegrationTestShell.zsh, .bash, .fish, .nu] where shell.isAvailable {
+            let shimDir = try makeTemporaryDirectory(named: "shell-generic-tmux-shim")
+            let shimURL = shimDir.appendingPathComponent("tmux", isDirectory: false)
+            try "#!/bin/sh\nexit 0\n".write(to: shimURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shimURL.path)
+
+            let realBinDir = try makeTemporaryDirectory(named: "shell-generic-real-tmux")
+            let realURL = realBinDir.appendingPathComponent("tmux", isDirectory: false)
+            try "#!/bin/sh\nexit 0\n".write(to: realURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realURL.path)
+
+            let command: String
+            switch shell {
+            case .fish:
+                command = """
+                set -gx PATH \(shellQuoted(realBinDir.path)) /usr/bin /bin
+                _zentty_ensure_wrapper_path
+                command -v tmux
+                """
+            case .nu:
+                command = """
+                $env.PATH = ["\(realBinDir.path)" "/usr/bin" "/bin"]
+                _zentty_ensure_wrapper_path
+                which tmux | get 0.path
+                """
+            default:
+                command = """
+                PATH="\(realBinDir.path):/usr/bin:/bin"
+                export PATH
+                _zentty_ensure_wrapper_path
+                command -v tmux
+                """
+            }
+            var environment = [
+                "ZENTTY_TMUX_SHIM": "1",
+                "ZENTTY_TMUX_SHIM_DIR": shimDir.path,
+            ]
+            if shell == .nu {
+                environment["TTY"] = "/dev/null"
+            }
+            let result = try runShellIntegrationCommand(shell: shell, command: command, extraEnvironment: environment)
+
+            XCTAssertEqual(lastAbsolutePath(in: result.stdout), shimURL.path, "\(shell)")
+        }
+    }
+
     func test_zsh_shell_integration_leaves_real_tmux_first_without_agent_teams() throws {
         let shimDir = try makeTemporaryDirectory(named: "shell-zsh-inactive-tmux-shim")
         let shimURL = shimDir.appendingPathComponent("tmux", isDirectory: false)
@@ -2312,6 +2406,94 @@ final class AgentStatusSupportTests: XCTestCase {
         XCTAssertEqual(posted[1].agentWorkingDirectory, "/tmp/project")
     }
 
+    func test_claude_passthrough_policy_matches_claude_cli_help_snapshot() {
+        // Snapshot of `claude --help` verified 2026-10-07 against Claude Code
+        // 2.1.292 (dedene/zentty#141).
+        for subcommand in [
+            "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs",
+            "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token",
+            "stop", "kill", "update", "upgrade", "remote-control", "rc",
+        ] {
+            XCTAssertEqual(ClaudeLaunchPolicy.passthroughSubcommand(in: [subcommand]), subcommand)
+        }
+        for flag in ["--help", "-h", "--version", "-v"] {
+            XCTAssertEqual(ClaudeLaunchPolicy.passthroughReason(in: ["--model", "opus", flag]), "claude early-exit flag: \(flag)")
+        }
+        // `agents` must keep the hooks plan: it forwards `--settings` to the
+        // background sessions it dispatches (dedene/zentty#121).
+        for arguments in [
+            ["agents"], ["ultrareview"], ["attach", "6e811ae4"], ["hello"],
+            ["explain", "plugin", "install"], ["--resume", "abc"],
+            ["-p", "--", "--help"], ["--verbose"],
+        ] {
+            XCTAssertNil(ClaudeLaunchPolicy.passthroughReason(in: arguments), "\(arguments)")
+        }
+    }
+
+    func test_agent_launch_bootstrap_passes_claude_management_commands_through_without_settings() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-claude-rc-runtime")
+
+        for arguments in [
+            ["rc"], ["remote-control", "--name", "demo"],
+            ["plugin", "test", "/tmp/plugin"], ["doctor"], ["logs", "6e811ae4"],
+            ["stop", "6e811ae4"], ["--version"], ["attach", "6e811ae4", "--help"],
+        ] {
+            let request = AgentIPCRequest(
+                kind: .bootstrap,
+                arguments: arguments,
+                standardInput: nil,
+                environment: [
+                    "ZENTTY_REAL_BINARY": "/usr/local/bin/claude",
+                    "ZENTTY_CLI_BIN": "/tmp/zentty",
+                ],
+                expectsResponse: true,
+                tool: .claude
+            )
+
+            let plan = try AgentLaunchBootstrap.makePlan(
+                request: request,
+                target: AgentIPCTarget(
+                    windowID: WindowID("window-main"),
+                    worklaneID: WorklaneID("worklane-main"),
+                    paneID: PaneID("pane-main")
+                ),
+                runtimeDirectoryURL: runtimeDirectory
+            )
+
+            XCTAssertEqual(plan.arguments, arguments)
+            XCTAssertEqual(plan.unsetEnvironment, ["CLAUDECODE"])
+            XCTAssertTrue(plan.preLaunchActions.isEmpty, "\(arguments)")
+        }
+    }
+
+    func test_agent_launch_bootstrap_keeps_claude_settings_for_agents_view() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-claude-agents-runtime")
+        let request = AgentIPCRequest(
+            kind: .bootstrap,
+            arguments: ["agents"],
+            standardInput: nil,
+            environment: [
+                "ZENTTY_REAL_BINARY": "/usr/local/bin/claude",
+                "ZENTTY_CLI_BIN": "/tmp/zentty",
+            ],
+            expectsResponse: true,
+            tool: .claude
+        )
+
+        let plan = try AgentLaunchBootstrap.makePlan(
+            request: request,
+            target: AgentIPCTarget(
+                windowID: WindowID("window-main"),
+                worklaneID: WorklaneID("worklane-main"),
+                paneID: PaneID("pane-main")
+            ),
+            runtimeDirectoryURL: runtimeDirectory
+        )
+
+        XCTAssertTrue(plan.arguments.contains("--settings"))
+        XCTAssertEqual(plan.arguments.last, "agents")
+    }
+
     func test_agent_launch_bootstrap_builds_claude_plan_with_session_id_and_settings() throws {
         let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-claude-runtime")
         let request = AgentIPCRequest(
@@ -2375,6 +2557,92 @@ final class AgentStatusSupportTests: XCTestCase {
             let entries = try XCTUnwrap(hooks[event] as? [[String: Any]], "missing \(event) hook")
             XCTAssertEqual(entries.compactMap { $0["matcher"] as? String }, [""], "\(event) must match every tool")
         }
+    }
+
+    func test_agent_launch_bootstrap_forces_claude_agent_teams_in_settings_for_teams_panes() throws {
+        let settings = try claudeBootstrapSettings(
+            named: "agent-launch-claude-teams-runtime",
+            extraEnvironment: [
+                "ZENTTY_TMUX_SHIM": "1",
+                "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
+            ]
+        )
+
+        // User settings `env` outranks the process environment; the
+        // `--settings` overlay outranks user settings.
+        XCTAssertEqual(
+            settings["env"] as? [String: String],
+            ["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"]
+        )
+        let hooks = try XCTUnwrap(settings["hooks"] as? [String: Any])
+        XCTAssertNotNil(hooks["SessionStart"])
+        XCTAssertNotNil(hooks["SubagentStop"])
+    }
+
+    func test_agent_launch_bootstrap_leaves_claude_settings_env_out_without_teams_pane() throws {
+        let environments: [[String: String]] = [
+            [:],
+            // `zentty launch --tmux-shim` without `--teams`.
+            ["ZENTTY_TMUX_SHIM": "1"],
+            // Switched on by the user outside an agent-teams pane.
+            ["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"],
+            ["ZENTTY_TMUX_SHIM": "1", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "0"],
+        ]
+        for (index, extraEnvironment) in environments.enumerated() {
+            let settings = try claudeBootstrapSettings(
+                named: "agent-launch-claude-no-teams-runtime-\(index)",
+                extraEnvironment: extraEnvironment
+            )
+            XCTAssertNil(settings["env"], "\(extraEnvironment)")
+            XCTAssertNotNil(settings["hooks"], "\(extraEnvironment)")
+        }
+    }
+
+    func test_agent_tool_launcher_forwards_agent_teams_markers_to_bootstrap() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOfFile: repoRoot.appendingPathComponent("ZenttyCLI/AgentToolLauncher.swift").path,
+            encoding: .utf8
+        )
+
+        for key in ["ZENTTY_TMUX_SHIM", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] {
+            XCTAssertTrue(
+                source.contains("\"\(key)\""),
+                "AgentToolLauncher should forward \(key) so the Claude plan sees agent-teams panes"
+            )
+        }
+    }
+
+    private func claudeBootstrapSettings(
+        named name: String,
+        extraEnvironment: [String: String]
+    ) throws -> [String: Any] {
+        let runtimeDirectory = try makeTemporaryDirectory(named: name)
+        let request = AgentIPCRequest(
+            kind: .bootstrap,
+            arguments: ["hello"],
+            standardInput: nil,
+            environment: [
+                "ZENTTY_REAL_BINARY": "/usr/local/bin/claude",
+                "ZENTTY_CLI_BIN": "/tmp/zentty",
+            ].merging(extraEnvironment) { _, extra in extra },
+            expectsResponse: true,
+            tool: .claude
+        )
+        let plan = try AgentLaunchBootstrap.makePlan(
+            request: request,
+            target: AgentIPCTarget(
+                windowID: WindowID("window-main"),
+                worklaneID: WorklaneID("worklane-main"),
+                paneID: PaneID("pane-main")
+            ),
+            runtimeDirectoryURL: runtimeDirectory
+        )
+        let settingsIndex = try XCTUnwrap(plan.arguments.firstIndex(of: "--settings"))
+        let settingsData = try XCTUnwrap(plan.arguments[settingsIndex + 1].data(using: .utf8))
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: settingsData) as? [String: Any])
     }
 
     func test_agent_launch_bootstrap_preserves_explicit_claude_color_environment() throws {
@@ -2732,82 +3000,136 @@ final class AgentStatusSupportTests: XCTestCase {
     func test_agent_launch_bootstrap_builds_copilot_overlay_and_strips_config_dir_override() throws {
         let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-copilot-runtime")
         let copilotHome = try makeTemporaryDirectory(named: "agent-launch-copilot-home")
-        try """
-        {
-          // comment
-          "version": 1,
-          "hooks": {
-            "sessionStart": [
-              {"type":"command","bash":"echo existing","timeoutSec":10},
-            ],
-          },
-        }
-        """.write(
-            to: copilotHome.appendingPathComponent("config.json", isDirectory: false),
-            atomically: true,
-            encoding: .utf8
-        )
+        let sourceConfigURL = copilotHome.appendingPathComponent("config.json", isDirectory: false)
+        try #"{"trustedFolders":["/tmp/project"]}"#.write(to: sourceConfigURL, atomically: true, encoding: .utf8)
 
-        let request = AgentIPCRequest(
-            kind: .bootstrap,
-            arguments: ["--config-dir", copilotHome.path, "chat", "hello"],
-            standardInput: nil,
-            environment: [
-                "HOME": NSHomeDirectory(),
-                "ZENTTY_REAL_BINARY": "/usr/local/bin/copilot",
-                "ZENTTY_CLI_BIN": "/tmp/zentty",
-            ],
-            expectsResponse: true,
-            tool: .copilot
-        )
-
-        let plan = try AgentLaunchBootstrap.makePlan(
-            request: request,
-            target: AgentIPCTarget(
-                windowID: WindowID("window-main"),
-                worklaneID: WorklaneID("worklane-main"),
-                paneID: PaneID("pane-main")
-            ),
-            runtimeDirectoryURL: runtimeDirectory
-        )
+        let plan = try makeCopilotBootstrapPlan(copilotHome: copilotHome, runtimeDirectory: runtimeDirectory)
 
         XCTAssertEqual(plan.executablePath, "/usr/local/bin/copilot")
         XCTAssertEqual(plan.setEnvironment["ZENTTY_AGENT_TOOL"], "copilot")
         XCTAssertFalse(plan.arguments.contains("--config-dir"))
         XCTAssertEqual(plan.arguments, ["chat", "hello"])
-        let overlayHome = try XCTUnwrap(plan.setEnvironment["COPILOT_HOME"])
-        let overlayConfigURL = URL(fileURLWithPath: overlayHome, isDirectory: true)
-            .appendingPathComponent("config.json", isDirectory: false)
-        let overlayConfig = try String(contentsOf: overlayConfigURL, encoding: .utf8)
-        XCTAssertTrue(overlayConfig.contains("session-start"))
-        XCTAssertTrue(overlayConfig.contains("pre-tool-use"))
-        XCTAssertTrue(overlayConfig.contains("echo existing"))
+        let overlayHome = URL(fileURLWithPath: try XCTUnwrap(plan.setEnvironment["COPILOT_HOME"]), isDirectory: true)
+
+        // Copilot no longer reads hooks from config.json, so it passes through
+        // untouched and state written to it reaches the real home.
+        let overlayConfigPath = overlayHome.appendingPathComponent("config.json", isDirectory: false).path
+        XCTAssertEqual(
+            try resolvedSymlinkDestination(atPath: overlayConfigPath),
+            sourceConfigURL.resolvingSymlinksInPath().path
+        )
+
+        let hooksFileURL = overlayHome
+            .appendingPathComponent("hooks", isDirectory: true)
+            .appendingPathComponent("zentty.json", isDirectory: false)
+        let hooksFile = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: hooksFileURL)) as? [String: Any]
+        )
+        XCTAssertEqual(hooksFile["version"] as? Int, 1)
+        let hooks = try XCTUnwrap(hooksFile["hooks"] as? [String: Any])
+        let expectedArguments = [
+            "sessionStart": "session-start",
+            "sessionEnd": "session-end",
+            "userPromptSubmitted": "user-prompt-submitted",
+            "preToolUse": "pre-tool-use",
+            "postToolUse": "post-tool-use",
+            "postToolUseFailure": "post-tool-use-failure",
+            "notification": "notification",
+            "agentStop": "agent-stop",
+            "errorOccurred": "error-occurred",
+        ]
+        XCTAssertEqual(Set(hooks.keys), Set(expectedArguments.keys))
+        for (event, argument) in expectedArguments {
+            let entry = try XCTUnwrap((hooks[event] as? [[String: Any]])?.first, "Expected Copilot hook for \(event)")
+            XCTAssertEqual(entry["type"] as? String, "command")
+            XCTAssertEqual(
+                entry["bash"] as? String,
+                "\"/tmp/zentty\" ipc agent-event --adapter=copilot \(argument) || true"
+            )
+        }
     }
 
-    func test_agent_launch_bootstrap_adds_copilot_hooks_when_user_config_has_no_hooks() throws {
-        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-copilot-runtime-no-hooks")
-        let copilotHome = try makeTemporaryDirectory(named: "agent-launch-copilot-home-no-hooks")
-        try #"{"theme":"dark"}"#.write(
-            to: copilotHome.appendingPathComponent("config.json", isDirectory: false),
-            atomically: true,
+    func test_agent_launch_bootstrap_keeps_user_copilot_hooks_without_writing_into_them() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-copilot-runtime-user-hooks")
+        let copilotHome = try makeTemporaryDirectory(named: "agent-launch-copilot-home-user-hooks")
+        let sourceHooksURL = copilotHome.appendingPathComponent("hooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceHooksURL, withIntermediateDirectories: true)
+        let userHookURL = sourceHooksURL.appendingPathComponent("notify.json", isDirectory: false)
+        try #"{"version":1,"hooks":{"agentStop":[{"type":"command","bash":"say done"}]}}"#
+            .write(to: userHookURL, atomically: true, encoding: .utf8)
+
+        let plan = try makeCopilotBootstrapPlan(copilotHome: copilotHome, runtimeDirectory: runtimeDirectory)
+
+        let overlayHooksURL = URL(fileURLWithPath: try XCTUnwrap(plan.setEnvironment["COPILOT_HOME"]), isDirectory: true)
+            .appendingPathComponent("hooks", isDirectory: true)
+        let attributes = try FileManager.default.attributesOfItem(atPath: overlayHooksURL.path)
+        XCTAssertEqual(attributes[.type] as? FileAttributeType, .typeDirectory, "hooks/ must be a real directory, not a symlink to the user's")
+        XCTAssertEqual(
+            try resolvedSymlinkDestination(
+                atPath: overlayHooksURL.appendingPathComponent("notify.json", isDirectory: false).path
+            ),
+            userHookURL.resolvingSymlinksInPath().path
+        )
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: overlayHooksURL.appendingPathComponent("zentty.json", isDirectory: false).path
+        ))
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: sourceHooksURL.path),
+            ["notify.json"]
+        )
+    }
+
+    func test_agent_launch_bootstrap_keeps_user_copilot_hooks_file_named_like_zenttys() throws {
+        let runtimeDirectory = try makeTemporaryDirectory(named: "agent-launch-copilot-runtime-collision")
+        let copilotHome = try makeTemporaryDirectory(named: "agent-launch-copilot-home-collision")
+        let sourceHooksURL = copilotHome.appendingPathComponent("hooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceHooksURL, withIntermediateDirectories: true)
+        let userZenttyHooksURL = sourceHooksURL.appendingPathComponent("zentty.json", isDirectory: false)
+        try #"{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"./guard.sh"}]}}"#
+            .write(to: userZenttyHooksURL, atomically: true, encoding: .utf8)
+
+        let plan = try makeCopilotBootstrapPlan(copilotHome: copilotHome, runtimeDirectory: runtimeDirectory)
+
+        let overlayHooksURL = URL(fileURLWithPath: try XCTUnwrap(plan.setEnvironment["COPILOT_HOME"]), isDirectory: true)
+            .appendingPathComponent("hooks", isDirectory: true)
+        XCTAssertEqual(
+            try resolvedSymlinkDestination(
+                atPath: overlayHooksURL.appendingPathComponent("user-zentty.json", isDirectory: false).path
+            ),
+            userZenttyHooksURL.resolvingSymlinksInPath().path
+        )
+        let managed = try String(
+            contentsOf: overlayHooksURL.appendingPathComponent("zentty.json", isDirectory: false),
             encoding: .utf8
         )
-
-        let request = AgentIPCRequest(
-            kind: .bootstrap,
-            arguments: ["--config-dir", copilotHome.path, "chat", "hello"],
-            standardInput: nil,
-            environment: [
-                "HOME": NSHomeDirectory(),
-                "ZENTTY_REAL_BINARY": "/usr/local/bin/copilot",
-                "ZENTTY_CLI_BIN": "/tmp/zentty",
-            ],
-            expectsResponse: true,
-            tool: .copilot
+        XCTAssertTrue(managed.contains("agent-stop"))
+        XCTAssertEqual(
+            try String(contentsOf: userZenttyHooksURL, encoding: .utf8),
+            #"{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"./guard.sh"}]}}"#
         )
+    }
 
-        let plan = try AgentLaunchBootstrap.makePlan(
-            request: request,
+    /// Temp dirs live under `/var`, which the FileManager may report as
+    /// `/private/var`; compare fully resolved paths.
+    private func resolvedSymlinkDestination(atPath path: String) throws -> String {
+        let destination = try FileManager.default.destinationOfSymbolicLink(atPath: path)
+        return URL(fileURLWithPath: destination).resolvingSymlinksInPath().path
+    }
+
+    private func makeCopilotBootstrapPlan(copilotHome: URL, runtimeDirectory: URL) throws -> AgentLaunchPlan {
+        try AgentLaunchBootstrap.makePlan(
+            request: AgentIPCRequest(
+                kind: .bootstrap,
+                arguments: ["--config-dir", copilotHome.path, "chat", "hello"],
+                standardInput: nil,
+                environment: [
+                    "HOME": NSHomeDirectory(),
+                    "ZENTTY_REAL_BINARY": "/usr/local/bin/copilot",
+                    "ZENTTY_CLI_BIN": "/tmp/zentty",
+                ],
+                expectsResponse: true,
+                tool: .copilot
+            ),
             target: AgentIPCTarget(
                 windowID: WindowID("window-main"),
                 worklaneID: WorklaneID("worklane-main"),
@@ -2815,18 +3137,6 @@ final class AgentStatusSupportTests: XCTestCase {
             ),
             runtimeDirectoryURL: runtimeDirectory
         )
-
-        let overlayHome = try XCTUnwrap(plan.setEnvironment["COPILOT_HOME"])
-        let overlayConfigURL = URL(fileURLWithPath: overlayHome, isDirectory: true)
-            .appendingPathComponent("config.json", isDirectory: false)
-        let overlayData = try Data(contentsOf: overlayConfigURL)
-        let overlayConfig = try XCTUnwrap(JSONSerialization.jsonObject(with: overlayData) as? [String: Any])
-        let hooks = try XCTUnwrap(overlayConfig["hooks"] as? [String: Any])
-
-        XCTAssertEqual(overlayConfig["theme"] as? String, "dark")
-        for event in ["sessionStart", "sessionEnd", "userPromptSubmitted", "preToolUse", "postToolUse", "errorOccurred"] {
-            XCTAssertNotNil(hooks[event], "Expected Copilot hook for \(event)")
-        }
     }
 
     func test_agent_launch_bootstrap_builds_devin_overlay_from_default_user_config() throws {
@@ -5997,6 +6307,15 @@ final class AgentStatusSupportTests: XCTestCase {
         let xdgStateHome: String = try XCTUnwrap(plan.setEnvironment["XDG_STATE_HOME"])
         let opencodeConfigDirectory: String = try XCTUnwrap(plan.setEnvironment["OPENCODE_CONFIG_DIR"])
         let opencodeTUIConfig: String = try XCTUnwrap(plan.setEnvironment["OPENCODE_TUI_CONFIG"])
+        // #142: the plugin restores the user's XDG dirs for spawned shells; an
+        // unset original must come back as null (unset), not an empty string.
+        let restoreJSON: String = try XCTUnwrap(plan.setEnvironment["ZENTTY_AGENT_RESTORE_ENV"])
+        let restore = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(restoreJSON.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(Set(restore.keys), ["XDG_CONFIG_HOME", "XDG_STATE_HOME"])
+        XCTAssertTrue(restore["XDG_CONFIG_HOME"] is NSNull)
+        XCTAssertEqual(restore["XDG_STATE_HOME"] as? String, sourceStateHomeDirectory.path)
         XCTAssertEqual(overlayConfigDirectory.path, URL(fileURLWithPath: xdgConfigHome, isDirectory: true).appendingPathComponent("opencode", isDirectory: true).path)
         XCTAssertEqual(opencodeConfigDirectory, overlayConfigDirectory.path)
         XCTAssertEqual(
@@ -6094,6 +6413,10 @@ final class AgentStatusSupportTests: XCTestCase {
             isDirectory: true
         )
         XCTAssertEqual(plan.setEnvironment["ZENTTY_OPENCODE_BASE_CONFIG_DIR"], sourceConfigDirectory.path)
+        XCTAssertEqual(
+            plan.setEnvironment["ZENTTY_AGENT_RESTORE_ENV"],
+            #"{"XDG_CONFIG_HOME":"\#(xdgConfigHome.path)","XDG_STATE_HOME":null}"#
+        )
         XCTAssertTrue(
             FileManager.default.fileExists(
                 atPath: overlayConfigDirectory
@@ -6833,25 +7156,27 @@ final class AgentStatusSupportTests: XCTestCase {
             ).first
         )
 
-        XCTAssertEqual(
-            payload,
-            AgentStatusPayload(
-                worklaneID: WorklaneID("worklane-main"),
-                paneID: PaneID("worklane-main-shell"),
-                signalKind: .lifecycle,
-                state: .needsInput,
-                origin: .explicitHook,
-                toolName: "Claude Code",
-                text: "Claude is waiting for your input",
-                lifecycleEvent: .update,
-                interactionKind: .genericInput,
-                confidence: .strong,
-                sessionID: "session-1",
-                artifactKind: nil,
-                artifactLabel: nil,
-                artifactURL: nil
-            )
+        var expected = AgentStatusPayload(
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            signalKind: .lifecycle,
+            state: .needsInput,
+            origin: .explicitHook,
+            toolName: "Claude Code",
+            text: "Claude is waiting for your input",
+            lifecycleEvent: .update,
+            interactionKind: .genericInput,
+            confidence: .strong,
+            sessionID: "session-1",
+            artifactKind: nil,
+            artifactLabel: nil,
+            artifactURL: nil
         )
+        // Root Claude hooks attach pane metadata; no bridge session means
+        // Remote Control is reported as disconnected rather than unknown.
+        expected.isClaudeRemoteControlActive = false
+        expected.carriesRootMetadata = true
+        XCTAssertEqual(payload, expected)
     }
 
     func test_claude_parse_input_preserves_transcript_path() throws {
@@ -7274,26 +7599,26 @@ final class AgentStatusSupportTests: XCTestCase {
             sessionStore: store
         )
 
-        XCTAssertEqual(
-            payloads,
-            [
-                AgentStatusPayload(
-                    worklaneID: WorklaneID("worklane-main"),
-                    paneID: PaneID("worklane-main-shell"),
-                    signalKind: .pid,
-                    state: nil,
-                    pid: 4242,
-                    pidEvent: .attach,
-                    origin: .explicitHook,
-                    toolName: "Claude Code",
-                    text: nil,
-                    sessionID: "session-1",
-                    artifactKind: nil,
-                    artifactLabel: nil,
-                    artifactURL: nil
-                ),
-            ]
+        var expectedAttach = AgentStatusPayload(
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            signalKind: .pid,
+            state: nil,
+            pid: 4242,
+            pidEvent: .attach,
+            origin: .explicitHook,
+            toolName: "Claude Code",
+            text: nil,
+            sessionID: "session-1",
+            artifactKind: nil,
+            artifactLabel: nil,
+            artifactURL: nil,
+            agentTranscriptPath: "/tmp/claude/session-1.jsonl"
         )
+        expectedAttach.agentMetadataPID = 4242
+        expectedAttach.isClaudeRemoteControlActive = false
+        expectedAttach.carriesRootMetadata = true
+        XCTAssertEqual(payloads, [expectedAttach])
 
         let record = try XCTUnwrap(store.lookup(sessionID: "session-1"))
         XCTAssertEqual(record.worklaneID, WorklaneID("worklane-main"))
@@ -7717,42 +8042,45 @@ final class AgentStatusSupportTests: XCTestCase {
             subagentStore: try makeSubagentRegistryStore()
         )
 
-        XCTAssertEqual(
-            payloads,
-            [
-                AgentStatusPayload(
-                    worklaneID: WorklaneID("worklane-main"),
-                    paneID: PaneID("worklane-main-shell"),
-                    signalKind: .pid,
-                    state: nil,
-                    pid: 4242,
-                    pidEvent: .attach,
-                    origin: .explicitHook,
-                    toolName: "Codex",
-                    text: nil,
-                    sessionID: "session-1",
-                    artifactKind: nil,
-                    artifactLabel: nil,
-                    artifactURL: nil
-                ),
-                AgentStatusPayload(
-                    worklaneID: WorklaneID("worklane-main"),
-                    paneID: PaneID("worklane-main-shell"),
-                    signalKind: .lifecycle,
-                    state: .starting,
-                    origin: .explicitHook,
-                    toolName: "Codex",
-                    text: nil,
-                    lifecycleEvent: .update,
-                    confidence: .explicit,
-                    sessionID: "session-1",
-                    artifactKind: nil,
-                    artifactLabel: nil,
-                    artifactURL: nil,
-                    agentWorkingDirectory: "/tmp/project"
-                ),
-            ]
+        var expectedAttach = AgentStatusPayload(
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            signalKind: .pid,
+            state: nil,
+            pid: 4242,
+            pidEvent: .attach,
+            origin: .explicitHook,
+            toolName: "Codex",
+            text: nil,
+            sessionID: "session-1",
+            artifactKind: nil,
+            artifactLabel: nil,
+            artifactURL: nil
         )
+        expectedAttach.agentMetadataPID = 4242
+        expectedAttach.carriesRootMetadata = true
+
+        var expectedStarting = AgentStatusPayload(
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            signalKind: .lifecycle,
+            state: .starting,
+            origin: .explicitHook,
+            toolName: "Codex",
+            text: nil,
+            lifecycleEvent: .update,
+            confidence: .explicit,
+            sessionID: "session-1",
+            artifactKind: nil,
+            artifactLabel: nil,
+            artifactURL: nil,
+            agentWorkingDirectory: "/tmp/project"
+        )
+        expectedStarting.agentMetadataPID = 4242
+        expectedStarting.carriesRootMetadata = true
+
+        // Codex never reports Claude Remote Control, so it stays unknown (nil).
+        XCTAssertEqual(payloads, [expectedAttach, expectedStarting])
     }
 
     func test_codex_hook_stop_maps_to_idle_payload() throws {
@@ -8046,7 +8374,7 @@ final class AgentStatusSupportTests: XCTestCase {
         let payload = try XCTUnwrap(
             AgentEventBridge.copilotAdapter(
                 data: Data("""
-                {"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","cwd":"/tmp/project","toolName":"askuserquestiontool","toolArgs":"{\\"question\\":\\"Which option do you want?\\"}"}
+                {"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","cwd":"/tmp/project","toolName":"ask_user","toolArgs":"{\\"question\\":\\"Which option do you want?\\"}"}
                 """.utf8),
                 defaultEventName: "preToolUse",
                 environment: [
@@ -8084,7 +8412,7 @@ final class AgentStatusSupportTests: XCTestCase {
         let payload = try XCTUnwrap(
             AgentEventBridge.copilotAdapter(
                 data: Data("""
-                {"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","cwd":"/tmp/project","toolName":"askUserQuestion","toolArgs":"{}"}
+                {"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","cwd":"/tmp/project","toolName":"ask_user","toolArgs":"{}"}
                 """.utf8),
                 defaultEventName: "postToolUse",
                 environment: [
@@ -8094,10 +8422,97 @@ final class AgentStatusSupportTests: XCTestCase {
             ).first
         )
 
-        XCTAssertEqual(payload.state, .idle)
+        // The answer resumes the turn; agentStop is what ends it.
+        XCTAssertEqual(payload.state, .running)
         XCTAssertNil(payload.interactionKind)
         XCTAssertEqual(payload.toolName, "Copilot")
         XCTAssertEqual(payload.sessionID, "ffed296c-1964-4fc6-b831-efd206b7399f")
+    }
+
+    // Regression for #168: tool approval prompts never surfaced as needs-input.
+    func test_copilot_hook_permission_prompt_notification_emits_approval_needs_input() throws {
+        let payload = try XCTUnwrap(
+            AgentEventBridge.copilotAdapter(
+                data: Data("""
+                {"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","timestamp":1793451019796,"cwd":"/tmp/project","hook_event_name":"Notification","message":"Copilot wants to run: rm -rf build","title":"Permission needed","notification_type":"permission_prompt"}
+                """.utf8),
+                defaultEventName: "notification",
+                environment: copilotHookEnvironment
+            ).first
+        )
+
+        XCTAssertEqual(payload.state, .needsInput)
+        XCTAssertEqual(payload.interactionKind, .approval)
+        XCTAssertEqual(payload.text, "Copilot wants to run: rm -rf build")
+        // Async hook: must not bypass the reducer's post-stop grace.
+        XCTAssertEqual(payload.confidence, .strong)
+        XCTAssertEqual(payload.toolName, "Copilot")
+        XCTAssertEqual(payload.sessionID, "ffed296c-1964-4fc6-b831-efd206b7399f")
+        XCTAssertEqual(payload.agentWorkingDirectory, "/tmp/project")
+    }
+
+    func test_copilot_hook_elicitation_notification_emits_question_needs_input() throws {
+        let payload = try XCTUnwrap(
+            AgentEventBridge.copilotAdapter(
+                data: Data("""
+                {"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","hook_event_name":"Notification","notification_type":"elicitation_dialog"}
+                """.utf8),
+                defaultEventName: "notification",
+                environment: copilotHookEnvironment
+            ).first
+        )
+
+        XCTAssertEqual(payload.state, .needsInput)
+        XCTAssertEqual(payload.interactionKind, .question)
+        XCTAssertEqual(payload.text, "Copilot is asking a question")
+    }
+
+    func test_copilot_hook_background_notifications_are_noops() throws {
+        for type in ["shell_completed", "shell_detached_completed", "agent_completed", "agent_idle"] {
+            let payloads = try AgentEventBridge.copilotAdapter(
+                data: Data(#"{"hook_event_name":"Notification","notification_type":"\#(type)","message":"done"}"#.utf8),
+                defaultEventName: "notification",
+                environment: copilotHookEnvironment
+            )
+            XCTAssertTrue(payloads.isEmpty, "Expected \(type) to leave the pane state alone")
+        }
+    }
+
+    func test_copilot_hook_post_tool_use_after_approval_resumes_running() throws {
+        for event in ["post-tool-use", "post-tool-use-failure"] {
+            let payload = try XCTUnwrap(
+                AgentEventBridge.copilotAdapter(
+                    data: Data(#"{"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","toolName":"bash","toolArgs":"{}"}"#.utf8),
+                    defaultEventName: event,
+                    environment: copilotHookEnvironment
+                ).first,
+                event
+            )
+            XCTAssertEqual(payload.state, .running, event)
+            XCTAssertNil(payload.interactionKind, event)
+            XCTAssertEqual(payload.lifecycleEvent, .toolActivity, event)
+        }
+    }
+
+    func test_copilot_hook_agent_stop_marks_session_idle() throws {
+        let payload = try XCTUnwrap(
+            AgentEventBridge.copilotAdapter(
+                data: Data(#"{"sessionId":"ffed296c-1964-4fc6-b831-efd206b7399f","cwd":"/tmp/project","transcriptPath":"/tmp/t.jsonl","stopReason":"end_turn","stop_hook_active":false}"#.utf8),
+                defaultEventName: "agent-stop",
+                environment: copilotHookEnvironment
+            ).first
+        )
+
+        XCTAssertEqual(payload.state, .idle)
+        XCTAssertNil(payload.interactionKind)
+        XCTAssertEqual(payload.sessionID, "ffed296c-1964-4fc6-b831-efd206b7399f")
+    }
+
+    private var copilotHookEnvironment: [String: String] {
+        [
+            "ZENTTY_WORKLANE_ID": "worklane-main",
+            "ZENTTY_PANE_ID": "worklane-main-shell",
+        ]
     }
 
     func test_copilot_hook_session_end_emits_clear_status_and_pid_payloads() throws {
@@ -8541,6 +8956,75 @@ final class AgentStatusSupportTests: XCTestCase {
                 PaneAgentTaskItem(id: "7", title: "Review directory", status: .pending),
             ])
         )
+    }
+
+    // `TaskUpdate` with status `deleted` removes the task from Claude's list;
+    // the sidebar row has to go too instead of falling back to pending.
+    func test_claude_hook_post_tool_use_task_update_deleted_removes_task() throws {
+        let store = try makeClaudeHookSessionStore()
+        let environment = [
+            "ZENTTY_WORKLANE_ID": "worklane-main",
+            "ZENTTY_PANE_ID": "worklane-main-shell",
+        ]
+        try store.upsert(
+            sessionID: "session-1",
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            cwd: "/tmp/project",
+            pid: 4242
+        )
+        _ = try store.updateTask(sessionID: "session-1", taskID: "1", subject: "Review directory", status: .inProgress)
+        _ = try store.updateTask(sessionID: "session-1", taskID: "2", subject: "Drop me", status: .pending)
+
+        let payload = try XCTUnwrap(
+            AgentEventBridge.claudeMakePayloads(
+                from: AgentEventBridge.claudeParseInput(Data(
+                    """
+                    {"hook_event_name":"PostToolUse","session_id":"session-1","tool_name":"TaskUpdate","tool_use_id":"toolu_1","tool_input":{"taskId":"2","status":"deleted"},"tool_response":{"success":true,"taskId":"2","updatedFields":["deleted"]}}
+                    """.utf8
+                )),
+                environment: environment,
+                sessionStore: store
+            ).first
+        )
+
+        let expected = PaneAgentTaskProgress(items: [
+            PaneAgentTaskItem(id: "1", title: "Review directory", status: .inProgress),
+        ])
+        XCTAssertEqual(payload.taskProgress, expected)
+        XCTAssertEqual(try store.taskProgress(sessionID: "session-1"), expected)
+    }
+
+    func test_claude_hook_post_tool_use_task_update_deleted_last_task_sends_complete_sentinel() throws {
+        let store = try makeClaudeHookSessionStore()
+        let environment = [
+            "ZENTTY_WORKLANE_ID": "worklane-main",
+            "ZENTTY_PANE_ID": "worklane-main-shell",
+        ]
+        try store.upsert(
+            sessionID: "session-1",
+            worklaneID: WorklaneID("worklane-main"),
+            paneID: PaneID("worklane-main-shell"),
+            cwd: "/tmp/project",
+            pid: 4242
+        )
+        _ = try store.updateTask(sessionID: "session-1", taskID: "1", subject: "Drop me", status: .pending)
+
+        let payload = try XCTUnwrap(
+            AgentEventBridge.claudeMakePayloads(
+                from: AgentEventBridge.claudeParseInput(Data(
+                    """
+                    {"hook_event_name":"PostToolUse","session_id":"session-1","tool_name":"TaskUpdate","tool_use_id":"toolu_1","tool_input":{"taskId":"1","status":"deleted"},"tool_response":{"success":true,"taskId":"1","updatedFields":["deleted"]}}
+                    """.utf8
+                )),
+                environment: environment,
+                sessionStore: store
+            ).first
+        )
+
+        // nil would read as "unchanged" and keep the stale list on screen.
+        XCTAssertEqual(payload.taskProgress, PaneAgentTaskProgress(doneCount: 1, totalCount: 1))
+        XCTAssertNil(try store.taskProgress(sessionID: "session-1"))
     }
 
     func test_claude_hook_task_update_without_status_keeps_existing_status() throws {
@@ -10818,7 +11302,7 @@ final class AgentStatusSupportTests: XCTestCase {
             return .needsInput
         case .unresolvedStop:
             return .unresolvedStop
-        case .ready:
+        case .ready, .checkBack:
             return .idle
         case .running:
             return .running
@@ -10836,6 +11320,8 @@ final class AgentStatusSupportTests: XCTestCase {
             return "Stopped early"
         case .ready:
             return "Agent ready"
+        case .checkBack:
+            return "Check back"
         case .running:
             return "Running"
         }
@@ -11377,6 +11863,7 @@ final class AgentStatusSupportTests: XCTestCase {
             ("vibe", "vibe"),
             ("vibe", "mistral-vibe"),
             ("devin", "devin"),
+            ("muse", "muse"),
             ("small-harness", "small-harness"),
         ]
     }

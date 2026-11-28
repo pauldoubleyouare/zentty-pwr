@@ -44,6 +44,7 @@ struct ClaudeAdapterInput {
     let isInterrupt: Bool
     /// `SessionStart` only: `startup`, `resume`, `clear` or `compact`.
     let source: String?
+    let model: String?
 
     init(
         hookEventName: String,
@@ -62,7 +63,8 @@ struct ClaudeAdapterInput {
         agentType: String? = nil,
         agentTranscriptPath: String? = nil,
         isInterrupt: Bool = false,
-        source: String? = nil
+        source: String? = nil,
+        model: String? = nil
     ) {
         self.hookEventName = hookEventName
         self.sessionID = sessionID
@@ -81,6 +83,7 @@ struct ClaudeAdapterInput {
         self.agentTranscriptPath = agentTranscriptPath
         self.isInterrupt = isInterrupt
         self.source = source
+        self.model = model
     }
 }
 
@@ -110,7 +113,8 @@ extension AgentEventBridge {
             agentType: JSONKeyAccess.firstString(in: json, keys: ["agent_type", "agentType", "agent_name", "agentName"]),
             agentTranscriptPath: JSONKeyAccess.firstString(in: json, keys: ["agent_transcript_path", "agentTranscriptPath"]),
             isInterrupt: claudeParseBool(in: json, keys: ["is_interrupt", "isInterrupt"]),
-            source: JSONKeyAccess.firstString(in: json, keys: ["source"])
+            source: JSONKeyAccess.firstString(in: json, keys: ["source"]),
+            model: JSONKeyAccess.firstString(in: json, keys: hookEventName == "PostModelSwitch" ? ["to_model"] : ["model"])
         )
     }
 
@@ -141,7 +145,19 @@ extension AgentEventBridge {
             sessionStore: sessionStore,
             subagentStore: subagentStore
         )
-        return try claudeAttachSubagents(to: payloads, input: input, subagentStore: subagentStore)
+        let decorated = try claudeAttachSubagents(to: payloads, input: input, subagentStore: subagentStore)
+        guard input.agentID == nil, input.hookEventName != "SubagentStart", input.hookEventName != "SubagentStop" else {
+            return decorated
+        }
+        return decorated.map { payload in
+            var copy = payload
+            copy.carriesRootMetadata = true
+            copy.agentModel = input.model
+            copy.agentMetadataPID = parseAgentPID(from: environment, key: "ZENTTY_CLAUDE_PID")
+            copy.agentTranscriptPath = input.transcriptPath
+            copy.isClaudeRemoteControlActive = AgentInteractionClassifier.trimmed(environment["CLAUDE_CODE_BRIDGE_SESSION_ID"]) != nil
+            return copy
+        }
     }
 
     private static func claudeMakeLifecyclePayloads(
@@ -153,9 +169,25 @@ extension AgentEventBridge {
         let toolName = AgentTool.claudeCode.displayName
 
         switch input.hookEventName {
+        case "PostModelSwitch":
+            guard input.agentID == nil else { return [] }
+            let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
+            return [AgentStatusPayload(
+                windowID: target.windowID, worklaneID: target.worklaneID, paneID: target.paneID,
+                signalKind: .agentMetadata, state: nil, origin: .explicitHook,
+                toolName: toolName, text: nil, sessionID: input.sessionID,
+                artifactKind: nil, artifactLabel: nil, artifactURL: nil
+            )]
         case "SessionStart":
-            let target = try currentTarget(from: environment)
-            let pid = parseAgentPID(from: environment, key: "ZENTTY_CLAUDE_PID")
+            var target = try currentTarget(from: environment)
+            var pid = parseAgentPID(from: environment, key: "ZENTTY_CLAUDE_PID")
+            // The hook names the pane that launched the session. While a
+            // `claude attach` client shows it elsewhere, a resume, clear or
+            // compaction must not pull it back.
+            if let record = try claudeLookupRecord(for: input, sessionStore: sessionStore), record.attachment != nil {
+                target = (record.windowID, record.worklaneID, record.paneID)
+                pid = record.pid
+            }
             let startsFresh = claudeSessionStartResetsSubagents(source: input.source)
             if startsFresh {
                 // A killed session never sent SubagentStop for its children;
@@ -213,7 +245,7 @@ extension AgentEventBridge {
                         ?? AgentInteractionClassifier.preferredWaitingMessage(existing: sessionRecord?.lastNotificationText, candidate: originalMessage)
                         ?? "Claude is waiting for your input"
                 }
-                return [claudeLifecyclePayload(target: target, state: .needsInput, text: message, interactionKind: structuredKind, confidence: structuredConfidence, sessionID: input.sessionID)]
+                return [claudeLifecyclePayload(target: target, state: .needsInput, text: message, interactionKind: structuredKind, interactionPromptID: sessionRecord?.structuredInteractionPromptID, confidence: structuredConfidence, sessionID: input.sessionID)]
             }
 
             let message: String
@@ -241,8 +273,9 @@ extension AgentEventBridge {
             let toolUseID = input.toolUseID
                 ?? inheritedToolUseID
                 ?? claudeRetainedStructuredToolUseID(input: input, existing: existing)
+            var promptID: String?
             if let sessionID = input.sessionID {
-                try sessionStore.rememberStructuredInteraction(
+                promptID = try sessionStore.rememberStructuredInteraction(
                     sessionID: sessionID,
                     windowID: existing?.windowID ?? target.windowID,
                     worklaneID: existing?.worklaneID ?? target.worklaneID,
@@ -261,7 +294,7 @@ extension AgentEventBridge {
                     consumedPreToolUseID: inheritedToolUseID
                 )
             }
-            return [claudeLifecyclePayload(target: target, state: .needsInput, text: message, interactionKind: interaction.interactionKind, confidence: .explicit, sessionID: input.sessionID)]
+            return [claudeLifecyclePayload(target: target, state: .needsInput, text: message, interactionKind: interaction.interactionKind, interactionPromptID: promptID, confidence: .explicit, sessionID: input.sessionID)]
 
         case "PreToolUse":
             let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
@@ -275,7 +308,7 @@ extension AgentEventBridge {
                     candidateText: prompt.text,
                     candidateKind: prompt.interactionKind
                 )
-                try sessionStore.rememberStructuredInteraction(
+                let promptID = try sessionStore.rememberStructuredInteraction(
                     sessionID: sessionID,
                     windowID: existing?.windowID ?? target.windowID,
                     worklaneID: existing?.worklaneID ?? target.worklaneID,
@@ -289,7 +322,7 @@ extension AgentEventBridge {
                     toolName: input.toolName,
                     agentID: input.agentID
                 )
-                return [claudeLifecyclePayload(target: target, state: .needsInput, text: message, interactionKind: prompt.interactionKind, confidence: .explicit, sessionID: input.sessionID)]
+                return [claudeLifecyclePayload(target: target, state: .needsInput, text: message, interactionKind: prompt.interactionKind, interactionPromptID: promptID, confidence: .explicit, sessionID: input.sessionID)]
             }
             let preToolExisting = try claudeLookupRecord(for: input, sessionStore: sessionStore)
             if let sessionID = input.sessionID {
@@ -334,26 +367,32 @@ extension AgentEventBridge {
             let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
             let existing = try claudeLookupRecord(for: input, sessionStore: sessionStore)
             if input.hookEventName == "PostToolUseFailure", input.isInterrupt {
+                // A subagent's tool can be interrupted while the parent keeps
+                // working, and it says nothing about another context's prompt.
+                if input.agentID != nil,
+                   existing?.structuredInteractionKind?.requiresHumanAttention != true
+                    || claudePreToolUseBelongsToOtherAgent(input: input, existing: existing) {
+                    return []
+                }
                 // The user pressed Escape / Ctrl-C during the tool. Claude is
-                // back at its prompt and no Stop hook will follow; the terminal
-                // title ("✳") already drove the pane to idle, so forcing
-                // `.running` here would stick until the next prompt.
+                // back at its prompt and no Stop hook will follow. An animated
+                // title ("✳") may already have driven the pane idle, but a
+                // static one (under a multiplexer) drives nothing, so say idle
+                // here, marked as an interrupt so no "Agent ready" follows.
                 if let sessionID = input.sessionID {
                     try sessionStore.clearInteractionContext(sessionID: sessionID, keepsPreToolUseSlots: true)
                 }
-                guard existing?.structuredInteractionKind != nil else {
-                    return []
-                }
                 // Escape on an open permission / question dialog: the title
                 // already showed "✳" while the dialog was up, so nothing else
-                // moves the pane off needsInput. Say idle explicitly.
+                // moves the pane off needsInput.
                 let subagents = try subagentStore.summary(key: claudeSubagentKey(target))
                 return [claudeLifecyclePayload(
-                    target: target, state: .idle,
+                    target: target, state: .idle, lifecycleEvent: .interrupt,
                     interactionKind: PaneAgentInteractionKind.none, confidence: .explicit,
                     sessionID: input.sessionID, subagents: subagents
                 )]
             }
+            var replacedTaskProgress: PaneAgentTaskProgress?
             if let sessionID = input.sessionID {
                 // Finished calls leave the queue whether or not they prompted.
                 try sessionStore.forgetPreToolUse(sessionID: sessionID, toolUseID: input.toolUseID, agentID: input.agentID)
@@ -361,7 +400,7 @@ extension AgentEventBridge {
                     // TaskCreate/TaskUpdate PostToolUse carries the task list
                     // changes TaskCreated/TaskCompleted do not (the id join for
                     // `in_progress` lives only here).
-                    try claudeApplyTaskToolUse(input: input, sessionID: sessionID, sessionStore: sessionStore)
+                    replacedTaskProgress = try claudeApplyTaskToolUse(input: input, sessionID: sessionID, sessionStore: sessionStore)
                 }
             }
             if claudeShouldKeepPendingInteraction(
@@ -382,7 +421,7 @@ extension AgentEventBridge {
             return [claudeLifecyclePayload(
                 target: target, state: .running, cwd: input.cwd ?? existing?.cwd,
                 interactionKind: PaneAgentInteractionKind.none, confidence: .explicit, sessionID: input.sessionID,
-                taskProgress: try sessionStore.taskProgress(sessionID: input.sessionID)
+                taskProgress: try replacedTaskProgress ?? sessionStore.taskProgress(sessionID: input.sessionID)
             )]
 
         case "UserPromptSubmit":
@@ -399,10 +438,10 @@ extension AgentEventBridge {
 
         case "SubagentStart":
             let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
-            if let sessionID = input.sessionID {
-                try sessionStore.clearInteractionContext(sessionID: sessionID, keepsPreToolUseSlots: true)
-            }
             let existing = try claudeLookupRecord(for: input, sessionStore: sessionStore)
+            // The hook names no tool call, so even during an open Agent/Task
+            // prompt this can be an earlier call's worker or a nested spawn.
+            // An approved launch resumes through its PostToolUse or the title.
             let entry = claudeSubagentEntry(
                 for: input,
                 sessionTranscriptPath: input.transcriptPath ?? existing?.transcriptPath
@@ -410,6 +449,7 @@ extension AgentEventBridge {
             let subagents = try subagentStore.start(key: claudeSubagentKey(target), entry: entry)
             return [claudeLifecyclePayload(
                 target: target, state: .running, cwd: input.cwd ?? existing?.cwd,
+                lifecycleEvent: .backgroundActivity,
                 interactionKind: .none, confidence: .explicit, sessionID: input.sessionID,
                 taskProgress: try sessionStore.taskProgress(sessionID: input.sessionID),
                 subagents: subagents
@@ -440,16 +480,30 @@ extension AgentEventBridge {
             let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
             guard let sessionID = input.sessionID, let taskID = input.taskID else { return [] }
             let taskProgress = try sessionStore.updateTask(sessionID: sessionID, taskID: taskID, subject: input.taskSubject, status: .pending)
-            return [claudeLifecyclePayload(target: target, state: .running, cwd: input.cwd, interactionKind: .none, confidence: .explicit, sessionID: sessionID, taskProgress: taskProgress)]
+            return [claudeLifecyclePayload(target: target, state: .running, cwd: input.cwd, lifecycleEvent: .backgroundActivity, interactionKind: .none, confidence: .explicit, sessionID: sessionID, taskProgress: taskProgress)]
 
         case "TaskCompleted":
             let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
             guard let sessionID = input.sessionID, let taskID = input.taskID else { return [] }
             let taskProgress = try sessionStore.updateTask(sessionID: sessionID, taskID: taskID, subject: input.taskSubject, status: .done)
-            return [claudeLifecyclePayload(target: target, state: .running, cwd: input.cwd, interactionKind: .none, confidence: .explicit, sessionID: sessionID, taskProgress: taskProgress)]
+            return [claudeLifecyclePayload(target: target, state: .running, cwd: input.cwd, lifecycleEvent: .backgroundActivity, interactionKind: .none, confidence: .explicit, sessionID: sessionID, taskProgress: taskProgress)]
 
         case "Stop":
             let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
+            // Agent tool calls run asynchronously: the parent ends its turn
+            // while its subagents keep working and is re-woken when they
+            // finish. Carry the live (liveness-pruned) set rather than
+            // blanking it; SubagentStop retires entries one by one.
+            let subagents = try subagentStore.summary(key: claudeSubagentKey(target))
+            // A live worker's dialog stays on screen after the parent's turn
+            // ends, and the prompt it stored is what keeps the pane on
+            // needsInput. Its tool hook, SubagentStop or the title clear it.
+            if claudePromptBelongsToLiveWorker(
+                existing: try claudeLookupRecord(for: input, sessionStore: sessionStore),
+                subagents: subagents
+            ) {
+                return []
+            }
             // Clear any cached structured interaction (PreToolUse(AskUserQuestion),
             // PermissionRequest) so a late Notification arriving after Stop
             // can't re-enter the structured-cache branch and flip the pane
@@ -457,27 +511,29 @@ extension AgentEventBridge {
             if let sessionID = input.sessionID {
                 try sessionStore.clearInteractionContext(sessionID: sessionID)
             }
-            // Agent tool calls run asynchronously: the parent ends its turn
-            // while its subagents keep working and is re-woken when they
-            // finish. Carry the live (liveness-pruned) set rather than
-            // blanking it; SubagentStop retires entries one by one.
-            let subagents = try subagentStore.summary(key: claudeSubagentKey(target))
             return [claudeLifecyclePayload(target: target, state: .idle, confidence: .explicit, sessionID: input.sessionID, subagents: subagents)]
 
         case "SubagentStop":
             let target = try claudeResolvedTarget(for: input, environment: environment, sessionStore: sessionStore)
-            if let sessionID = input.sessionID {
+            let key = claudeSubagentKey(target)
+            let existing = try claudeLookupRecord(for: input, sessionStore: sessionStore)
+            let subagentID = claudeSubagentID(for: input, sessionTranscriptPath: existing?.transcriptPath)
+            guard let subagents = try subagentStore.stopIfTracked(key: key, subagentID: subagentID) else {
+                // Claude's internal forks (for example an away recap) emit
+                // SubagentStop without SubagentStart. Their completion does
+                // not resume the parent or answer its pending prompt. The
+                // same applies to a duplicate worker stop.
+                return []
+            }
+            let resolvesPrompt = claudeSubagentStopResolvesPrompt(input: input, existing: existing)
+            if resolvesPrompt, let sessionID = input.sessionID {
                 try sessionStore.clearInteractionContext(sessionID: sessionID, keepsPreToolUseSlots: true)
             }
             // The parent keeps working (it still has to read the subagent's
             // result), so this is a running update, not an idle transition.
-            let existing = try claudeLookupRecord(for: input, sessionStore: sessionStore)
-            let subagents = try subagentStore.stop(
-                key: claudeSubagentKey(target),
-                subagentID: claudeSubagentID(for: input, sessionTranscriptPath: existing?.transcriptPath)
-            )
             return [claudeLifecyclePayload(
                 target: target, state: .running, cwd: input.cwd ?? existing?.cwd,
+                lifecycleEvent: resolvesPrompt ? .update : .backgroundActivity,
                 interactionKind: .none, confidence: .explicit, sessionID: input.sessionID,
                 taskProgress: try sessionStore.taskProgress(sessionID: input.sessionID),
                 subagents: subagents
@@ -494,14 +550,25 @@ extension AgentEventBridge {
             guard let record else { return [] }
             let target = (record.windowID, record.worklaneID, record.paneID)
             try subagentStore.remove(key: claudeSubagentKey((record.windowID, record.worklaneID, record.paneID)))
-            return [
-                AgentStatusPayload(
-                    windowID: target.0, worklaneID: target.1, paneID: target.2,
-                    state: nil, origin: .explicitHook, toolName: toolName, text: nil,
-                    sessionID: record.sessionID, artifactKind: nil, artifactLabel: nil, artifactURL: nil
-                ),
-                pidPayload(target: target, toolName: toolName, pid: nil, event: .clear, sessionID: record.sessionID),
-            ]
+            return claudeClearPayloads(target: target, sessionID: record.sessionID)
+
+        case ClaudeLaunchPolicy.attachEventName:
+            // Sent by the wrapper right before it execs `claude attach <id>`,
+            // from the attaching pane and with the client's own pid.
+            let target = try currentTarget(from: environment)
+            guard let sessionIDPrefix = input.sessionID,
+                  let pid = parseAgentPID(from: environment, key: "ZENTTY_CLAUDE_PID"),
+                  let attached = try sessionStore.attach(
+                      sessionIDPrefix: sessionIDPrefix,
+                      windowID: target.windowID,
+                      worklaneID: target.worklaneID,
+                      paneID: target.paneID,
+                      clientPID: pid
+                  ) else { return [] }
+            let sessionID = attached.record.sessionID
+            // The pane it left would otherwise keep its last status forever.
+            let cleared = attached.previousTarget.map { claudeClearPayloads(target: $0, sessionID: sessionID) } ?? []
+            return cleared + [pidPayload(target: target, toolName: toolName, pid: pid, event: .attach, sessionID: sessionID)]
 
         default:
             return []
@@ -550,7 +617,8 @@ extension AgentEventBridge {
             agentType: AgentInteractionClassifier.trimmed(input.agentType),
             model: AgentSubagentModelResolver.claudeModel(agentTranscriptPath: transcriptPath),
             nickname: nil,
-            transcriptPath: transcriptPath
+            transcriptPath: transcriptPath,
+            workflowPhase: AgentSubagentModelResolver.claudeMetaWorkflowPhase(agentTranscriptPath: transcriptPath)
         )
     }
 
@@ -564,7 +632,7 @@ extension AgentEventBridge {
         subagentStore: AgentSubagentRegistryStore
     ) throws -> [AgentStatusPayload] {
         switch input.hookEventName {
-        case "SubagentStart", "SubagentStop", "Stop", "SessionEnd", "SessionStart":
+        case "SubagentStart", "SubagentStop", "Stop", "SessionEnd", "SessionStart", ClaudeLaunchPolicy.attachEventName:
             return payloads
         default:
             break
@@ -594,17 +662,19 @@ extension AgentEventBridge {
     /// (a fallback for sessions where `TaskCreated` never fired); `TaskUpdate`
     /// carries `tool_input.{taskId,status}` joined onto the earlier `task_id`,
     /// with `tool_response.statusChange.to` as a fallback status source.
+    /// Returns progress that must replace the stored one (a deleted task), or nil.
+    @discardableResult
     private static func claudeApplyTaskToolUse(
         input: ClaudeAdapterInput,
         sessionID: String,
         sessionStore: ClaudeHookSessionStore
-    ) throws {
+    ) throws -> PaneAgentTaskProgress? {
         switch input.toolName {
         case "TaskCreate":
             let task = input.toolResponse?["task"] as? [String: Any]
             guard let taskID = JSONKeyAccess.firstString(in: task, keys: ["id"])
                 ?? JSONKeyAccess.firstString(in: input.toolResponse, keys: ["taskId", "task_id", "id"]) else {
-                return
+                return nil
             }
             let subject = JSONKeyAccess.firstString(in: task, keys: ["subject", "title"])
                 ?? JSONKeyAccess.firstString(in: input.toolInput, keys: ["subject", "title"])
@@ -613,12 +683,15 @@ extension AgentEventBridge {
         case "TaskUpdate":
             guard let taskID = JSONKeyAccess.firstString(in: input.toolInput, keys: ["taskId", "task_id", "id"])
                 ?? JSONKeyAccess.firstString(in: input.toolResponse, keys: ["taskId", "task_id", "id"]) else {
-                return
+                return nil
             }
             let statusChange = input.toolResponse?["statusChange"] as? [String: Any]
             let status = JSONKeyAccess.firstString(in: input.toolInput, keys: ["status", "state"])
                 ?? JSONKeyAccess.firstString(in: statusChange, keys: ["to"])
                 ?? JSONKeyAccess.firstString(in: input.toolResponse, keys: ["status", "state"])
+            if status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "deleted" {
+                return try sessionStore.removeTask(sessionID: sessionID, taskID: taskID)
+            }
             _ = try sessionStore.updateTask(
                 sessionID: sessionID,
                 taskID: taskID,
@@ -627,8 +700,9 @@ extension AgentEventBridge {
             )
 
         default:
-            return
+            return nil
         }
+        return nil
     }
 
     static func claudeResolvedTarget(
@@ -641,6 +715,20 @@ extension AgentEventBridge {
             return (record.windowID, record.worklaneID, record.paneID)
         }
         return try currentTarget(from: environment)
+    }
+
+    static func claudeClearPayloads(
+        target: (windowID: WindowID?, worklaneID: WorklaneID, paneID: PaneID),
+        sessionID: String
+    ) -> [AgentStatusPayload] {
+        [
+            AgentStatusPayload(
+                windowID: target.windowID, worklaneID: target.worklaneID, paneID: target.paneID,
+                state: nil, origin: .explicitHook, toolName: AgentTool.claudeCode.displayName, text: nil,
+                sessionID: sessionID, artifactKind: nil, artifactLabel: nil, artifactURL: nil
+            ),
+            pidPayload(target: target, toolName: AgentTool.claudeCode.displayName, pid: nil, event: .clear, sessionID: sessionID),
+        ]
     }
 
     static func claudeLookupRecord(
@@ -658,6 +746,7 @@ extension AgentEventBridge {
         cwd: String? = nil,
         lifecycleEvent: AgentLifecycleEvent? = .update,
         interactionKind: PaneAgentInteractionKind? = nil,
+        interactionPromptID: String? = nil,
         confidence: AgentSignalConfidence? = nil,
         sessionID: String? = nil,
         taskProgress: PaneAgentTaskProgress? = nil,
@@ -673,6 +762,7 @@ extension AgentEventBridge {
             text: text,
             lifecycleEvent: lifecycleEvent,
             interactionKind: interactionKind,
+            interactionPromptID: interactionPromptID,
             confidence: confidence,
             sessionID: sessionID,
             taskProgress: taskProgress,
