@@ -341,8 +341,11 @@ final class SidebarView: NSView {
         headerView.translatesAutoresizingMaskIntoConstraints = false
 
         listScrollView.drawsBackground = false
-        listScrollView.hasVerticalScroller = true
-        listScrollView.autohidesScrollers = true
+        // No visible scroller: the legacy track (shown when a mouse is
+        // attached or "Show scroll bars: Always") clashes with the lane
+        // borders. Trackpad and wheel scrolling still work.
+        listScrollView.hasVerticalScroller = false
+        listScrollView.hasHorizontalScroller = false
         listScrollView.borderType = .noBorder
         listScrollView.translatesAutoresizingMaskIntoConstraints = false
 
