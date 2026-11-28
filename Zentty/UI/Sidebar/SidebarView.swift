@@ -279,6 +279,10 @@ final class SidebarView: NSView {
     private var canonicalWorklaneSummaries: [WorklaneSidebarSummary] = []
     private var isRowDragActive = false
     private var dragPreviewOrder: [WorklaneID]?
+    /// Pane-row order per worklane, captured when the pointer enters the
+    /// sidebar. Rows sort by latest activity; while the pointer is over the
+    /// list they hold still so a row never moves under a click.
+    private var frozenPaneOrderByWorklaneID: [WorklaneID: [PaneID]]?
     private var dragPreviewDraggedWorklaneID: WorklaneID?
     private var reorderSpacerView: SidebarReorderSpacerView?
     private var reorderSpacerHeight: CGFloat = ShellMetrics.sidebarCompactRowHeight
@@ -544,10 +548,18 @@ final class SidebarView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        frozenPaneOrderByWorklaneID = Dictionary(
+            worklaneSummaries.map { ($0.worklaneID, $0.paneRows.map(\.paneID)) },
+            uniquingKeysWith: { first, _ in first }
+        )
         onPointerEntered?()
     }
 
     override func mouseExited(with event: NSEvent) {
+        frozenPaneOrderByWorklaneID = nil
+        if dragPreviewOrder == nil, !canonicalWorklaneSummaries.isEmpty {
+            render(summaries: canonicalWorklaneSummaries, theme: currentTheme)
+        }
         onPointerExited?()
     }
 
@@ -1404,6 +1416,10 @@ private extension SidebarView {
     }
 
     func effectiveSummaries(for summaries: [WorklaneSidebarSummary]) -> [WorklaneSidebarSummary] {
+        SidebarPaneRowOrder.applying(frozenPaneOrderByWorklaneID, to: worklaneOrderedSummaries(for: summaries))
+    }
+
+    private func worklaneOrderedSummaries(for summaries: [WorklaneSidebarSummary]) -> [WorklaneSidebarSummary] {
         guard let dragPreviewOrder else {
             return summaries
         }
@@ -1563,6 +1579,33 @@ private extension SidebarView {
         _ = notification
         Task { @MainActor [weak self] in
             self?.syncShimmerVisibility()
+        }
+    }
+}
+
+enum SidebarPaneRowOrder {
+    /// Puts each worklane's pane rows back in `order` (rows it doesn't know
+    /// go last, in their incoming order). Nil `order` changes nothing.
+    static func applying(
+        _ order: [WorklaneID: [PaneID]]?,
+        to summaries: [WorklaneSidebarSummary]
+    ) -> [WorklaneSidebarSummary] {
+        guard let order else { return summaries }
+        return summaries.map { summary in
+            guard let frozen = order[summary.worklaneID] else { return summary }
+            let rank = Dictionary(
+                frozen.enumerated().map { ($0.element, $0.offset) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            var copy = summary
+            copy.paneRows = summary.paneRows.enumerated()
+                .sorted { lhs, rhs in
+                    let lhsRank = rank[lhs.element.paneID] ?? Int.max
+                    let rhsRank = rank[rhs.element.paneID] ?? Int.max
+                    return lhsRank != rhsRank ? lhsRank < rhsRank : lhs.offset < rhs.offset
+                }
+                .map(\.element)
+            return copy
         }
     }
 }

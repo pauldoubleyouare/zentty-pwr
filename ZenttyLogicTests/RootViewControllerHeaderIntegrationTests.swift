@@ -627,10 +627,15 @@ final class RootViewControllerHeaderIntegrationTests: AppKitTestCase {
         let paneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
         let runtimeRegistry = PaneRuntimeRegistry(adapterFactory: { _ in QuietTerminalAdapter() })
         let sidebarView = SidebarView()
+        let configStore = AppConfigStore(
+            fileURL: AppConfigStore.temporaryFileURL(prefix: "ZenttyLogicTests.ServerPorts")
+        )
+        try configStore.update { $0.sidebar.showServerPorts = true }
         let coordinator = WorklaneRenderCoordinator(
             worklaneStore: store,
             runtimeRegistry: runtimeRegistry,
-            notificationStore: NotificationStore()
+            notificationStore: NotificationStore(),
+            configStore: configStore
         )
         coordinator.environment = StubRenderEnvironment()
         coordinator.bind(to: WorklaneRenderCoordinator.ViewBindings(

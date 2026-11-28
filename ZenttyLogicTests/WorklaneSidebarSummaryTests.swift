@@ -997,7 +997,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
         XCTAssertNotEqual(paneRow.statusText, "Requires approval")
     }
 
-    func test_builder_surfaces_cwd_as_pane_row_detail_text_for_single_pane_with_remembered_title() {
+    func test_builder_hides_cwd_pane_row_detail_text_for_single_pane_with_remembered_title() {
         let paneID = PaneID("worklane-main-agent")
         var auxiliaryState = PaneAuxiliaryState()
         auxiliaryState.presentation = PanePresentationState(
@@ -1035,7 +1035,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
 
         XCTAssertEqual(paneRow.primaryText, "Claude Code")
         XCTAssertEqual(paneRow.trailingText, "main")
-        XCTAssertEqual(paneRow.detailText, "…/project")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
     }
 
     func test_builder_keeps_status_row_for_idle_pane_with_running_subagents() throws {
@@ -1906,7 +1906,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
         XCTAssertEqual(summary.paneRows.count, 1)
         XCTAssertEqual(paneRow.primaryText, "Test session setup")
         XCTAssertEqual(paneRow.trailingText, "main")
-        XCTAssertEqual(paneRow.detailText, "…/nimbu")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
         XCTAssertEqual(paneRow.statusText, "Running")
         XCTAssertEqual(paneRow.attentionState, .running)
         XCTAssertTrue(paneRow.isWorking)
@@ -1987,7 +1987,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
 
         XCTAssertEqual(paneRow.primaryText, "Working ⠋ Investigate pane title updates")
         XCTAssertEqual(paneRow.trailingText, "main")
-        XCTAssertEqual(paneRow.detailText, "…/zentty")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
         XCTAssertEqual(paneRow.statusText, "Running")
         XCTAssertEqual(paneRow.attentionState, .running)
         XCTAssertTrue(paneRow.isWorking)
@@ -2028,7 +2028,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
 
         XCTAssertEqual(paneRow.primaryText, "Thinking ✳ Investigate pane title updates")
         XCTAssertEqual(paneRow.trailingText, "main")
-        XCTAssertEqual(paneRow.detailText, "…/zentty")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
         XCTAssertEqual(paneRow.statusText, "Running")
         XCTAssertEqual(paneRow.attentionState, .running)
         XCTAssertTrue(paneRow.isWorking)
@@ -2112,7 +2112,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
         XCTAssertEqual(paneRow.paneID, paneID)
         XCTAssertEqual(paneRow.primaryText, "General coding assistance session")
         XCTAssertEqual(paneRow.trailingText, "main")
-        XCTAssertEqual(paneRow.detailText, "…/nimbu")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
         XCTAssertEqual(paneRow.statusText, "Idle")
         XCTAssertEqual(paneRow.statusSymbolName, "moon.fill")
         XCTAssertNil(paneRow.attentionState)
@@ -2196,7 +2196,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
 
         XCTAssertEqual(paneRow.primaryText, "Test session setup")
         XCTAssertEqual(paneRow.trailingText, "main")
-        XCTAssertEqual(paneRow.detailText, "…/nimbu")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
         XCTAssertNil(paneRow.statusText)
         XCTAssertNil(paneRow.attentionState)
         XCTAssertFalse(paneRow.isWorking)
@@ -2365,13 +2365,13 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
 
         XCTAssertEqual(paneRow.primaryText, "npm test")
         XCTAssertNil(paneRow.trailingText)
-        XCTAssertEqual(paneRow.detailText, "…/project")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
         XCTAssertEqual(paneRow.statusText, "Running")
         XCTAssertEqual(paneRow.attentionState, .running)
         XCTAssertTrue(paneRow.isWorking)
     }
 
-    func test_builder_keeps_cwd_detail_for_multi_pane_agent_rows_with_meaningful_titles() {
+    func test_builder_hides_cwd_detail_for_multi_pane_agent_rows_with_meaningful_titles() {
         let shellPaneID = PaneID("worklane-main-shell")
         let agentPaneID = PaneID("worklane-main-agent")
         let worklane = WorklaneState(
@@ -2415,7 +2415,7 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
 
         XCTAssertEqual(paneRow.primaryText, "Test session setup")
         XCTAssertEqual(paneRow.trailingText, "feature/sidebar")
-        XCTAssertEqual(paneRow.detailText, "…/nimbu")
+        XCTAssertNil(paneRow.detailText, "sidebar rows no longer show the working directory")
         XCTAssertEqual(paneRow.statusText, "Idle")
     }
 

@@ -309,13 +309,29 @@ enum WorklaneSidebarSummaryBuilder {
         focusedPaneID: PaneID?,
         serverContext: WorklaneServerContext?
     ) -> [WorklaneSidebarPaneRow] {
-        orderedPaneContexts.map { paneContext in
+        let rows = orderedPaneContexts.map { paneContext in
             var row = paneRow(for: paneContext, isFocused: focusedPaneID == paneContext.paneID,
                               isSinglePane: orderedPaneContexts.count == 1, serverContext: serverContext)
             row.floatMode = worklane.floatingPane(id: paneContext.paneID).map { WorklaneSidebarFloatMode($0.mode) }
             row.isTemporaryFloat = !worklane.isPersistent(paneContext.paneID)
             return row
         }
+        return sortedByLatestActivity(rows)
+    }
+
+    /// Newest activity first, like a chat list. Rows without activity keep
+    /// their strip order below the active ones; ties keep strip order too.
+    static func sortedByLatestActivity(_ rows: [WorklaneSidebarPaneRow]) -> [WorklaneSidebarPaneRow] {
+        rows.enumerated()
+            .sorted { lhs, rhs in
+                let lhsDate = lhs.element.activityDate ?? .distantPast
+                let rhsDate = rhs.element.activityDate ?? .distantPast
+                if lhsDate != rhsDate {
+                    return lhsDate > rhsDate
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
     }
 
     static func paneRow(
@@ -334,13 +350,18 @@ enum WorklaneSidebarSummaryBuilder {
             fallbackTitle: paneContext.pane.title
         )
 
-        return WorklaneSidebarPaneRow(
+        let activity = paneContext.auxiliaryState?.activity
+        var row = WorklaneSidebarPaneRow(
             paneID: paneContext.paneID,
             primaryText: paneIdentity.primaryText,
             usesCustomTitle: paneIdentity.usesCustomTitle,
             animatesLocalCodexSpinner: paneIdentity.animatesLocalCodexSpinner,
             trailingText: paneIdentity.trailingText,
-            detailText: paneIdentity.detailText,
+            detailText: paneRowDetailText(
+                activity: activity,
+                identityDetailText: paneIdentity.detailText,
+                presentation: paneContext.presentation
+            ),
             statusText: statusPresentation.statusText,
             statusSymbolName: statusPresentation.statusSymbolName,
             attentionState: statusPresentation.attentionState,
@@ -355,6 +376,28 @@ enum WorklaneSidebarSummaryBuilder {
             isRemotePane: paneContext.presentation.isRemotePane,
             remotePaneLabel: remotePaneLabel(for: paneContext.presentation)
         )
+        row.activityDate = activity?.updatedAt
+        return row
+    }
+
+    /// The line under a pane row's title: the latest prompt or reply when the
+    /// pane has one, else the identity's own detail ("Last ran: …", a remote
+    /// path), never the local working directory.
+    private static func paneRowDetailText(
+        activity: PaneActivity?,
+        identityDetailText: String?,
+        presentation: PanePresentationState
+    ) -> String? {
+        if let activityText = activity?.displayText {
+            return activityText
+        }
+        guard let identityDetailText,
+              presentation.isRemoteShell
+                || identityDetailText != compactWorkingDirectory(for: presentation)
+        else {
+            return nil
+        }
+        return identityDetailText
     }
 
     private static func remotePaneLabel(for presentation: PanePresentationState) -> String? {

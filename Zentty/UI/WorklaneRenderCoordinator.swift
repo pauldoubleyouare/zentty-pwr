@@ -242,7 +242,9 @@ final class WorklaneRenderCoordinator {
                 for: worklaneStore.worklanes,
                 activeWorklaneID: worklaneStore.activeWorklaneID,
                 focusOverride: sidebarFocusOverrideProvider(),
-                serverContextsByWorklaneID: serverContextsByWorklaneID(),
+                serverContextsByWorklaneID: configStore?.current.sidebar.showServerPorts == true
+                    ? serverContextsByWorklaneID()
+                    : [:],
                 // `show_overlays` now hides temporary (overlay) floats only.
                 showsTemporaryFloats: configStore?.current.sidebar.showOverlays ?? true
             ),

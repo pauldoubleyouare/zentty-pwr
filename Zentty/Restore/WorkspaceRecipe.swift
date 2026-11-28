@@ -188,6 +188,11 @@ struct WorkspaceRecipe: Codable, Equatable, Sendable {
         /// directory (see `SessionScrollbackArchive`). Optional and additive:
         /// recipes written before it decode with nil, so no schema bump.
         var scrollbackFile: String? = nil
+        /// Sidebar activity (latest prompt/reply line, its role and epoch
+        /// seconds). Optional and additive like `scrollbackFile`.
+        var activityText: String? = nil
+        var activityRole: String? = nil
+        var activityAt: Double? = nil
     }
 }
 
@@ -271,13 +276,17 @@ enum WorkspaceRecipeExporter {
             ? nil
             : trimmedCommand(auxiliary?.raw.lastRunCommand)
 
+        let activity = auxiliary?.activity
         return WorkspaceRecipe.Pane(
             id: pane.id.rawValue,
             customTitle: WorklaneContextFormatter.trimmed(pane.customTitle),
             titleSeed: titleSeed,
             workingDirectory: workingDirectory,
             lastActivityTitle: lastActivityTitle,
-            lastRunCommand: lastRunCommand
+            lastRunCommand: lastRunCommand,
+            activityText: activity?.text,
+            activityRole: activity?.role?.rawValue,
+            activityAt: activity?.updatedAt.timeIntervalSince1970
         )
     }
 
@@ -640,6 +649,13 @@ enum WorkspaceRecipeImporter {
             : nil
         auxiliary.raw.lastRunCommand = lastRunCommand
         auxiliary.raw.restoredRerunnableCommand = restoredRerunnableCommand
+        if let activityAt = recipe.activityAt {
+            auxiliary.activity = PaneActivity(
+                text: recipe.activityText,
+                role: recipe.activityRole.flatMap(AgentActivityRole.init(rawValue:)),
+                updatedAt: Date(timeIntervalSince1970: activityAt)
+            )
+        }
         if let restoreDraft, resumeCommand != nil {
             auxiliary.raw.restoredAgentRestoreDraft = restoreDraft
             auxiliary.raw.restoredAgentAutoResumePending = true

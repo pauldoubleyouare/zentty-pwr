@@ -12,7 +12,7 @@ final class AgentEventSerializerTests: XCTestCase {
         let secondStarted = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: "pane-1") {
+            serializer.run(paneID: "pane-1") { () -> Void in
                 firstStarted.signal()
                 release.wait()
             }
@@ -20,7 +20,7 @@ final class AgentEventSerializerTests: XCTestCase {
         XCTAssertEqual(firstStarted.wait(timeout: .now() + Self.completionTime), .success)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: "pane-1") {
+            serializer.run(paneID: "pane-1") { () -> Void in
                 secondStarted.signal()
             }
         }
@@ -43,7 +43,7 @@ final class AgentEventSerializerTests: XCTestCase {
         let otherFinished = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: blockedPane) {
+            serializer.run(paneID: blockedPane) { () -> Void in
                 blockedStarted.signal()
                 release.wait()
             }
@@ -51,7 +51,7 @@ final class AgentEventSerializerTests: XCTestCase {
         XCTAssertEqual(blockedStarted.wait(timeout: .now() + Self.completionTime), .success)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: otherPane) {
+            serializer.run(paneID: otherPane) { () -> Void in
                 otherFinished.signal()
             }
         }
@@ -67,7 +67,7 @@ final class AgentEventSerializerTests: XCTestCase {
         let secondStarted = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: nil) {
+            serializer.run(paneID: nil) { () -> Void in
                 firstStarted.signal()
                 release.wait()
             }
@@ -75,7 +75,7 @@ final class AgentEventSerializerTests: XCTestCase {
         XCTAssertEqual(firstStarted.wait(timeout: .now() + Self.completionTime), .success)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: nil) {
+            serializer.run(paneID: nil) { () -> Void in
                 secondStarted.signal()
             }
         }
@@ -101,7 +101,7 @@ final class AgentEventSerializerTests: XCTestCase {
         let posted = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: "pane-main") {
+            serializer.run(paneID: "pane-main") { () -> Void in
                 holderStarted.signal()
                 release.wait()
             }
@@ -130,7 +130,7 @@ final class AgentEventSerializerTests: XCTestCase {
         let posted = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
-            serializer.run(paneID: "pane-main") {
+            serializer.run(paneID: "pane-main") { () -> Void in
                 holderStarted.signal()
                 release.wait()
             }

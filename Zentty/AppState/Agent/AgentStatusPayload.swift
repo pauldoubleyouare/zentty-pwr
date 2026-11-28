@@ -71,6 +71,10 @@ struct AgentStatusPayload: Equatable, Sendable {
     var agentModel: String? = nil
     var agentMetadataPID: Int32? = nil
     var isClaudeRemoteControlActive: Bool? = nil
+    /// One line of the latest conversational turn (the user's prompt or the
+    /// agent's reply), shown under the pane title in the sidebar.
+    var activityText: String? = nil
+    var activityRole: AgentActivityRole? = nil
     /// Only root hooks may attach pane metadata. Child hooks share the pane.
     var carriesRootMetadata = false
 
@@ -181,6 +185,8 @@ struct AgentStatusPayload: Equatable, Sendable {
         if let agentMetadataPID { userInfo["agentMetadataPID"] = NSNumber(value: agentMetadataPID) }
         if let isClaudeRemoteControlActive { userInfo["isClaudeRemoteControlActive"] = isClaudeRemoteControlActive }
         if let interactionPromptID { userInfo["interactionPromptID"] = interactionPromptID }
+        if let activityText { userInfo["activityText"] = activityText }
+        if let activityRole { userInfo["activityRole"] = activityRole.rawValue }
         return userInfo
     }
 
@@ -313,6 +319,8 @@ struct AgentStatusPayload: Equatable, Sendable {
         agentMetadataPID = (userInfo["agentMetadataPID"] as? NSNumber)?.int32Value
         isClaudeRemoteControlActive = userInfo["isClaudeRemoteControlActive"] as? Bool
         carriesRootMetadata = userInfo["carriesRootMetadata"] as? Bool ?? false
+        activityText = userInfo["activityText"] as? String
+        activityRole = (userInfo["activityRole"] as? String).flatMap(AgentActivityRole.init(rawValue:))
     }
 }
 
@@ -352,7 +360,43 @@ extension AgentStatusPayload {
         copy.agentMetadataPID = agentMetadataPID
         copy.isClaudeRemoteControlActive = isClaudeRemoteControlActive
         copy.carriesRootMetadata = carriesRootMetadata
+        copy.activityText = activityText
+        copy.activityRole = activityRole
         return copy
+    }
+}
+
+enum AgentActivityRole: String, Equatable, Sendable {
+    case user
+    case agent
+}
+
+enum AgentActivityText {
+    static let maximumLength = 240
+
+    /// The first meaningful line of a prompt or reply, without Markdown
+    /// markers, collapsed to single spaces and capped for transport.
+    static func summaryLine(_ value: String?) -> String? {
+        guard let value else { return nil }
+        for rawLine in value.split(whereSeparator: \.isNewline) {
+            var line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") { continue }
+            while let first = line.first, "#>*-+•".contains(first) {
+                line.removeFirst()
+                line = line.trimmingCharacters(in: .whitespaces)
+            }
+            line = line
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .replacingOccurrences(of: "`", with: "")
+            line = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !line.isEmpty else { continue }
+            if line.count > maximumLength {
+                line = String(line.prefix(maximumLength - 1)) + "…"
+            }
+            return line
+        }
+        return nil
     }
 }
 

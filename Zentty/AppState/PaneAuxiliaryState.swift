@@ -1242,6 +1242,9 @@ struct PaneAuxiliaryState: Equatable, Sendable {
     /// the overlay is docked or re-floated), so shell integration may never
     /// report it running: close prompts ask the terminal (`needsConfirmQuit`).
     var closePromptAsksTerminal = false
+    /// Latest prompt/reply line and when the pane last had agent activity.
+    /// Lives outside `presentation` so normalization never drops it.
+    var activity: PaneActivity?
 
     init(
         raw: PaneRawState = PaneRawState(),

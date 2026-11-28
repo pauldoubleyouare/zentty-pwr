@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class WorklaneSidebarCustomTitleTests: XCTestCase {
-    func test_summary_uses_custom_title_as_primary_and_cwd_as_detail() throws {
+    func test_summary_uses_custom_title_as_primary_without_cwd_detail() throws {
         let paneID = PaneID("pn_a")
         let auxiliary = PaneAuxiliaryState(
             raw: PaneRawState(
@@ -37,7 +37,7 @@ final class WorklaneSidebarCustomTitleTests: XCTestCase {
 
         XCTAssertEqual(paneRow.primaryText, "Nimbu API")
         XCTAssertTrue(paneRow.usesCustomTitle)
-        XCTAssertNotNil(paneRow.detailText)
+        XCTAssertNil(paneRow.detailText)
     }
 
     func test_summary_uses_custom_title_as_primary_for_remote_shell() throws {

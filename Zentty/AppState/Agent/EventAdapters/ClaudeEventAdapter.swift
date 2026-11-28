@@ -45,6 +45,8 @@ struct ClaudeAdapterInput {
     /// `SessionStart` only: `startup`, `resume`, `clear` or `compact`.
     let source: String?
     let model: String?
+    /// `Stop` only: the text of the turn's final assistant message.
+    var lastAssistantMessage: String? = nil
 
     init(
         hookEventName: String,
@@ -96,7 +98,7 @@ extension AgentEventBridge {
             throw AgentStatusPayloadError.invalidHookPayload
         }
 
-        return ClaudeAdapterInput(
+        var input = ClaudeAdapterInput(
             hookEventName: hookEventName,
             sessionID: JSONKeyAccess.firstString(in: json, keys: ["session_id", "sessionId"]),
             message: JSONKeyAccess.firstString(in: json, keys: ["message", "body", "text", "prompt", "error", "description"]),
@@ -116,6 +118,25 @@ extension AgentEventBridge {
             source: JSONKeyAccess.firstString(in: json, keys: ["source"]),
             model: JSONKeyAccess.firstString(in: json, keys: hookEventName == "PostModelSwitch" ? ["to_model"] : ["model"])
         )
+        input.lastAssistantMessage = JSONKeyAccess.firstString(
+            in: json,
+            keys: ["last_assistant_message", "lastAssistantMessage"]
+        )
+        return input
+    }
+
+    /// The conversational line a root hook contributes to the sidebar: the
+    /// prompt on `UserPromptSubmit`, the reply's first line on `Stop`.
+    static func claudeActivity(for input: ClaudeAdapterInput) -> (text: String, role: AgentActivityRole)? {
+        guard input.agentID == nil else { return nil }
+        switch input.hookEventName {
+        case "UserPromptSubmit":
+            return AgentActivityText.summaryLine(input.message).map { ($0, .user) }
+        case "Stop":
+            return AgentActivityText.summaryLine(input.lastAssistantMessage).map { ($0, .agent) }
+        default:
+            return nil
+        }
     }
 
     private static func claudeParseBool(in json: [String: Any], keys: [String]) -> Bool {
@@ -149,8 +170,13 @@ extension AgentEventBridge {
         guard input.agentID == nil, input.hookEventName != "SubagentStart", input.hookEventName != "SubagentStop" else {
             return decorated
         }
+        let activity = claudeActivity(for: input)
         return decorated.map { payload in
             var copy = payload
+            if copy.signalKind == .lifecycle, let activity {
+                copy.activityText = activity.text
+                copy.activityRole = activity.role
+            }
             copy.carriesRootMetadata = true
             copy.agentModel = input.model
             copy.agentMetadataPID = parseAgentPID(from: environment, key: "ZENTTY_CLAUDE_PID")

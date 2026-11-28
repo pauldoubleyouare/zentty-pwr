@@ -439,6 +439,16 @@ extension WorklaneStore {
             return
         }
 
+        if payload.signalKind == .lifecycle,
+           let auxiliaryState = worklane.auxiliaryStateByPaneID[payload.paneID] {
+            worklane.auxiliaryStateByPaneID[payload.paneID]?.activity = PaneActivity.next(
+                after: auxiliaryState.activity,
+                payload: payload,
+                previousState: auxiliaryState.agentStatus?.state,
+                now: Date()
+            )
+        }
+
         if payload.clearsStatus {
             var auxiliaryState = worklane.auxiliaryStateByPaneID[payload.paneID, default: PaneAuxiliaryState()]
             auxiliaryState.agentReducerState = AgentStatusReconciliation.seededReducerState(auxiliaryState.agentReducerState, from: auxiliaryState.agentStatus)

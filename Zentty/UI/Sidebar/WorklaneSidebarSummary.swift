@@ -72,6 +72,8 @@ struct WorklaneSidebarPaneRow: Equatable {
     let serverPorts: [WorklaneSidebarServerPort]
     let isRemotePane: Bool
     let remotePaneLabel: String?
+    /// When the pane last had agent activity; orders the worklane's rows.
+    var activityDate: Date?
 
     init(
         paneID: PaneID,
@@ -129,7 +131,7 @@ struct WorklaneSidebarSummary: Equatable {
     let statusText: String?
     let statusSymbolName: String?
     let detailLines: [WorklaneSidebarDetailLine]
-    let paneRows: [WorklaneSidebarPaneRow]
+    var paneRows: [WorklaneSidebarPaneRow]
     let overflowText: String?
     let attentionState: WorklaneAttentionState?
     let interactionKind: PaneInteractionKind?

@@ -82,6 +82,9 @@ struct AppConfig: Equatable, Sendable {
         var width: CGFloat
         var visibility: SidebarVisibilityMode
         var showOverlays: Bool = true
+        /// Listening-port chips under pane rows. Off in the PWR fork: an
+        /// agent pane's ports are mostly the agent's own, not a dev server.
+        var showServerPorts: Bool = false
     }
 
     struct OpenWith: Equatable, Sendable {
