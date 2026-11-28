@@ -14,6 +14,7 @@ protocol AppActionRouterEnvironment: AnyObject {
     func routeSelectWorklane(position: Int)
     func routeMoveWorklaneUp()
     func routeMoveWorklaneDown()
+    func routeWorklaneCollapse(_ command: WorklaneCollapseCommand)
     func routeFind()
     func routeGlobalFind()
     func routeUseSelectionForFind()
@@ -77,6 +78,8 @@ struct AppActionRouter {
             environment.routeMoveWorklaneUp()
         case .moveWorklaneDown:
             environment.routeMoveWorklaneDown()
+        case .worklaneCollapse(let command):
+            environment.routeWorklaneCollapse(command)
         case .find:
             environment.routeFind()
         case .globalFind:

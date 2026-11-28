@@ -1321,6 +1321,9 @@ final class RootViewController: NSViewController {
         sidebarView.onWorklaneColorChanged = { [weak self] worklaneID, color in
             self?.worklaneStore.setColor(color, on: worklaneID)
         }
+        sidebarView.onWorklaneCollapseToggled = { [weak self] worklaneID in
+            self?.worklaneStore.toggleSidebarCollapsed(on: worklaneID)
+        }
         sidebarView.onWorklaneReorderCommitted = { [weak self] worklaneID, targetIndex in
             self?.worklaneStore.moveWorklane(id: worklaneID, toIndex: targetIndex) ?? false
         }
@@ -3449,6 +3452,17 @@ extension RootViewController: AppActionRouterEnvironment {
 
     func routeMoveWorklaneDown() {
         moveActiveWorklane(by: 1)
+    }
+
+    func routeWorklaneCollapse(_ command: WorklaneCollapseCommand) {
+        switch command {
+        case .toggleActive:
+            worklaneStore.toggleSidebarCollapsed(on: worklaneStore.activeWorklaneID)
+        case .collapseAll:
+            worklaneStore.setAllSidebarCollapsed(true)
+        case .expandAll:
+            worklaneStore.setAllSidebarCollapsed(false)
+        }
     }
 
     func routeFind() {

@@ -8,6 +8,7 @@ final class SidebarWorklaneRowMenuController: NSObject {
     var onWorklaneMoveRequested: ((WorklaneID, SidebarWorklaneMoveDirection) -> Void)?
     var onBookmarkAction: ((WorklaneID, SidebarBookmarkRowAction) -> Void)?
     var onAgentHistoryRequested: ((WorklaneID) -> Void)?
+    var onToggleCollapsedRequested: ((WorklaneID) -> Void)?
     var bookmarkNameLookup: ((UUID) -> String?)?
 
     private var currentWorklaneID: WorklaneID?
@@ -60,7 +61,33 @@ final class SidebarWorklaneRowMenuController: NSObject {
             )
         )
         activeContextPicker = result.activePicker
+        insertCollapseItem(into: result.menu, summary: summary)
         return result.menu
+    }
+
+    /// "Collapse Worklane" / "Expand Worklane" leads the worklane menu. Added
+    /// here rather than in the shared builder so pane-row menus stay as is.
+    private func insertCollapseItem(into menu: NSMenu, summary: WorklaneSidebarSummary?) {
+        guard onToggleCollapsedRequested != nil,
+              let summary,
+              summary.displayPaneRows.isEmpty == false else {
+            return
+        }
+        let isCollapsed = summary.showsCollapsedCard
+        let item = SidebarContextMenu.item(
+            title: isCollapsed ? "Expand Worklane" : "Collapse Worklane",
+            action: #selector(handleToggleCollapsed),
+            target: self,
+            symbolName: isCollapsed ? "chevron.down" : "chevron.right"
+        )
+        menu.insertItem(item, at: 0)
+        menu.insertItem(.separator(), at: 1)
+    }
+
+    @objc
+    private func handleToggleCollapsed() {
+        guard let worklaneID = currentWorklaneID else { return }
+        onToggleCollapsedRequested?(worklaneID)
     }
 
     @objc

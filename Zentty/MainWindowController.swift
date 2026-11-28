@@ -879,6 +879,21 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc
+    func toggleWorklaneCollapsed(_ sender: Any?) {
+        handle(.worklaneCollapse(.toggleActive))
+    }
+
+    @objc
+    func collapseAllWorklanes(_ sender: Any?) {
+        handle(.worklaneCollapse(.collapseAll))
+    }
+
+    @objc
+    func expandAllWorklanes(_ sender: Any?) {
+        handle(.worklaneCollapse(.expandAll))
+    }
+
+    @objc
     func openSettings(_ sender: Any?) {
         handle(.openSettings)
     }

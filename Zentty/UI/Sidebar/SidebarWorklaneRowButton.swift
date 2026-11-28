@@ -19,6 +19,9 @@ final class SidebarWorklaneRowButton: NSButton {
     private let topLabel = SidebarStaticLabel()
     private let topLabelSeparator = NSView()
     private let topLabelHeaderView = NSView()
+    private let collapseControl = SidebarWorklaneCollapseControl()
+    private let collapsedSummaryLabel = SidebarStaticLabel()
+    private let collapsedSummaryContainer = NSView()
     private let primaryTextContainer = SidebarPrimaryTextContainerView()
     private let primaryBaseLabel = SidebarStaticLabel()
     private let primaryLabel = SidebarShimmerTextView()
@@ -111,6 +114,8 @@ final class SidebarWorklaneRowButton: NSButton {
     var onWorklaneMoveRequested: ((WorklaneID, SidebarWorklaneMoveDirection) -> Void)?
     var onBookmarkAction: ((WorklaneID, SidebarBookmarkRowAction) -> Void)?
     var onAgentHistoryRequested: ((WorklaneID) -> Void)?
+    /// Chevron, badge or context-menu toggle of the card's collapsed state.
+    var onToggleCollapsedRequested: ((WorklaneID) -> Void)?
     var bookmarkNameLookup: ((UUID) -> String?)?
     var rightPaneCommandPresentationProvider: (() -> PaneRightCommandPresentation)?
     var moveToWorklaneCatalogProvider: ((PaneID) -> WorklaneDestinationCatalog?)?
@@ -203,6 +208,7 @@ final class SidebarWorklaneRowButton: NSButton {
             lineBreakMode: .byTruncatingTail
         )
         configureTopLabelHeader()
+        configureCollapsedSummaryLabel()
         configureLabel(
             primaryBaseLabel,
             font: ShellMetrics.sidebarPrimaryFont(),
@@ -345,6 +351,7 @@ final class SidebarWorklaneRowButton: NSButton {
         menuController.onWorklaneMoveRequested = onWorklaneMoveRequested
         menuController.onBookmarkAction = onBookmarkAction
         menuController.onAgentHistoryRequested = onAgentHistoryRequested
+        menuController.onToggleCollapsedRequested = onToggleCollapsedRequested
         menuController.bookmarkNameLookup = bookmarkNameLookup
     }
 
@@ -356,7 +363,14 @@ final class SidebarWorklaneRowButton: NSButton {
             return nil
         }
 
-        let activePaneCount = currentSummary?.displayPaneRows.count ?? 0
+        // The chevron/badge toggles the card; it must never select the
+        // worklane or start a row drag, so it wins before the row itself.
+        if collapseControl.isDescendant(of: self), !collapseControl.isHiddenOrHasHiddenAncestor,
+           let hit = collapseControl.hitTest(topLabelHeaderView.convert(point, from: superview)) {
+            return hit
+        }
+
+        let activePaneCount = renderedPaneRowCount
         for paneButton in paneRowButtons.prefix(activePaneCount)
         where paneButton.superview != nil && !paneButton.isHidden {
             let pointInPane = paneButton.convert(point, from: superview)
@@ -368,6 +382,13 @@ final class SidebarWorklaneRowButton: NSButton {
         return self
     }
 
+    /// Pane rows actually on screen: none while the card is collapsed (the
+    /// detached pane buttons keep stale frames and must not take hits).
+    private var renderedPaneRowCount: Int {
+        guard let summary = currentSummary, !summary.showsCollapsedCard else { return 0 }
+        return summary.displayPaneRows.count
+    }
+
     func paneRowHoverChanged(isHovered: Bool) {
         setPaneRowHovered(isHovered, animated: true)
     }
@@ -377,7 +398,7 @@ final class SidebarWorklaneRowButton: NSButton {
         let rowHovered = contains(windowPoint: windowPoint)
         setWorklaneHovered(rowHovered, animated: animated)
 
-        let activePaneCount = currentSummary?.displayPaneRows.count ?? 0
+        let activePaneCount = renderedPaneRowCount
         var anyPaneRowHovered = false
         for (index, paneButton) in paneRowButtons.enumerated() {
             if index < activePaneCount,
@@ -413,7 +434,9 @@ final class SidebarWorklaneRowButton: NSButton {
     /// Only containers currently in the view hierarchy are considered, so stale
     /// containers from previous configurations never produce phantom boundaries.
     func paneRowInsertionBoundaries(in targetView: NSView) -> [PaneInsertionBoundary] {
-        guard let summary = currentSummary, summary.paneRows.isEmpty == false else {
+        guard let summary = currentSummary,
+              summary.paneRows.isEmpty == false,
+              summary.showsCollapsedCard == false else {
             return []
         }
 
@@ -666,7 +689,17 @@ final class SidebarWorklaneRowButton: NSButton {
         currentRenderPlan = renderPlan
         applyTextStackVerticalInsets(renderPlan)
 
-        topLabel.stringValue = summary.topLabel ?? ""
+        topLabel.stringValue = summary.showsCollapsedCard
+            ? summary.collapsedHeaderText
+            : (summary.topLabel ?? "")
+        collapseControl.isHidden = summary.displayPaneRows.isEmpty
+        collapseControl.configure(
+            isCollapsed: summary.showsCollapsedCard,
+            badgeCount: summary.collapsedAttentionBadgeCount
+        )
+        collapsedSummaryLabel.stringValue = summary.showsCollapsedCard
+            ? summary.collapsedSummaryText
+            : ""
         // Align the title with pane-row text (indented inside the pane
         // button); paneless lanes render primary text un-indented, so the
         // title follows suit there.
@@ -710,7 +743,9 @@ final class SidebarWorklaneRowButton: NSButton {
             currentStatusSymbolName = ""
             statusIconView.image = nil
             statusIconView.isHidden = true
-            configurePaneRows(for: renderPlan.paneRows, animated: animated)
+            if summary.showsCollapsedCard == false {
+                configurePaneRows(for: renderPlan.paneRows, animated: animated)
+            }
         }
 
         let groupedViews = contentRenderer.groupedViews(
@@ -959,6 +994,13 @@ final class SidebarWorklaneRowButton: NSButton {
             activeTextColor: activeTextColor,
             theme: currentTheme
         )
+        let secondaryTextColor = SidebarWorklaneRowStyleResolver.detailTextColor(
+            emphasis: .primary,
+            isActive: summary.isActive,
+            theme: currentTheme
+        )
+        collapsedSummaryLabel.textColor = secondaryTextColor
+        collapseControl.applyColors(chevron: secondaryTextColor)
 
         if summary.displayPaneRows.isEmpty {
             let primaryColor = SidebarWorklaneRowStyleResolver.primaryTextColor(
@@ -1027,7 +1069,8 @@ final class SidebarWorklaneRowButton: NSButton {
             applyPaneRowColors(
                 paneRows: summary.displayPaneRows,
                 activeTextColor: activeTextColor,
-                inactiveTextColor: inactiveTextColor
+                inactiveTextColor: inactiveTextColor,
+                suppressesShimmer: summary.showsCollapsedCard
             )
         }
 
@@ -1110,10 +1153,13 @@ final class SidebarWorklaneRowButton: NSButton {
         )
     }
 
+    /// `suppressesShimmer` is set while the card is collapsed: the pane rows
+    /// are off screen, and a shimmering label keeps the shared timer alive.
     private func applyPaneRowColors(
         paneRows: [WorklaneSidebarPaneRow],
         activeTextColor: NSColor,
-        inactiveTextColor: NSColor
+        inactiveTextColor: NSColor,
+        suppressesShimmer: Bool = false
     ) {
         for (index, paneRow) in paneRows.enumerated() {
             guard panePrimaryRows.indices.contains(index),
@@ -1152,7 +1198,7 @@ final class SidebarWorklaneRowButton: NSButton {
             panePrimaryRows[index].applyColors(
                 primaryColor: primaryColor,
                 trailingColor: trailingColor,
-                isShimmering: paneRow.isWorking,
+                isShimmering: paneRow.isWorking && !suppressesShimmer,
                 shimmerColor: SidebarWorklaneRowStyleResolver.shimmerColor(
                     baseTextColor: primaryColor,
                     worklaneColor: currentSummary?.color,
@@ -1186,7 +1232,7 @@ final class SidebarWorklaneRowButton: NSButton {
                 ),
                 trailingTextColor: presentationMode == .adaptive ? trailingColor : nil,
                 progressColor: currentTheme.statusRunning,
-                isShimmering: paneRow.isWorking && paneRow.attentionState == .running,
+                isShimmering: paneRow.isWorking && paneRow.attentionState == .running && !suppressesShimmer,
                 shimmerColor: SidebarWorklaneRowStyleResolver.shimmerColor(
                     baseTextColor: SidebarWorklaneRowStyleResolver.statusShimmerBaseColor(
                         statusColor: currentTheme.statusRunning,
@@ -1237,6 +1283,12 @@ final class SidebarWorklaneRowButton: NSButton {
         topLabelSeparator.wantsLayer = true
         topLabelHeaderView.addSubview(topLabel)
         topLabelHeaderView.addSubview(topLabelSeparator)
+        topLabelHeaderView.addSubview(collapseControl)
+        collapseControl.target = self
+        collapseControl.action = #selector(handleCollapseControlClicked(_:))
+        collapseControl.setContentCompressionResistancePriority(.required, for: .horizontal)
+        collapseControl.setContentHuggingPriority(.required, for: .horizontal)
+        topLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let topLabelLeading = topLabel.leadingAnchor.constraint(
             equalTo: topLabelHeaderView.leadingAnchor,
             constant: ShellMetrics.sidebarPaneButtonHorizontalInset
@@ -1248,7 +1300,18 @@ final class SidebarWorklaneRowButton: NSButton {
                 constant: ShellMetrics.sidebarTopLabelVerticalPadding
             ),
             topLabelLeading,
-            topLabel.trailingAnchor.constraint(equalTo: topLabelHeaderView.trailingAnchor),
+            topLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: collapseControl.leadingAnchor,
+                constant: -SidebarWorklaneCollapseControl.Metrics.spacing
+            ),
+            collapseControl.trailingAnchor.constraint(
+                equalTo: topLabelHeaderView.trailingAnchor,
+                constant: -ShellMetrics.sidebarPaneButtonHorizontalInset
+            ),
+            collapseControl.centerYAnchor.constraint(equalTo: topLabel.centerYAnchor),
+            collapseControl.heightAnchor.constraint(
+                equalToConstant: SidebarWorklaneCollapseControl.Metrics.badgeHeight
+            ),
             topLabelSeparator.topAnchor.constraint(
                 equalTo: topLabel.bottomAnchor,
                 constant: ShellMetrics.sidebarTopLabelSeparatorSpacing
@@ -1265,6 +1328,38 @@ final class SidebarWorklaneRowButton: NSButton {
         ])
     }
 
+    /// The collapsed summary line sits under the title at the title's
+    /// indent (pane-row text indent), one overflow-font line tall.
+    private func configureCollapsedSummaryLabel() {
+        configureLabel(
+            collapsedSummaryLabel,
+            font: ShellMetrics.sidebarOverflowFont(),
+            lineBreakMode: .byTruncatingTail
+        )
+        collapsedSummaryContainer.translatesAutoresizingMaskIntoConstraints = false
+        collapsedSummaryContainer.addSubview(collapsedSummaryLabel)
+        NSLayoutConstraint.activate([
+            collapsedSummaryLabel.leadingAnchor.constraint(
+                equalTo: collapsedSummaryContainer.leadingAnchor,
+                constant: ShellMetrics.sidebarPaneButtonHorizontalInset
+            ),
+            collapsedSummaryLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: collapsedSummaryContainer.trailingAnchor,
+                constant: -ShellMetrics.sidebarPaneButtonHorizontalInset
+            ),
+            collapsedSummaryLabel.centerYAnchor.constraint(equalTo: collapsedSummaryContainer.centerYAnchor),
+            collapsedSummaryContainer.heightAnchor.constraint(
+                equalToConstant: ShellMetrics.sidebarOverflowLineHeight
+            ),
+        ])
+    }
+
+    @objc
+    private func handleCollapseControlClicked(_ sender: Any?) {
+        guard let worklaneID else { return }
+        onToggleCollapsedRequested?(worklaneID)
+    }
+
     private func contentLabels() -> SidebarWorklaneRowContentRenderer.Labels {
         SidebarWorklaneRowContentRenderer.Labels(
             topLabel: topLabelHeaderView,
@@ -1272,7 +1367,8 @@ final class SidebarWorklaneRowButton: NSButton {
             contextPrefixLabel: contextPrefixLabel,
             statusContentStack: statusContentStack,
             detailLabels: detailLabels,
-            overflowLabel: overflowLabel
+            overflowLabel: overflowLabel,
+            collapsedSummaryLabel: collapsedSummaryContainer
         )
     }
 
@@ -1345,6 +1441,8 @@ final class SidebarWorklaneRowButton: NSButton {
             paneRowContainers: paneRowContainers,
             tintLayer: chrome.tintLayer,
             topLabelSeparator: topLabelSeparator,
+            collapseControl: collapseControl,
+            collapsedSummaryLabel: collapsedSummaryLabel,
             setHovered: { [weak self] hovered in
                 self?.isHovered = hovered
                 self?.applyCurrentAppearance(animated: false)

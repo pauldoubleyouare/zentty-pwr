@@ -38,6 +38,9 @@ enum AppCommandID: String, CaseIterable, Equatable, Hashable, Sendable {
     case selectWorklane9 = "worklane.select_9"
     case worklaneMoveUp = "worklane.move_up"
     case worklaneMoveDown = "worklane.move_down"
+    case toggleWorklaneCollapsed = "worklane.toggle_collapsed"
+    case collapseAllWorklanes = "worklane.collapse_all"
+    case expandAllWorklanes = "worklane.expand_all"
     case find = "pane.search.find"
     case globalFind = "window.search.find"
     case useSelectionForFind = "pane.search.selection"
@@ -162,6 +165,7 @@ enum AppAction: Equatable, Sendable {
     case selectWorklane(position: Int)
     case moveWorklaneUp
     case moveWorklaneDown
+    case worklaneCollapse(WorklaneCollapseCommand)
     case find
     case globalFind
     case useSelectionForFind
@@ -196,6 +200,13 @@ enum AppAction: Equatable, Sendable {
     case reloadConfig
     case openBookmarksPopover
     case showAgentHistory
+}
+
+/// Sidebar card collapse commands. `toggleActive` acts on the active worklane.
+enum WorklaneCollapseCommand: Equatable, Sendable {
+    case toggleActive
+    case collapseAll
+    case expandAll
 }
 
 enum AppMenuSection: String, CaseIterable {
@@ -368,6 +379,45 @@ enum AppCommandRegistry {
             defaultShortcut: .init(key: .downArrow, modifiers: [.command, .control]),
             action: .moveWorklaneDown,
             menuItem: nil
+        ),
+        AppCommandDefinition(
+            id: .toggleWorklaneCollapsed,
+            title: "Toggle Worklane Collapsed",
+            category: .worklanes,
+            defaultShortcut: nil,
+            action: .worklaneCollapse(.toggleActive),
+            menuItem: AppCommandMenuItem(
+                section: .view,
+                title: "Toggle Worklane Collapsed",
+                selector: #selector(MainWindowController.toggleWorklaneCollapsed(_:)),
+                systemImageName: "chevron.up.chevron.down"
+            )
+        ),
+        AppCommandDefinition(
+            id: .collapseAllWorklanes,
+            title: "Collapse All Worklanes",
+            category: .worklanes,
+            defaultShortcut: nil,
+            action: .worklaneCollapse(.collapseAll),
+            menuItem: AppCommandMenuItem(
+                section: .view,
+                title: "Collapse All Worklanes",
+                selector: #selector(MainWindowController.collapseAllWorklanes(_:)),
+                systemImageName: "rectangle.compress.vertical"
+            )
+        ),
+        AppCommandDefinition(
+            id: .expandAllWorklanes,
+            title: "Expand All Worklanes",
+            category: .worklanes,
+            defaultShortcut: nil,
+            action: .worklaneCollapse(.expandAll),
+            menuItem: AppCommandMenuItem(
+                section: .view,
+                title: "Expand All Worklanes",
+                selector: #selector(MainWindowController.expandAllWorklanes(_:)),
+                systemImageName: "rectangle.expand.vertical"
+            )
         ),
         AppCommandDefinition(
             id: .find,
@@ -1189,6 +1239,9 @@ enum AppCommandRegistry {
             .command(.openBookmarksPopover),
             .command(.showAgentHistory),
             .command(.toggleSidebar),
+            .command(.toggleWorklaneCollapsed),
+            .command(.collapseAllWorklanes),
+            .command(.expandAllWorklanes),
             .separator,
             .command(.splitHorizontally),
             .command(.splitVertically),
@@ -1283,6 +1336,12 @@ extension AppCommandDefinition {
             "Move the active worklane up in the sidebar."
         case .worklaneMoveDown:
             "Move the active worklane down in the sidebar."
+        case .toggleWorklaneCollapsed:
+            "Collapse the active worklane's sidebar card to one summary line, or expand it."
+        case .collapseAllWorklanes:
+            "Collapse every worklane card in the sidebar to its title and one summary line."
+        case .expandAllWorklanes:
+            "Expand every collapsed worklane card in the sidebar."
         case .find:
             "Open find in the focused pane."
         case .globalFind:
@@ -1436,6 +1495,10 @@ extension AppCommandDefinition {
                 .lowercased()
         case .showAgentHistory:
             [title, detailDescription, "history sessions resume find session past conversations"]
+                .joined(separator: " ")
+                .lowercased()
+        case .toggleWorklaneCollapsed, .collapseAllWorklanes, .expandAllWorklanes:
+            [title, detailDescription, "collapse expand fold unfold sidebar card worklane"]
                 .joined(separator: " ")
                 .lowercased()
         case .forkAgentConversation:

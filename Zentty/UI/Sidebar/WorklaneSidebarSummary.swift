@@ -140,6 +140,9 @@ struct WorklaneSidebarSummary: Equatable {
     let isActive: Bool
     let color: WorklaneColor?
     let bookmarkOriginID: UUID?
+    /// Mirrors `WorklaneState.isSidebarCollapsed`; part of the summary so the
+    /// sidebar's summary diff re-renders the card when it flips.
+    let isSidebarCollapsed: Bool
 
     var title: String { topLabel ?? "" }
     var contextText: String {
@@ -174,7 +177,8 @@ struct WorklaneSidebarSummary: Equatable {
         isWorking: Bool = false,
         isActive: Bool,
         color: WorklaneColor? = nil,
-        bookmarkOriginID: UUID? = nil
+        bookmarkOriginID: UUID? = nil,
+        isSidebarCollapsed: Bool = false
     ) {
         self.worklaneID = worklaneID
         self.badgeText = badgeText
@@ -197,5 +201,73 @@ struct WorklaneSidebarSummary: Equatable {
         self.isActive = isActive
         self.color = color
         self.bookmarkOriginID = bookmarkOriginID
+        self.isSidebarCollapsed = isSidebarCollapsed
+    }
+}
+
+// MARK: - Collapsed card
+
+extension WorklaneSidebarSummary {
+    /// Attention states that mean "go look at this pane": waiting on input
+    /// or approval, stopped early, or an agent reply not yet seen (ready /
+    /// check back). Same set the attention notifications fire for. The
+    /// focused pane's ready state is already cleared upstream, so a reply
+    /// Paul is looking at never counts.
+    private static let needsYouAttentionStates: Set<WorklaneAttentionState> = [
+        .needsInput, .unresolvedStop, .ready, .checkBack,
+    ]
+
+    static func paneNeedsYou(_ row: WorklaneSidebarPaneRow) -> Bool {
+        if row.interactionKind != nil {
+            return true
+        }
+        guard let attentionState = row.attentionState else {
+            return false
+        }
+        return needsYouAttentionStates.contains(attentionState)
+    }
+
+    /// True when the card renders as header + one summary line. A worklane
+    /// with no pane rows keeps its normal layout.
+    var showsCollapsedCard: Bool {
+        isSidebarCollapsed && !displayPaneRows.isEmpty
+    }
+
+    var needsYouPaneCount: Int {
+        displayPaneRows.filter(Self.paneNeedsYou).count
+    }
+
+    /// Working panes that don't also need Paul, so no pane counts twice.
+    var workingPaneCount: Int {
+        displayPaneRows.filter { $0.isWorking && !Self.paneNeedsYou($0) }.count
+    }
+
+    /// Red header pill count: only on a collapsed card, only when nonzero.
+    var collapsedAttentionBadgeCount: Int? {
+        guard showsCollapsedCard else { return nil }
+        let count = needsYouPaneCount
+        return count > 0 ? count : nil
+    }
+
+    /// The header title on a collapsed card. Untitled worklanes fall back to
+    /// their primary text so the card never collapses to an empty header.
+    var collapsedHeaderText: String {
+        WorklaneContextFormatter.trimmed(topLabel) ?? primaryText
+    }
+
+    /// "4 panes · 1 working · 2 need you". Zero parts are omitted; the pane
+    /// count always shows.
+    var collapsedSummaryText: String {
+        let paneCount = displayPaneRows.count
+        var parts = ["\(paneCount) \(paneCount == 1 ? "pane" : "panes")"]
+        let working = workingPaneCount
+        if working > 0 {
+            parts.append("\(working) working")
+        }
+        let needsYou = needsYouPaneCount
+        if needsYou > 0 {
+            parts.append("\(needsYou) \(needsYou == 1 ? "needs" : "need") you")
+        }
+        return parts.joined(separator: " · ")
     }
 }
