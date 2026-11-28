@@ -50,6 +50,9 @@ struct WorklaneState: Equatable, Sendable {
     /// The float that owns focus when it is `.floating` and floats are shown;
     /// otherwise focus falls back to the strip (see `focusedPaneID`).
     var focusedFloatID: PaneID?
+    /// Sidebar-only: the worklane card shows its header plus one summary
+    /// line instead of a row per pane. Persisted in the restore recipe.
+    var isSidebarCollapsed = false
 
     init(
         id: WorklaneID,

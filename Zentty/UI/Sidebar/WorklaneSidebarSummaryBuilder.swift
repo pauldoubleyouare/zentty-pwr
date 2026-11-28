@@ -236,7 +236,8 @@ enum WorklaneSidebarSummaryBuilder {
             isWorking: isWorking,
             isActive: isActive,
             color: worklane.color,
-            bookmarkOriginID: worklane.bookmarkOriginID
+            bookmarkOriginID: worklane.bookmarkOriginID,
+            isSidebarCollapsed: worklane.isSidebarCollapsed
         )
     }
 
@@ -1219,7 +1220,8 @@ enum WorklaneSidebarSummaryBuilder {
                 isWorking: summary.isWorking,
                 isActive: summary.isActive,
                 color: summary.color,
-                bookmarkOriginID: summary.bookmarkOriginID
+                bookmarkOriginID: summary.bookmarkOriginID,
+                isSidebarCollapsed: summary.isSidebarCollapsed
             )
         }
     }

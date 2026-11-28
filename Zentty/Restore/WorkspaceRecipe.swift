@@ -166,6 +166,10 @@ struct WorkspaceRecipe: Codable, Equatable, Sendable {
         var floatingPanes: [FloatingPane]? = nil
         var floatsHidden: Bool? = nil
         var focusedFloatID: String? = nil
+        /// Sidebar card collapsed to its header + summary line. Optional and
+        /// additive: nil (older recipes, or expanded) imports as expanded,
+        /// so no schema bump.
+        var sidebarCollapsed: Bool? = nil
     }
 
     struct Column: Codable, Equatable, Sendable {
@@ -225,7 +229,8 @@ enum WorkspaceRecipeExporter {
             bookmarkOriginID: worklane.bookmarkOriginID?.uuidString,
             floatingPanes: floats.floatingPanes,
             floatsHidden: floats.floatsHidden,
-            focusedFloatID: floats.focusedFloatID
+            focusedFloatID: floats.focusedFloatID,
+            sidebarCollapsed: worklane.isSidebarCollapsed ? true : nil
         )
     }
 
@@ -534,7 +539,7 @@ enum WorkspaceRecipeImporter {
         )
         let floatsHidden = !floatingPanes.isEmpty && recipe.floatsHidden == true
 
-        return WorklaneState(
+        var worklane = WorklaneState(
             id: worklaneID,
             title: recipe.title,
             paneStripState: PaneStripState(
@@ -555,6 +560,8 @@ enum WorkspaceRecipeImporter {
                 floatsHidden: floatsHidden
             )
         )
+        worklane.isSidebarCollapsed = recipe.sidebarCollapsed == true
+        return worklane
     }
 
     private static func makeColumn(

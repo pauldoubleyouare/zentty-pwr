@@ -69,7 +69,9 @@ struct SidebarWorklaneRowRenderPlan: Equatable {
             for: summary,
             availableWidth: availableWidth
         )
-        paneRows = summary.displayPaneRows.map { paneRow in
+        // A collapsed card renders no pane rows; skip their measurement.
+        let renderedPaneRows = summary.showsCollapsedCard ? [] : summary.displayPaneRows
+        paneRows = renderedPaneRows.map { paneRow in
             let presentationMode = SidebarWorklaneRowLayout.paneRowPresentationMode(
                 for: paneRow,
                 availableWidth: availableWidth

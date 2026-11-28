@@ -18,6 +18,7 @@ final class AppActionRouterTests: XCTestCase {
             (.selectWorklane(position: 7), "routeSelectWorklane"),
             (.moveWorklaneUp, "routeMoveWorklaneUp"),
             (.moveWorklaneDown, "routeMoveWorklaneDown"),
+            (.worklaneCollapse(.toggleActive), "routeWorklaneCollapse"),
             (.find, "routeFind"),
             (.globalFind, "routeGlobalFind"),
             (.useSelectionForFind, "routeUseSelectionForFind"),
@@ -107,6 +108,9 @@ private final class MockEnvironment: AppActionRouterEnvironment {
     }
     func routeMoveWorklaneUp() { calls.append("routeMoveWorklaneUp") }
     func routeMoveWorklaneDown() { calls.append("routeMoveWorklaneDown") }
+    func routeWorklaneCollapse(_ command: WorklaneCollapseCommand) {
+        calls.append("routeWorklaneCollapse")
+    }
     func routeFind() { calls.append("routeFind") }
     func routeGlobalFind() { calls.append("routeGlobalFind") }
     func routeUseSelectionForFind() { calls.append("routeUseSelectionForFind") }

@@ -21,6 +21,8 @@ enum WorklaneRowTextRow: Equatable {
     case context
     case detail(Int)
     case overflow
+    /// Collapsed card only: "4 panes · 1 working · 2 need you".
+    case collapsedSummary
 }
 
 enum SidebarWorklaneRowContentGroup: Equatable {
@@ -135,7 +137,10 @@ struct WorklaneRowLayoutMetrics: Equatable {
             }
         }
 
-        var total = paneIndices.isEmpty ? verticalPadding : paneVerticalPadding
+        // A collapsed card keeps the pane-card insets so its header does not
+        // shift when the card toggles.
+        let usesPaneInsets = !paneIndices.isEmpty || visibleRows.contains(.collapsedSummary)
+        var total = usesPaneInsets ? paneVerticalPadding : verticalPadding
         for row in visibleRows {
             total += lineHeight(for: row)
         }
@@ -173,6 +178,8 @@ struct WorklaneRowLayoutMetrics: Equatable {
         case .detail:
             return detailLineHeight
         case .overflow:
+            return overflowLineHeight
+        case .collapsedSummary:
             return overflowLineHeight
         }
     }
@@ -215,6 +222,9 @@ struct SidebarWorklaneRowLayout: Equatable {
         for summary: WorklaneSidebarSummary,
         availableWidth: CGFloat? = nil
     ) -> WorklaneRowMode {
+        if summary.showsCollapsedCard {
+            return .expanded
+        }
         if summary.displayPaneRows.isEmpty == false {
             return summary.displayPaneRows.count > 1
                 || hasVisibleText(summary.topLabel)
@@ -280,6 +290,11 @@ struct SidebarWorklaneRowLayout: Equatable {
         toggledTaskListPaneIDs: Set<PaneID> = [],
         agentLists: AppConfig.AgentLists = .default
     ) -> [WorklaneRowTextRow] {
+        if summary.showsCollapsedCard {
+            // Header (title, else primary text) + one summary line. The
+            // header always shows here: it carries the chevron and badge.
+            return [.topLabel, .collapsedSummary]
+        }
         if summary.displayPaneRows.isEmpty == false {
             var rows: [WorklaneRowTextRow] = []
 
@@ -765,7 +780,10 @@ private extension WorklaneRowLayoutMetrics {
             }
         }
 
-        var total = paneIndices.isEmpty ? verticalPadding : paneVerticalPadding
+        // A collapsed card keeps the pane-card insets so its header does not
+        // shift when the card toggles.
+        let usesPaneInsets = !paneIndices.isEmpty || visibleRows.contains(.collapsedSummary)
+        var total = usesPaneInsets ? paneVerticalPadding : verticalPadding
         for row in visibleRows {
             total += lineHeight(for: row, summary: summary, availableWidth: availableWidth)
         }

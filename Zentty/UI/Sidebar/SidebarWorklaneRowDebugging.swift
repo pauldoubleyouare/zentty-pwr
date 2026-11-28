@@ -151,6 +151,8 @@ struct SidebarWorklaneRowDebugAccess {
     let paneRowContainers: [SidebarInsetContainerView]
     let tintLayer: CALayer
     let topLabelSeparator: NSView
+    let collapseControl: SidebarWorklaneCollapseControl
+    let collapsedSummaryLabel: SidebarStaticLabel
     let setHovered: (Bool) -> Void
     let setStatusProgressRevealVisible: (Bool, Bool) -> Void
 }

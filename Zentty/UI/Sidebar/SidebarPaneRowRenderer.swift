@@ -260,6 +260,7 @@ final class SidebarWorklaneRowContentRenderer {
         let statusContentStack: NSView
         let detailLabels: [NSView]
         let overflowLabel: NSView
+        let collapsedSummaryLabel: NSView
     }
 
     struct PaneRows {
@@ -376,6 +377,8 @@ final class SidebarWorklaneRowContentRenderer {
             labels.detailLabels[index]
         case .overflow:
             labels.overflowLabel
+        case .collapsedSummary:
+            labels.collapsedSummaryLabel
         }
     }
 }

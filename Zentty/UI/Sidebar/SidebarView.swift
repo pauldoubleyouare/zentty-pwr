@@ -209,6 +209,7 @@ final class SidebarView: NSView {
     var onRunRestoredCommandRequested: ((WorklaneID, PaneID) -> Void)?
     var onToggleUnreadRequested: ((PaneID) -> Void)?
     var onWorklaneColorChanged: ((WorklaneID, WorklaneColor?) -> Void)?
+    var onWorklaneCollapseToggled: ((WorklaneID) -> Void)?
     var onWorklaneReorderCommitted: ((WorklaneID, Int) -> Bool)?
     /// A pane row was dragged to a new slot. The outcome is the same value the
     /// canvas pane drag produces, so both affordances land on one mutation.
@@ -761,6 +762,9 @@ final class SidebarView: NSView {
         }
         button.onWorklaneColorChanged = { [weak self] id, color in
             self?.onWorklaneColorChanged?(id, color)
+        }
+        button.onToggleCollapsedRequested = { [weak self] id in
+            self?.onWorklaneCollapseToggled?(id)
         }
         button.onWorklaneDragRequested = { [weak self] button, event in
             self?.beginWorklaneDrag(button: button, event: event) ?? false
