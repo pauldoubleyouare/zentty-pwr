@@ -8,7 +8,8 @@ final class WorklaneColorMenuItemView: NSView {
         static let gridHorizontalInset: CGFloat = 14
         static let gridVerticalInset: CGFloat = 12
         static let columns = 6
-        static let rows = 2
+        /// Derived, so adding a color grows the grid instead of clipping it.
+        static let rows = (WorklaneColor.allCases.count + columns - 1) / columns
         static let separatorHeight: CGFloat = 1
         static let resetRowHeight: CGFloat = 28
         static let resetHorizontalInset: CGFloat = 12
@@ -177,14 +178,17 @@ final class WorklaneColorMenuItemView: NSView {
         let newRow = currentRow + deltaRow
         let newColumn = currentColumn + deltaColumn
 
-        if newRow >= Metric.rows {
+        let candidate = newRow * Metric.columns + newColumn
+
+        // Down out of the last swatch in a column lands on Reset, including a
+        // column that stops short on a partial last row.
+        if deltaRow > 0, newRow >= Metric.rows || candidate >= swatches.count {
             hasFocusedOnReset = true
             refreshFocusIndicator()
             return
         }
 
         guard newRow >= 0, newColumn >= 0, newColumn < Metric.columns else { return }
-        let candidate = newRow * Metric.columns + newColumn
         guard candidate >= 0, candidate < swatches.count else { return }
         focusedIndex = candidate
         refreshFocusIndicator()
