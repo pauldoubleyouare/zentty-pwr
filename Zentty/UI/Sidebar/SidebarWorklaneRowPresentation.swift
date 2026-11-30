@@ -49,10 +49,10 @@ struct SidebarWorklaneRowRenderPlan: Equatable {
         rowHeight = layout.rowHeight
         textStackTopInset = summary.displayPaneRows.isEmpty
             ? ShellMetrics.sidebarRowTopInset
-            : ShellMetrics.sidebarPaneRowVerticalInset
+            : ShellMetrics.sidebarPaneCardTopInset
         textStackBottomInset = summary.displayPaneRows.isEmpty
             ? -ShellMetrics.sidebarRowBottomInset
-            : -ShellMetrics.sidebarPaneRowVerticalInset
+            : -ShellMetrics.sidebarPaneCardBottomInset
         statusDisplayText = SidebarStatusResolver.resolveDisplayStatusText(
             statusText: summary.statusText,
             attentionState: summary.attentionState,
@@ -86,18 +86,9 @@ struct SidebarWorklaneRowRenderPlan: Equatable {
             return PaneRow(
                 row: paneRow,
                 presentationMode: presentationMode,
-                statusDisplayText: SidebarStatusResolver.resolveDisplayStatusText(
-                    statusText: paneRow.statusText,
-                    attentionState: paneRow.attentionState,
-                    interactionKind: paneRow.interactionKind,
-                    interactionLabel: paneRow.interactionLabel
-                ),
-                statusSymbolName: SidebarStatusResolver.resolveStatusSymbolName(
-                    statusSymbolName: paneRow.statusSymbolName,
-                    attentionState: paneRow.attentionState,
-                    interactionKind: paneRow.interactionKind,
-                    interactionSymbolName: paneRow.interactionSymbolName
-                ),
+                statusDisplayText: SidebarWorklaneRowLayout.paneStatusTextBesideMark(paneRow) ?? "",
+                // The leading status mark replaces the status symbol.
+                statusSymbolName: "",
                 statusTrailingLayout: statusTrailingLayout,
                 statusLineCount: SidebarWorklaneRowLayout.paneRowStatusLineCount(
                     for: paneRow,

@@ -48,7 +48,7 @@ final class SidebarWorklaneRowRenderPlanTests: XCTestCase {
         XCTAssertEqual(wide.paneRows.first?.presentationMode, .inline)
         XCTAssertEqual(narrow.paneRows.first?.presentationMode, .adaptive)
         XCTAssertFalse(wide.paneRows.first?.statusTrailingLayout.isVisible ?? true)
-        XCTAssertEqual(narrow.paneRows.first?.statusDisplayText, "Running")
+        XCTAssertEqual(narrow.paneRows.first?.statusDisplayText, "", "the working mark already says Running")
         XCTAssertEqual(narrow.paneRows.first?.statusSymbolName, "")
     }
 

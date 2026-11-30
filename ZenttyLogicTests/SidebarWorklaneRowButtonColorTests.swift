@@ -151,76 +151,49 @@ final class SidebarWorklaneRowButtonColorTests: AppKitTestCase {
         XCTAssertEqual(row.debugSnapshotForTesting.statusTextColor.srgbClamped, theme.statusRunning.srgbClamped)
     }
 
-    func test_colored_worklane_focused_pane_title_shimmer_is_desaturated_while_status_stays_semantic() throws {
+    func test_colored_worklane_working_pane_title_stays_neutral_and_the_mark_carries_the_state() throws {
         let row = makeRow(width: 320, height: 110)
         let theme = darkTheme(foreground: "#F0F3F6")
 
         row.configure(
-            with: makeSummary(
-                color: .pink,
-                paneRows: [
-                    WorklaneSidebarPaneRow(
-                        paneID: PaneID("pane-agent"),
-                        primaryText: "Claude Code",
-                        trailingText: "main",
-                        detailText: ".../zentty",
-                        statusText: "Running",
-                        attentionState: .running,
-                        isFocused: true,
-                        isWorking: true
-                    ),
-                ],
-                isWorking: true
-            ),
+            with: makeSummary(color: .pink, paneRows: [makePaneRow(isFocused: true)], isWorking: true),
             theme: theme,
             animated: false
         )
 
-        let base = try XCTUnwrap(hsbComponents(WorklaneColor.pink.tint(alpha: 1)))
-        let expectedStatus = try XCTUnwrap(hsbComponents(statusShimmerBaseColor(theme)))
-        let primaryShimmer = try XCTUnwrap(row.debugSnapshotForTesting.firstPanePrimaryShimmerColor)
-        let statusShimmer = try XCTUnwrap(row.debugSnapshotForTesting.firstPaneStatusShimmerColor)
-        let primaryComponents = try XCTUnwrap(hsbComponents(primaryShimmer))
-
-        XCTAssertEqual(primaryComponents.hue, base.hue, accuracy: 0.02)
-        XCTAssertLessThan(primaryComponents.saturation, base.saturation)
-        XCTAssertLessThan(primaryShimmer.srgbClamped.alphaComponent, statusShimmer.srgbClamped.alphaComponent)
-        XCTAssertEqual(try XCTUnwrap(hsbComponents(statusShimmer)).hue, expectedStatus.hue, accuracy: 0.02)
-        XCTAssertEqual(row.debugSnapshotForTesting.firstPaneStatusTextColor?.srgbClamped, theme.statusRunning.srgbClamped)
+        let palette = SidebarWorklaneRowStyleResolver.paneCardPalette(
+            worklaneColor: .pink,
+            isActive: false,
+            isHovered: false,
+            isPaneRowHovered: false,
+            theme: theme
+        )
+        let snapshot = row.debugSnapshotForTesting
+        assertColorsEqual(try XCTUnwrap(snapshot.firstPanePrimaryTextColor), palette.paneTitle)
+        XCTAssertEqual(row.debugAccessForTesting.panePrimaryRows.first?.isShimmeringForTesting, false)
+        XCTAssertEqual(row.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .working)
     }
 
-    func test_colored_worklane_unfocused_pane_title_shimmer_is_much_more_neutral_than_focused_title() throws {
+    func test_pane_title_color_does_not_change_with_focus() throws {
         let focusedRow = makeRow(width: 320, height: 110)
         let unfocusedRow = makeRow(width: 320, height: 110)
         let theme = darkTheme(foreground: "#F0F3F6")
 
         focusedRow.configure(
-            with: makeSummary(
-                color: .pink,
-                paneRows: [makePaneRow(isFocused: true)],
-                isWorking: true
-            ),
+            with: makeSummary(color: .pink, paneRows: [makePaneRow(isFocused: true)], isWorking: true),
             theme: theme,
             animated: false
         )
         unfocusedRow.configure(
-            with: makeSummary(
-                color: .pink,
-                paneRows: [makePaneRow(isFocused: false)],
-                isWorking: true
-            ),
+            with: makeSummary(color: .pink, paneRows: [makePaneRow(isFocused: false)], isWorking: true),
             theme: theme,
             animated: false
         )
 
-        let focusedShimmer = try XCTUnwrap(focusedRow.debugSnapshotForTesting.firstPanePrimaryShimmerColor)
-        let unfocusedShimmer = try XCTUnwrap(unfocusedRow.debugSnapshotForTesting.firstPanePrimaryShimmerColor)
-        let focused = try XCTUnwrap(hsbComponents(focusedShimmer))
-        let unfocused = try XCTUnwrap(hsbComponents(unfocusedShimmer))
-
-        XCTAssertLessThan(unfocused.saturation, focused.saturation)
-        XCTAssertLessThan(unfocused.brightness, focused.brightness)
-        XCTAssertLessThan(unfocusedShimmer.srgbClamped.alphaComponent, focusedShimmer.srgbClamped.alphaComponent)
+        assertColorsEqual(
+            try XCTUnwrap(focusedRow.debugSnapshotForTesting.firstPanePrimaryTextColor),
+            try XCTUnwrap(unfocusedRow.debugSnapshotForTesting.firstPanePrimaryTextColor)
+        )
     }
 
     // MARK: - Vivid selected-row per-worklane color
@@ -311,7 +284,7 @@ final class SidebarWorklaneRowButtonColorTests: AppKitTestCase {
 
     // MARK: - Worklane group border
 
-    func test_group_border_is_lane_colored_and_thick_enough_to_fence_the_card() throws {
+    func test_group_border_is_lane_colored_at_the_mockup_weight() throws {
         let theme = makeTheme(dark: true, emphasis: .subtle)
         let border = SidebarWorklaneRowStyleResolver.groupBorder(
             worklaneColor: .cyan,
@@ -325,11 +298,10 @@ final class SidebarWorklaneRowButtonColorTests: AppKitTestCase {
 
         let laneHue = try XCTUnwrap(hsbComponents(WorklaneColor.cyan.tint(alpha: 1))).hue
         XCTAssertEqual(try XCTUnwrap(hsbComponents(border.color)).hue, laneHue, accuracy: 0.02)
-        XCTAssertGreaterThanOrEqual(border.width, 2)
-        XCTAssertLessThanOrEqual(border.width, 3)
+        XCTAssertEqual(border.width, 1.5, accuracy: 0.001)
     }
 
-    func test_group_border_gains_weight_and_opacity_as_the_lane_activates() {
+    func test_group_border_gains_opacity_as_the_lane_activates() {
         let theme = makeTheme(dark: true, emphasis: .subtle)
         func border(isActive: Bool, isHovered: Bool) -> SidebarWorklaneRowStyleResolver.GroupBorder {
             SidebarWorklaneRowStyleResolver.groupBorder(
@@ -350,7 +322,7 @@ final class SidebarWorklaneRowButtonColorTests: AppKitTestCase {
         XCTAssertLessThan(idle.color.alphaComponent, hovered.color.alphaComponent)
         XCTAssertLessThan(hovered.color.alphaComponent, active.color.alphaComponent)
         XCTAssertEqual(idle.width, hovered.width)
-        XCTAssertGreaterThan(active.width, idle.width)
+        XCTAssertEqual(active.width, idle.width, "the card keeps one weight; opacity carries the state")
     }
 
     func test_uncolored_lane_still_gets_a_group_weight_fence_from_the_theme() {
@@ -491,23 +463,110 @@ final class SidebarWorklaneRowButtonColorTests: AppKitTestCase {
 
     // MARK: - Lane header tie-in
 
-    func test_header_rule_carries_the_lane_hue() throws {
+    func test_pane_card_lane_title_carries_the_lane_hue_and_clears_aa() throws {
+        for color in WorklaneColor.allCases {
+            for dark in [true, false] {
+                let theme = makeTheme(dark: dark, emphasis: .subtle)
+                let surface = SidebarWorklaneRowStyleResolver.paneCardSurface(
+                    worklaneColor: color,
+                    isActive: false,
+                    isHovered: false,
+                    isPaneRowHovered: false,
+                    theme: theme
+                )
+                let title = SidebarWorklaneRowStyleResolver.paneCardPalette(
+                    worklaneColor: color,
+                    isActive: false,
+                    isHovered: false,
+                    isPaneRowHovered: false,
+                    theme: theme
+                ).laneTitle
+                let laneHue = SidebarWorklaneRowStyleResolver.resolved(color.tint(alpha: 1), for: theme)
+
+                XCTAssertGreaterThanOrEqual(
+                    title.contrastRatio(against: surface),
+                    4.5,
+                    "Lane \(color.rawValue) (dark=\(dark)) title must clear WCAG AA on its card"
+                )
+                XCTAssertEqual(
+                    try XCTUnwrap(hsbComponents(title)).hue,
+                    try XCTUnwrap(hsbComponents(laneHue)).hue,
+                    accuracy: 0.03,
+                    "Lane \(color.rawValue) (dark=\(dark)) title must keep the lane hue"
+                )
+            }
+        }
+    }
+
+    func test_pane_card_text_greys_clear_aa_on_the_tinted_card() {
+        for color in [WorklaneColor?.none] + WorklaneColor.allCases.map(Optional.some) {
+            for dark in [true, false] {
+                for isActive in [false, true] {
+                    let theme = makeTheme(dark: dark, emphasis: .subtle)
+                    let surface = SidebarWorklaneRowStyleResolver.paneCardSurface(
+                        worklaneColor: color,
+                        isActive: isActive,
+                        isHovered: false,
+                        isPaneRowHovered: false,
+                        theme: theme
+                    )
+                    let palette = SidebarWorklaneRowStyleResolver.paneCardPalette(
+                        worklaneColor: color,
+                        isActive: isActive,
+                        isHovered: false,
+                        isPaneRowHovered: false,
+                        theme: theme
+                    )
+                    let texts: [(String, NSColor)] = [
+                        ("paneTitle", palette.paneTitle),
+                        ("idlePaneTitle", palette.idlePaneTitle),
+                        ("activity", palette.activity),
+                        ("userPrompt", palette.userPrompt),
+                        ("time", palette.time),
+                        ("needsYouTime", palette.needsYouTime),
+                        ("paneCount", palette.paneCount),
+                        ("collapsedSummary", palette.collapsedSummary),
+                    ]
+                    for (name, text) in texts {
+                        XCTAssertGreaterThanOrEqual(
+                            text.contrastRatio(against: surface),
+                            4.5,
+                            "\(name) on lane \(color?.rawValue ?? "none") (dark=\(dark), active=\(isActive))"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    func test_pane_card_greys_step_down_from_title_to_activity() {
         let theme = makeTheme(dark: true, emphasis: .subtle)
-        let rule = SidebarWorklaneRowStyleResolver.headerRuleColor(
-            worklaneColor: .amber,
+        let palette = SidebarWorklaneRowStyleResolver.paneCardPalette(
+            worklaneColor: .teal,
+            isActive: false,
+            isHovered: false,
+            isPaneRowHovered: false,
             theme: theme
         )
 
-        let laneHue = try XCTUnwrap(hsbComponents(WorklaneColor.amber.tint(alpha: 1))).hue
-        XCTAssertEqual(try XCTUnwrap(hsbComponents(rule)).hue, laneHue, accuracy: 0.02)
-        XCTAssertEqual(rule.alphaComponent, WorklaneColor.Alpha.headerRule, accuracy: 0.001)
+        XCTAssertGreaterThan(palette.paneTitle.perceivedLuminance, palette.userPrompt.perceivedLuminance)
+        XCTAssertGreaterThan(palette.userPrompt.perceivedLuminance, palette.activity.perceivedLuminance)
     }
 
-    func test_header_rule_without_a_lane_color_stays_on_the_theme_border() {
+    func test_focused_pane_fill_is_a_faint_white_under_subtle_emphasis() {
         let theme = makeTheme(dark: true, emphasis: .subtle)
-        assertColorsEqual(
-            SidebarWorklaneRowStyleResolver.headerRuleColor(worklaneColor: nil, theme: theme),
-            theme.sidebarBorder
+        let palette = SidebarWorklaneRowStyleResolver.paneCardPalette(
+            worklaneColor: .teal,
+            isActive: true,
+            isHovered: false,
+            isPaneRowHovered: false,
+            theme: theme
+        )
+
+        XCTAssertEqual(
+            palette.focusedPaneBackground.alphaComponent,
+            SidebarWorklaneRowStyleResolver.PaneCardMetrics.focusedPaneBackgroundAlpha,
+            accuracy: 0.001
         )
     }
 
@@ -562,18 +621,27 @@ final class SidebarWorklaneRowButtonColorTests: AppKitTestCase {
         )
     }
 
-    func test_row_paints_the_lane_header_rule() throws {
+    func test_pane_card_row_paints_the_palette_lane_title() {
         let theme = makeTheme(dark: true, emphasis: .subtle)
         let row = makeRow(width: 280, height: 110)
         row.configure(
-            with: makeSummary(color: .teal, topLabel: "peter@m1-pro-peter:~"),
+            with: makeSummary(
+                color: .teal,
+                topLabel: "peter@m1-pro-peter:~",
+                paneRows: [makePaneRow(isFocused: true)]
+            ),
             theme: theme,
             animated: false
         )
 
-        let rule = try XCTUnwrap(row.debugSnapshotForTesting.headerRuleColor)
-        let laneHue = try XCTUnwrap(hsbComponents(WorklaneColor.teal.tint(alpha: 1))).hue
-        XCTAssertEqual(try XCTUnwrap(hsbComponents(rule)).hue, laneHue, accuracy: 0.02)
+        let expected = SidebarWorklaneRowStyleResolver.paneCardPalette(
+            worklaneColor: .teal,
+            isActive: false,
+            isHovered: false,
+            isPaneRowHovered: false,
+            theme: theme
+        ).laneTitle
+        assertColorsEqual(row.debugSnapshotForTesting.topLabelColor, expected)
     }
 
     private func assertSubtleSelectedChromeIsIdentity(theme: ZenttyTheme) {

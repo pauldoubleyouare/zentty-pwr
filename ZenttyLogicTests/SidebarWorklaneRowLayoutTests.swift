@@ -101,7 +101,7 @@ final class SidebarWorklaneRowLayoutTests: AppKitTestCase {
                     primaryText: "api",
                     trailingText: nil,
                     detailText: "…/api",
-                    statusText: "Running",
+                    statusText: "Compacting",
                     attentionState: .running,
                     isFocused: true,
                     isWorking: true,
@@ -209,7 +209,7 @@ final class SidebarWorklaneRowLayoutTests: AppKitTestCase {
         )
     }
 
-    func test_layout_title_row_includes_separator_extent() {
+    func test_layout_title_row_is_one_fixed_header_height() {
         let titled = SidebarWorklaneRowLayout(summary: makeSummary(
             topLabel: "Nimbu support",
             detailLines: [
@@ -223,26 +223,12 @@ final class SidebarWorklaneRowLayoutTests: AppKitTestCase {
         ))
 
         XCTAssertEqual(titled.visibleTextRows.first, .topLabel)
-        XCTAssertEqual(
-            titled.rowHeight - untitled.rowHeight,
-            ShellMetrics.sidebarTitleLineHeight
-                + ShellMetrics.sidebarTopLabelSeparatorSpacing
-                + ShellMetrics.sidebarTopLabelSeparatorHeight
-                + ShellMetrics.sidebarTopLabelVerticalPadding * 2
-                + ShellMetrics.sidebarRowInterlineSpacing,
-            accuracy: 0.001
-        )
+        let headerHeight: CGFloat = ShellMetrics.sidebarTopLabelRowHeight
+        let interline: CGFloat = ShellMetrics.sidebarRowInterlineSpacing
+        XCTAssertEqual(titled.rowHeight - untitled.rowHeight, headerHeight + interline, accuracy: 0.001)
 
         let metrics = WorklaneRowLayoutMetrics.sidebar
-        XCTAssertEqual(
-            metrics.titleRowHeight,
-            metrics.titleVerticalPadding
-                + metrics.titleLineHeight
-                + metrics.titleSeparatorSpacing
-                + metrics.titleSeparatorHeight
-                + metrics.titleVerticalPadding,
-            accuracy: 0.001
-        )
+        XCTAssertEqual(metrics.titleRowHeight, 32, accuracy: 0.001)
     }
 
     func test_layout_supports_more_than_three_detail_lines_without_overflow_row() {
@@ -563,7 +549,7 @@ final class SidebarWorklaneRowLayoutTests: AppKitTestCase {
                     primaryText: "Claude Code",
                     trailingText: "main",
                     detailText: "…/zentty",
-                    statusText: "Running",
+                    statusText: "Compacting",
                     attentionState: .running,
                     isFocused: true,
                     isWorking: true
@@ -598,7 +584,7 @@ final class SidebarWorklaneRowLayoutTests: AppKitTestCase {
                     primaryText: "Claude Code",
                     trailingText: "main",
                     detailText: ".../zentty",
-                    statusText: "Running",
+                    statusText: "Compacting",
                     attentionState: .running,
                     isFocused: true,
                     isWorking: true

@@ -20,16 +20,12 @@ enum SidebarWorklaneRowStyleResolver {
         let glow: NSColor?
     }
 
-    /// Group-border geometry.
-    ///
-    /// The card's content inset (`SidebarWorklaneRowButton.Layout.contentInset`,
-    /// 6pt) is what caps the stroke: a 3pt border would leave 3pt of clearance
-    /// to a hovered pane row's fill and read as cramped. 2pt idle / 2.5pt active
-    /// keeps the boundary unmistakable while leaving the pane rows room to
-    /// breathe, and 2.5pt lands on a whole pixel at 2x.
+    /// Group-border geometry: one 1.5pt weight for every card (3px at 2x).
+    /// The lane hue and its alpha carry the boundary; an active card is told
+    /// apart by a brighter stroke, not a heavier one.
     enum GroupBorderMetrics {
-        static let idle: CGFloat = 2
-        static let active: CGFloat = 2.5
+        static let idle: CGFloat = 1.5
+        static let active: CGFloat = 1.5
     }
 
     /// Selected-row fill / text for the current emphasis mode.
@@ -135,26 +131,12 @@ enum SidebarWorklaneRowStyleResolver {
         )
     }
 
-    /// The rule under a lane header's title, tinted to the lane.
-    ///
-    /// This is the quiet half of the header tie-in: a 1pt rule carries the hue
-    /// without competing with the title text sitting above it.
-    static func headerRuleColor(
-        worklaneColor: WorklaneColor?,
-        theme: ZenttyTheme
-    ) -> NSColor {
-        guard let worklaneColor else {
-            return theme.sidebarBorder
-        }
-
-        return worklaneColor.tint(alpha: WorklaneColor.Alpha.headerRule)
-    }
-
     static func tintColor(
         worklaneColor: WorklaneColor?,
         isActive: Bool,
         isHovered: Bool,
-        isPaneRowHovered: Bool
+        isPaneRowHovered: Bool,
+        theme: ZenttyTheme? = nil
     ) -> CGColor {
         guard let worklaneColor else {
             return NSColor.clear.cgColor
@@ -169,7 +151,11 @@ enum SidebarWorklaneRowStyleResolver {
             alpha = WorklaneColor.Alpha.inactive
         }
 
-        return worklaneColor.tint(alpha: alpha).cgColor
+        let tint = worklaneColor.tint(alpha: alpha)
+        guard let theme else {
+            return tint.cgColor
+        }
+        return resolved(tint, for: theme).cgColor
     }
 
     static func backgroundColor(
@@ -230,6 +216,142 @@ enum SidebarWorklaneRowStyleResolver {
             .composited(over: sidebarSurface)
             .srgbClamped
             .withAlphaComponent(1)
+    }
+
+    /// Every text and mark color on a card that lists panes, resolved once
+    /// per appearance pass.
+    ///
+    /// The greys are theme roles walked to 4.5:1 against the card surface
+    /// (sidebar over window, plus the lane tint), so light themes and dim
+    /// themes both hold AA. The status blue and red are fixed signal hues.
+    struct PaneCardPalette {
+        let laneTitle: NSColor
+        let chevron: NSColor
+        let paneCount: NSColor
+        let collapsedSummary: NSColor
+        let paneTitle: NSColor
+        let idlePaneTitle: NSColor
+        let activity: NSColor
+        let userPrompt: NSColor
+        let time: NSColor
+        let needsYouTime: NSColor
+        let respondedMark: NSColor
+        let idleMark: NSColor
+        /// The resting fill under the focused pane of the active lane.
+        let focusedPaneBackground: NSColor
+    }
+
+    enum PaneCardMetrics {
+        static let minimumTextContrast: CGFloat = 4.5
+        /// How far the secondary grey steps toward tertiary for activity text.
+        static let activityTertiaryMix: CGFloat = 0.5
+        /// How far primary text steps toward secondary for quieter titles and
+        /// the "You: " lead.
+        static let quietTitleMix: CGFloat = 0.5
+        static let idleMarkSurfaceMix: CGFloat = 0.25
+        static let focusedPaneBackgroundAlpha: CGFloat = 0.07
+        static let focusedPaneLaneTintAlpha: CGFloat = 0.16
+    }
+
+    static func paneCardPalette(
+        worklaneColor: WorklaneColor?,
+        isActive: Bool,
+        isHovered: Bool,
+        isPaneRowHovered: Bool,
+        theme: ZenttyTheme
+    ) -> PaneCardPalette {
+        let surface = paneCardSurface(
+            worklaneColor: worklaneColor,
+            isActive: isActive,
+            isHovered: isHovered,
+            isPaneRowHovered: isPaneRowHovered,
+            theme: theme
+        )
+        let minimum = PaneCardMetrics.minimumTextContrast
+        // Theme greys are often the foreground at partial alpha: flatten onto
+        // the card first so contrast is measured on what is drawn.
+        func opaque(_ color: NSColor) -> NSColor {
+            color.composited(over: surface).withAlphaComponent(1)
+        }
+        func legible(_ color: NSColor) -> NSColor {
+            pushedToContrast(opaque(color), on: surface, minimum: minimum)
+        }
+
+        let laneHue = worklaneColor.map { resolved($0.tint(alpha: 1), for: theme) }
+        let quietTitle = opaque(theme.primaryText).mixed(
+            towards: opaque(theme.secondaryText),
+            amount: PaneCardMetrics.quietTitleMix
+        )
+        let activityGrey = opaque(theme.secondaryText).mixed(
+            towards: opaque(theme.tertiaryText),
+            amount: PaneCardMetrics.activityTertiaryMix
+        )
+        let metadata = legible(theme.tertiaryText)
+        let focusedPaneBackground: NSColor
+        if theme.sidebarSelectionEmphasis == .vivid, let worklaneColor {
+            focusedPaneBackground = resolved(
+                worklaneColor.tint(alpha: PaneCardMetrics.focusedPaneLaneTintAlpha),
+                for: theme
+            )
+        } else {
+            focusedPaneBackground = theme.primaryText.srgbClamped
+                .withAlphaComponent(PaneCardMetrics.focusedPaneBackgroundAlpha)
+        }
+
+        return PaneCardPalette(
+            laneTitle: legible(laneHue ?? theme.secondaryText),
+            chevron: laneHue ?? metadata,
+            paneCount: metadata,
+            collapsedSummary: legible(activityGrey),
+            paneTitle: legible(theme.primaryText),
+            idlePaneTitle: legible(quietTitle),
+            activity: legible(activityGrey),
+            userPrompt: legible(quietTitle),
+            time: metadata,
+            needsYouTime: legible(SidebarPaneStatusMarkView.Palette.needsYouTime),
+            respondedMark: legible(theme.primaryText),
+            idleMark: opaque(theme.tertiaryText)
+                .mixed(towards: surface, amount: PaneCardMetrics.idleMarkSurfaceMix),
+            focusedPaneBackground: focusedPaneBackground
+        )
+    }
+
+    /// The opaque color text on a pane card actually sits on.
+    static func paneCardSurface(
+        worklaneColor: WorklaneColor?,
+        isActive: Bool,
+        isHovered: Bool,
+        isPaneRowHovered: Bool,
+        theme: ZenttyTheme
+    ) -> NSColor {
+        let sidebarSurface = theme.sidebarBackground.composited(over: theme.windowBackground)
+        let cardFill = theme.sidebarButtonInactiveBackground.composited(over: sidebarSurface)
+        guard worklaneColor != nil else {
+            return cardFill.withAlphaComponent(1)
+        }
+        let tint = NSColor(
+            cgColor: tintColor(
+                worklaneColor: worklaneColor,
+                isActive: isActive,
+                isHovered: isHovered,
+                isPaneRowHovered: isPaneRowHovered,
+                theme: theme
+            )
+        ) ?? .clear
+        return tint.composited(over: cardFill).withAlphaComponent(1)
+    }
+
+    /// A lane color is dynamic (dark and light hexes); pin it to the
+    /// theme's sidebar appearance rather than whatever is drawing now.
+    static func resolved(_ color: NSColor, for theme: ZenttyTheme) -> NSColor {
+        guard let appearance = NSAppearance(named: theme.sidebarGlassAppearance.nsAppearanceName) else {
+            return color.srgbClamped
+        }
+        var resolvedColor = color
+        appearance.performAsCurrentDrawingAppearance {
+            resolvedColor = color.srgbClamped
+        }
+        return resolvedColor
     }
 
     static func paneRowInteractionColors(
@@ -341,48 +463,6 @@ enum SidebarWorklaneRowStyleResolver {
         }
     }
 
-    static func panePrimaryTextColor(
-        isFocused: Bool,
-        isActive: Bool,
-        activeTextColor: NSColor,
-        inactiveTextColor: NSColor,
-        theme: ZenttyTheme
-    ) -> NSColor {
-        let focusedBaseColor = isActive ? activeTextColor : inactiveTextColor
-        return isFocused ? focusedBaseColor : theme.secondaryText
-    }
-
-    static func paneTrailingTextColor(
-        isFocused: Bool,
-        isActive: Bool,
-        activeTextColor: NSColor,
-        inactiveTextColor: NSColor,
-        theme: ZenttyTheme
-    ) -> NSColor {
-        let focusedBaseColor = isActive ? activeTextColor : inactiveTextColor
-        return isFocused ? focusedBaseColor.withAlphaComponent(0.62) : theme.tertiaryText
-    }
-
-    static func paneDetailTextColor(
-        isFocused: Bool,
-        isWorking: Bool,
-        isActive: Bool,
-        activeTextColor: NSColor,
-        inactiveTextColor: NSColor,
-        theme: ZenttyTheme
-    ) -> NSColor {
-        let focusedBaseColor = isActive ? activeTextColor : inactiveTextColor
-        if isWorking {
-            let emphasis = workingTextHighlightColor(
-                isActive: isActive,
-                inactiveTextColor: inactiveTextColor
-            )
-            return isFocused ? emphasis.withAlphaComponent(0.68) : emphasis.withAlphaComponent(0.60)
-        }
-
-        return isFocused ? focusedBaseColor.withAlphaComponent(0.62) : theme.tertiaryText
-    }
-
     static func statusTextColor(
         attentionState: WorklaneAttentionState?,
         theme: ZenttyTheme
@@ -453,16 +533,5 @@ enum SidebarWorklaneRowStyleResolver {
         case .shadow:
             return textColor
         }
-    }
-
-    private static func workingTextHighlightColor(
-        isActive: Bool,
-        inactiveTextColor: NSColor
-    ) -> NSColor {
-        if isActive {
-            return .white
-        }
-
-        return inactiveTextColor.mixed(towards: .white, amount: 0.72)
     }
 }

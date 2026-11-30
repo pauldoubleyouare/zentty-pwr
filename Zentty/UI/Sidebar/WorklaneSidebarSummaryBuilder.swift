@@ -378,6 +378,8 @@ enum WorklaneSidebarSummaryBuilder {
             remotePaneLabel: remotePaneLabel(for: paneContext.presentation)
         )
         row.activityDate = activity?.updatedAt
+        row.detailIsUserPrompt = activity?.role == .user && activity?.displayText != nil
+        row.isStarting = paneContext.presentation.runtimePhase == .starting
         return row
     }
 
@@ -1271,6 +1273,8 @@ enum WorklaneSidebarSummaryBuilder {
     /// Status row text for a pane whose agent is idle while subagents run.
     static let idleWithSubagentsStatusText = "Waiting for subagents"
 
+    static let agentReadyStatusText = "Agent ready"
+
     private static func plainStatusText(for state: WorklaneAttentionState) -> String {
         switch state {
         case .needsInput:
@@ -1278,7 +1282,7 @@ enum WorklaneSidebarSummaryBuilder {
         case .unresolvedStop:
             return "Stopped early"
         case .ready:
-            return "Agent ready"
+            return agentReadyStatusText
         case .checkBack:
             return PaneCheckBackReminder.statusText
         case .running:

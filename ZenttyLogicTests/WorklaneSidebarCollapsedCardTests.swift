@@ -125,24 +125,74 @@ final class WorklaneSidebarCollapsedCardTests: AppKitTestCase {
             paneRow("idle", attentionState: nil),
         ]
         let control = row.debugAccessForTesting.collapseControl
+        let badge = row.debugAccessForTesting.attentionBadge
 
         row.configure(with: makeSummary(collapsed: false, paneRows: rows), theme: theme, animated: false)
         XCTAssertFalse(control.isHidden)
-        XCTAssertFalse(control.isBadgeVisibleForTesting, "An expanded card shows no pill")
+        XCTAssertTrue(badge.isHidden, "An expanded card shows no pill")
         XCTAssertEqual(control.chevronSymbolForTesting, "chevron.down")
         XCTAssertTrue(visiblePaneButtons(in: row).count == 3)
 
         row.configure(with: makeSummary(collapsed: true, paneRows: rows), theme: theme, animated: false)
-        XCTAssertTrue(control.isBadgeVisibleForTesting)
-        XCTAssertEqual(control.badgeTextForTesting, "2")
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertEqual(badge.textForTesting, "2")
         XCTAssertEqual(control.chevronSymbolForTesting, "chevron.right")
         XCTAssertEqual(row.debugAccessForTesting.collapsedSummaryLabel.stringValue, "3 panes · 2 need you")
         XCTAssertTrue(visiblePaneButtons(in: row).isEmpty, "A collapsed card renders no pane rows")
 
         row.configure(with: makeSummary(collapsed: false, paneRows: rows), theme: theme, animated: false)
-        XCTAssertFalse(control.isBadgeVisibleForTesting)
+        XCTAssertTrue(badge.isHidden)
         XCTAssertEqual(control.chevronSymbolForTesting, "chevron.down")
         XCTAssertEqual(visiblePaneButtons(in: row).count, 3)
+    }
+
+    func test_header_shows_uppercase_title_and_pane_count() {
+        let row = makeRow()
+        let rows = [
+            paneRow("a", attentionState: nil),
+            paneRow("b", attentionState: .running),
+        ]
+        row.configure(
+            with: makeSummary(collapsed: false, paneRows: rows),
+            theme: ZenttyTheme.fallback(for: nil),
+            animated: false
+        )
+
+        XCTAssertEqual(row.debugAccessForTesting.topLabel.stringValue, "DOCS")
+        XCTAssertEqual(row.debugAccessForTesting.paneCountLabel.stringValue, "2")
+        XCTAssertFalse(row.debugAccessForTesting.paneCountLabel.isHidden)
+    }
+
+    func test_badge_owns_its_clicks_and_requests_toggle_without_selecting_worklane() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        let row = makeRow()
+        container.addSubview(row)
+        let selection = SelectionRecorder()
+        row.target = selection
+        row.action = #selector(SelectionRecorder.select(_:))
+        var toggled: [WorklaneID] = []
+        row.onToggleCollapsedRequested = { toggled.append($0) }
+
+        row.configure(
+            with: makeSummary(collapsed: true, paneRows: [
+                paneRow("a", attentionState: .needsInput),
+                paneRow("b", attentionState: nil),
+            ]),
+            theme: ZenttyTheme.fallback(for: nil),
+            animated: false
+        )
+        container.layoutSubtreeIfNeeded()
+
+        let badge = row.debugAccessForTesting.attentionBadge
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertGreaterThan(badge.frame.width, 0)
+        let center = NSPoint(x: badge.bounds.midX, y: badge.bounds.midY)
+        XCTAssertTrue(row.hitTest(container.convert(center, from: badge)) === badge)
+
+        badge.performClick(nil)
+
+        XCTAssertEqual(toggled, [WorklaneID("worklane-main")])
+        XCTAssertEqual(selection.count, 0)
     }
 
     func test_chevron_owns_its_clicks_and_requests_toggle_without_selecting_worklane() {

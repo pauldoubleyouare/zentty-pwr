@@ -602,6 +602,8 @@ final class SidebarPaneRowButton: NSButton {
 
     private var activeContextPicker: WorklaneColorMenuItemView?
 
+    private let statusMarkView = SidebarPaneStatusMarkView()
+    private let timeLabel = SidebarStaticLabel()
     private let contentStack = NSStackView()
     private var contentViews: [NSView] = []
     private var isHovered = false
@@ -609,6 +611,11 @@ final class SidebarPaneRowButton: NSButton {
     private var trackingArea: NSTrackingArea?
     private var hoverBackgroundColor: NSColor = .clear
     private var pressedBackgroundColor: NSColor = .clear
+    private var restingBackgroundColor: NSColor = .clear
+    private var contentTrailingToTimeConstraint: NSLayoutConstraint?
+    private var contentTrailingToEdgeConstraint: NSLayoutConstraint?
+    private(set) var activityDate: Date?
+    private var baseAccessibilityLabel = ""
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -637,22 +644,56 @@ final class SidebarPaneRowButton: NSButton {
         setButtonType(.momentaryChange)
 
         contentStack.orientation = .vertical
-        contentStack.spacing = ShellMetrics.sidebarRowInterlineSpacing
+        contentStack.spacing = ShellMetrics.sidebarPaneContentSpacing
         contentStack.alignment = .leading
         contentStack.detachesHiddenViews = true
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         contentStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(statusMarkView)
         addSubview(contentStack)
 
+        timeLabel.font = ShellMetrics.sidebarMetadataFont()
+        timeLabel.alignment = .right
+        timeLabel.lineBreakMode = .byClipping
+        timeLabel.maximumNumberOfLines = 1
+        timeLabel.translatesAutoresizingMaskIntoConstraints = false
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        timeLabel.isHidden = true
+        addSubview(timeLabel)
+
+        let contentTrailingToTime = contentStack.trailingAnchor.constraint(
+            equalTo: timeLabel.leadingAnchor,
+            constant: -ShellMetrics.sidebarPaneColumnSpacing
+        )
+        let contentTrailingToEdge = contentStack.trailingAnchor.constraint(
+            equalTo: trailingAnchor,
+            constant: -ShellMetrics.sidebarPaneButtonTrailingInset
+        )
+        contentTrailingToTimeConstraint = contentTrailingToTime
+        contentTrailingToEdgeConstraint = contentTrailingToEdge
+
         NSLayoutConstraint.activate([
+            statusMarkView.topAnchor.constraint(
+                equalTo: topAnchor, constant: ShellMetrics.sidebarPaneButtonVerticalInset),
+            statusMarkView.leadingAnchor.constraint(
+                equalTo: leadingAnchor, constant: ShellMetrics.sidebarPaneButtonHorizontalInset),
+            statusMarkView.widthAnchor.constraint(
+                equalToConstant: ShellMetrics.sidebarPaneStatusMarkColumnWidth),
+            statusMarkView.heightAnchor.constraint(
+                equalToConstant: ShellMetrics.sidebarPaneTitleLineHeight),
             contentStack.topAnchor.constraint(
                 equalTo: topAnchor, constant: ShellMetrics.sidebarPaneButtonVerticalInset),
             contentStack.leadingAnchor.constraint(
-                equalTo: leadingAnchor, constant: ShellMetrics.sidebarPaneButtonHorizontalInset),
-            contentStack.trailingAnchor.constraint(
-                equalTo: trailingAnchor, constant: -ShellMetrics.sidebarPaneButtonHorizontalInset),
+                equalTo: statusMarkView.trailingAnchor, constant: ShellMetrics.sidebarPaneColumnSpacing),
+            contentTrailingToEdge,
             contentStack.bottomAnchor.constraint(
                 equalTo: bottomAnchor, constant: -ShellMetrics.sidebarPaneButtonVerticalInset),
+            timeLabel.trailingAnchor.constraint(
+                equalTo: trailingAnchor, constant: -ShellMetrics.sidebarPaneButtonTrailingInset),
+            timeLabel.centerYAnchor.constraint(equalTo: statusMarkView.centerYAnchor),
+            timeLabel.widthAnchor.constraint(
+                greaterThanOrEqualToConstant: ShellMetrics.sidebarPaneTimeColumnWidth),
         ])
 
         target = self
@@ -793,10 +834,73 @@ final class SidebarPaneRowButton: NSButton {
         }
     }
 
-    func updateTheme(hoverColor: NSColor, pressedColor: NSColor) {
+    /// `restingColor` fills the row while it is neither hovered nor pressed:
+    /// the focused pane of the active worklane, clear otherwise.
+    func updateTheme(hoverColor: NSColor, pressedColor: NSColor, restingColor: NSColor = .clear) {
         hoverBackgroundColor = hoverColor
         pressedBackgroundColor = pressedColor
+        restingBackgroundColor = restingColor
         updateHoverAppearance()
+    }
+
+    func configureStatusMark(
+        _ mark: SidebarPaneStatusMark,
+        respondedColor: NSColor,
+        idleColor: NSColor,
+        reducedMotion: Bool
+    ) {
+        statusMarkView.configure(
+            mark: mark,
+            respondedColor: respondedColor,
+            idleColor: idleColor,
+            reducedMotion: reducedMotion
+        )
+    }
+
+    /// Shows the time since `date` in the trailing column; nil hides the
+    /// column and gives its width back to the text.
+    func configureActivityTime(_ date: Date?, now: Date) {
+        activityDate = date
+        let showsTime = date != nil
+        timeLabel.isHidden = !showsTime
+        contentTrailingToEdgeConstraint?.isActive = !showsTime
+        contentTrailingToTimeConstraint?.isActive = showsTime
+        refreshRelativeTime(now: now)
+    }
+
+    func applyTimeColor(_ color: NSColor) {
+        timeLabel.textColor = color
+    }
+
+    /// Rewrites only the time label (and the spoken label that includes it).
+    func refreshRelativeTime(now: Date) {
+        guard let activityDate else {
+            timeLabel.stringValue = ""
+            super.setAccessibilityLabel(baseAccessibilityLabel)
+            return
+        }
+        let text = SidebarRelativeTimeFormatter.string(since: activityDate, now: now)
+        if timeLabel.stringValue != text {
+            timeLabel.stringValue = text
+        }
+        super.setAccessibilityLabel(
+            [baseAccessibilityLabel, SidebarRelativeTimeFormatter.accessibilityString(since: activityDate, now: now)]
+                .filter { $0.isEmpty == false }
+                .joined(separator: ", ")
+        )
+    }
+
+    override func setAccessibilityLabel(_ accessibilityLabel: String?) {
+        baseAccessibilityLabel = accessibilityLabel ?? ""
+        guard let activityDate else {
+            super.setAccessibilityLabel(accessibilityLabel)
+            return
+        }
+        super.setAccessibilityLabel(
+            [baseAccessibilityLabel, SidebarRelativeTimeFormatter.accessibilityString(since: activityDate, now: Date())]
+                .filter { $0.isEmpty == false }
+                .joined(separator: ", ")
+        )
     }
 
     var contentMinXForTesting: CGFloat {
@@ -893,7 +997,7 @@ final class SidebarPaneRowButton: NSButton {
         } else if isHovered {
             color = hoverBackgroundColor
         } else {
-            color = .clear
+            color = restingBackgroundColor
         }
         layer?.backgroundColor = color.cgColor
     }
@@ -901,6 +1005,26 @@ final class SidebarPaneRowButton: NSButton {
 #if DEBUG
     var isHoveredForTesting: Bool {
         isHovered
+    }
+
+    var statusMarkForTesting: SidebarPaneStatusMark {
+        statusMarkView.mark
+    }
+
+    var statusMarkViewForTesting: SidebarPaneStatusMarkView {
+        statusMarkView
+    }
+
+    var timeTextForTesting: String? {
+        timeLabel.isHidden ? nil : timeLabel.stringValue
+    }
+
+    var timeColorForTesting: NSColor? {
+        timeLabel.textColor
+    }
+
+    var restingBackgroundColorForTesting: NSColor {
+        restingBackgroundColor
     }
 #endif
 

@@ -253,6 +253,9 @@ final class SidebarView: NSView {
     private let globalSearchRowView = SidebarGlobalSearchRowView()
     private let bookmarksButton = SidebarBookmarksButton()
     private let shimmerCoordinator = SidebarShimmerCoordinator()
+    private lazy var relativeTimeTicker = SidebarRelativeTimeTicker { [weak self] now in
+        self?.refreshRelativeTimes(now: now)
+    }
     var sharedShimmerCoordinator: SidebarShimmerCoordinator {
         shimmerCoordinator
     }
@@ -581,6 +584,14 @@ final class SidebarView: NSView {
         super.viewDidMoveToWindow()
         updateWindowVisibilityObservation()
         syncShimmerVisibility()
+        // Leaving the window is also the last chance to stop the timer: a
+        // deinit can't reach main-actor state.
+        relativeTimeTicker.setRunning(window != nil)
+    }
+
+    /// Advances every pane row's "4m" label; nothing else is re-rendered.
+    func refreshRelativeTimes(now: Date) {
+        worklaneButtons.forEach { $0.refreshRelativeTimes(now: now) }
     }
 
     /// Surgical label update for the volatile agent title fast path.

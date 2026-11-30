@@ -74,6 +74,10 @@ struct WorklaneSidebarPaneRow: Equatable {
     let remotePaneLabel: String?
     /// When the pane last had agent activity; orders the worklane's rows.
     var activityDate: Date?
+    /// `detailText` is the user's own prompt, led by `PaneActivity.userPrefix`.
+    var detailIsUserPrompt = false
+    /// The agent is starting up; `attentionState` stays nil until it runs.
+    var isStarting = false
 
     init(
         paneID: PaneID,

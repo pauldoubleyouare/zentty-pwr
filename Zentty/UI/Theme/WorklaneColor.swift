@@ -28,11 +28,11 @@ enum WorklaneColor: String, CaseIterable, Codable, Sendable {
     case rose
 
     enum Alpha {
-        static let inactive: CGFloat = 0.12
-        static let hover: CGFloat = 0.18
-        static let active: CGFloat = 0.22
-        static let paneRowHover: CGFloat = 0.30
-        static let paneRowPressed: CGFloat = 0.42
+        static let inactive: CGFloat = 0.06
+        static let hover: CGFloat = 0.09
+        static let active: CGFloat = 0.10
+        static let paneRowHover: CGFloat = 0.14
+        static let paneRowPressed: CGFloat = 0.22
         static let focusedBorder: CGFloat = 0.55
         static let focusedGlow: CGFloat = 0.50
 
@@ -43,8 +43,8 @@ enum WorklaneColor: String, CaseIterable, Codable, Sendable {
         /// (brightness pulled down so neon does not vibrate on a pale surface),
         /// so they need more alpha to carry the same edge weight.
         enum GroupBorder {
-            static let idleDark: CGFloat = 0.62
-            static let hoveredDark: CGFloat = 0.82
+            static let idleDark: CGFloat = 0.55
+            static let hoveredDark: CGFloat = 0.75
             static let activeDark: CGFloat = 1.0
             static let idleLight: CGFloat = 0.72
             static let hoveredLight: CGFloat = 0.88
@@ -54,9 +54,6 @@ enum WorklaneColor: String, CaseIterable, Codable, Sendable {
         /// Neon bloom cast by the active lane card. Dark only — on a light
         /// surface a colored bloom reads as smudge, not glow.
         static let groupGlow: CGFloat = 0.55
-
-        /// The hairline rule under a lane header title.
-        static let headerRule: CGFloat = 0.55
     }
 
     /// How much of the lane hue is mixed into the lane header's title text.

@@ -1951,7 +1951,8 @@ final class WorklaneSidebarSummaryTests: XCTestCase {
 
         let renderPlan = SidebarWorklaneRowRenderPlan(summary: summary, availableWidth: 320)
         let renderedPaneRow = try! XCTUnwrap(renderPlan.paneRows.first)
-        XCTAssertEqual(renderedPaneRow.statusSymbolName, "square.stack.3d.down.right.fill")
+        XCTAssertEqual(renderedPaneRow.statusDisplayText, "Compacting")
+        XCTAssertEqual(renderedPaneRow.statusSymbolName, "", "the leading status mark replaces the symbol")
     }
 
     func test_builder_uses_exact_codex_status_title_as_primary_when_running() {

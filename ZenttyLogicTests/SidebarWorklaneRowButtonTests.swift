@@ -718,24 +718,30 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             ShellMetrics.sidebarPaneRowHorizontalInset,
             accuracy: 0.5
         )
+        // Text starts past the status-mark column; with no activity date
+        // there is no time column, so it runs to the trailing inset.
         XCTAssertEqual(
             paneRowContentMinX,
-            ShellMetrics.sidebarPaneButtonHorizontalInset,
+            ShellMetrics.sidebarPaneButtonHorizontalInset
+                + ShellMetrics.sidebarPaneStatusMarkColumnWidth
+                + ShellMetrics.sidebarPaneColumnSpacing,
             accuracy: 0.5
         )
         XCTAssertEqual(
             paneRowContentMaxTrailingInset,
-            ShellMetrics.sidebarPaneButtonHorizontalInset,
+            ShellMetrics.sidebarPaneButtonTrailingInset,
             accuracy: 0.5
         )
+        // The row is flipped: minY is the gap above the first pane row and
+        // "max top inset" is the gap below it.
         XCTAssertEqual(
             paneRowMinY,
-            ShellMetrics.sidebarPaneRowVerticalInset,
+            ShellMetrics.sidebarPaneCardTopInset,
             accuracy: 0.5
         )
         XCTAssertEqual(
             paneRowMaxTopInset,
-            ShellMetrics.sidebarPaneRowVerticalInset,
+            ShellMetrics.sidebarPaneCardBottomInset,
             accuracy: 0.5
         )
         XCTAssertEqual(
@@ -748,18 +754,10 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             ShellMetrics.sidebarPaneButtonVerticalInset,
             accuracy: 0.5
         )
-        XCTAssertEqual(ShellMetrics.sidebarPaneRowHorizontalInset, 6)
-        XCTAssertEqual(ShellMetrics.sidebarPaneRowVerticalInset, 6)
+        XCTAssertEqual(ShellMetrics.sidebarPaneRowHorizontalInset, 5)
         XCTAssertEqual(ShellMetrics.sidebarPaneButtonHorizontalInset, 6)
-        XCTAssertEqual(ShellMetrics.sidebarPaneButtonVerticalInset, 3.5, accuracy: 0.001)
-        XCTAssertEqual(
-            paneRowCornerRadius,
-            ChromeGeometry.innerRadius(
-                outerRadius: ShellMetrics.sidebarRowCornerRadius,
-                inset: ShellMetrics.sidebarPaneRowHorizontalInset
-            ),
-            accuracy: 0.001
-        )
+        XCTAssertEqual(ShellMetrics.sidebarPaneButtonVerticalInset, 7, accuracy: 0.001)
+        XCTAssertEqual(paneRowCornerRadius, 6, accuracy: 0.001)
     }
 
     func test_pane_server_ports_render_on_dedicated_line_with_delimiters_and_click_open() throws {
@@ -1148,17 +1146,18 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
 
         XCTAssertEqual(
             layout.rowHeight,
-            (ShellMetrics.sidebarPaneRowVerticalInset * 2)
+            ShellMetrics.sidebarPaneCardTopInset
+                + ShellMetrics.sidebarPaneCardBottomInset
                 + (ShellMetrics.sidebarPaneButtonVerticalInset * 2)
-                + ShellMetrics.sidebarPrimaryLineHeight
-                + ShellMetrics.sidebarDetailLineHeight
+                + ShellMetrics.sidebarPaneTitleLineHeight
+                + ShellMetrics.sidebarPaneActivityLineHeight
                 + ShellMetrics.sidebarStatusLineHeight
-                + (ShellMetrics.sidebarRowInterlineSpacing * 2),
+                + (ShellMetrics.sidebarPaneContentSpacing * 2),
             accuracy: 0.5
         )
     }
 
-    func test_worklane_row_prefers_specific_pane_question_copy_and_icon() {
+    func test_worklane_row_shows_needs_you_mark_instead_of_generic_question_copy_and_icon() {
         let row = makeRow(width: 320, height: 110)
 
         row.configure(
@@ -1170,7 +1169,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
                         primaryText: "Claude Code",
                         trailingText: nil,
                         detailText: nil,
-                        statusText: "╰ Needs input",
+                        statusText: "Needs input",
                         attentionState: .needsInput,
                         interactionKind: .question,
                         interactionLabel: "Needs decision",
@@ -1184,16 +1183,14 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             animated: false
         )
 
-        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, ["╰ Needs decision"])
-        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusSymbolNames, ["list.bullet"])
-        let theme = ZenttyTheme.fallback(for: nil)
-        XCTAssertEqual(
-            row.debugSnapshotForTesting.statusTextColor.srgbClamped,
-            theme.statusNeedsInput.srgbClamped
-        )
+        // "Needs decision" says no more than the red mark, so the status
+        // line goes; the symbol is the mark's job now.
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, [])
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusSymbolNames, [])
+        XCTAssertEqual(row.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .needsYou)
     }
 
-    func test_worklane_row_renders_agent_ready_with_success_icon_from_sidebar_summary() {
+    func test_worklane_row_renders_agent_ready_as_responded_mark_from_sidebar_summary() {
         let row = makeRow(width: 320, height: 110)
         let paneID = PaneID("worklane-main-agent-ready")
         var auxiliaryState = PaneAuxiliaryState(
@@ -1236,11 +1233,12 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             animated: false
         )
 
-        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, ["Agent ready"])
-        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusSymbolNames, ["checkmark.circle.fill"])
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, [])
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusSymbolNames, [])
+        XCTAssertEqual(row.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .responded)
     }
 
-    func test_worklane_row_renders_idle_with_sleep_icon_from_sidebar_summary() {
+    func test_worklane_row_renders_idle_as_idle_mark_from_sidebar_summary() {
         let row = makeRow(width: 320, height: 110)
         let paneID = PaneID("worklane-main-agent-idle")
         let auxiliaryState = PaneAuxiliaryState(
@@ -1275,8 +1273,9 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             animated: false
         )
 
-        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, ["Idle"])
-        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusSymbolNames, ["moon.fill"])
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, [])
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusSymbolNames, [])
+        XCTAssertEqual(row.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .idle)
     }
 
     func test_worklane_row_keeps_short_branch_trailing_for_single_pane_agent_rows() {
@@ -1337,7 +1336,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, [])
     }
 
-    func test_agent_ready_and_stopped_early_use_distinct_status_colors() {
+    func test_agent_ready_drops_its_status_while_stopped_early_keeps_its_text() {
         let readyRow = makeRow(width: 320, height: 110)
         let stoppedRow = makeRow(width: 320, height: 110)
         let theme = ZenttyTheme.fallback(for: nil)
@@ -1383,16 +1382,14 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             animated: false
         )
 
-        XCTAssertEqual(
-            readyRow.debugSnapshotForTesting.statusTextColor.srgbClamped, theme.statusReady.srgbClamped)
-        XCTAssertEqual(
-            stoppedRow.debugSnapshotForTesting.statusTextColor.srgbClamped, theme.statusStopped.srgbClamped)
-        XCTAssertNotEqual(
-            readyRow.debugSnapshotForTesting.statusTextColor.srgbClamped,
-            stoppedRow.debugSnapshotForTesting.statusTextColor.srgbClamped)
+        // Both show the responded dot; only "Stopped early" keeps its words.
+        XCTAssertEqual(readyRow.debugSnapshotForTesting.paneStatusTexts, [])
+        XCTAssertEqual(stoppedRow.debugSnapshotForTesting.paneStatusTexts, ["Stopped early"])
+        XCTAssertEqual(readyRow.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .responded)
+        XCTAssertEqual(stoppedRow.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .responded)
     }
 
-    func test_worklane_row_uses_check_back_color_distinct_from_ready() {
+    func test_worklane_row_shows_check_back_as_responded_mark() {
         let row = makeRow(width: 320, height: 110)
         let theme = ZenttyTheme.fallback(for: nil)
 
@@ -1417,16 +1414,14 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             animated: false
         )
 
-        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, ["Check back"])
-        XCTAssertEqual(
-            row.debugSnapshotForTesting.statusTextColor.srgbClamped, theme.statusCheckBack.srgbClamped)
-        XCTAssertNotEqual(theme.statusCheckBack.srgbClamped, theme.statusReady.srgbClamped)
+        XCTAssertEqual(row.debugSnapshotForTesting.paneStatusTexts, [])
+        XCTAssertEqual(row.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .responded)
     }
 
     func test_worklane_row_moves_long_branch_to_lower_metadata_row_when_width_is_tight() throws {
         let row = makeRow(width: 220, height: 130)
         let branch = "feature/autoresearch/zsh-startup-2026-03-22"
-        let status = "Running"
+        let status = "Compacting"
 
         row.configure(
             with: makeSummary(
@@ -1567,7 +1562,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
     {
         let row = makeRow(width: 220, height: 150)
         let branch = "feature/autoresearch/zsh-startup-2026-03-22"
-        let status = "Agent ready"
+        let status = "Summarized the diff"
 
         row.configure(
             with: makeSummary(
@@ -1652,7 +1647,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
                         primaryText: "Use AskUserQuestionTool",
                         trailingText: branch,
                         detailText: nil,
-                        statusText: "Running",
+                        statusText: "Compacting",
                         attentionState: .running,
                         isFocused: true,
                         isWorking: true
@@ -2531,7 +2526,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         XCTAssertGreaterThanOrEqual(shimmerComponents.saturation, baseComponents.saturation)
     }
 
-    func test_working_pane_branch_stays_neutral_while_status_remains_semantic() {
+    func test_working_pane_branch_stays_neutral_while_the_mark_carries_the_state() {
         let row = makeRow(width: 320, height: 110)
         let theme = darkTheme(foreground: "#F0F3F6")
 
@@ -2556,14 +2551,18 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             animated: false
         )
 
+        let palette = SidebarWorklaneRowStyleResolver.paneCardPalette(
+            worklaneColor: nil,
+            isActive: false,
+            isHovered: false,
+            isPaneRowHovered: false,
+            theme: theme
+        )
         XCTAssertEqual(
             try! XCTUnwrap(row.debugSnapshotForTesting.firstPaneTrailingTextColor).srgbClamped,
-            theme.sidebarButtonInactiveText.withAlphaComponent(0.62).srgbClamped
+            palette.time.srgbClamped
         )
-        XCTAssertEqual(
-            try! XCTUnwrap(row.debugSnapshotForTesting.firstPaneStatusTextColor).srgbClamped,
-            theme.statusRunning.srgbClamped
-        )
+        XCTAssertEqual(row.debugAccessForTesting.paneRowButtons.first?.statusMarkForTesting, .working)
     }
 
     func test_active_working_main_title_keeps_bright_base_text_and_uses_dark_shimmer_overlay() {
@@ -2592,7 +2591,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         )
     }
 
-    func test_active_working_pane_title_keeps_bright_base_text_and_uses_dark_shimmer_overlay() {
+    func test_active_working_pane_title_is_the_palette_title_without_shimmer() {
         let row = makeRow(width: 320, height: 110)
         let theme = darkTheme(foreground: "#F0F3F6")
 
@@ -2618,14 +2617,18 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
             animated: false
         )
 
+        let palette = SidebarWorklaneRowStyleResolver.paneCardPalette(
+            worklaneColor: nil,
+            isActive: true,
+            isHovered: false,
+            isPaneRowHovered: false,
+            theme: theme
+        )
         XCTAssertEqual(
             row.debugSnapshotForTesting.firstPanePrimaryTextColor?.srgbClamped,
-            theme.sidebarButtonActiveText.srgbClamped
+            palette.paneTitle.srgbClamped
         )
-        XCTAssertLessThan(
-            try! XCTUnwrap(row.debugSnapshotForTesting.firstPanePrimaryShimmerColor).perceivedLuminance,
-            try! XCTUnwrap(row.debugSnapshotForTesting.firstPanePrimaryTextColor).perceivedLuminance
-        )
+        XCTAssertEqual(row.debugAccessForTesting.panePrimaryRows.first?.isShimmeringForTesting, false)
     }
 
     func test_working_worklane_row_lifts_top_label_out_of_tertiary_text() {
@@ -3276,7 +3279,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
         harness.layout()
         let heightWithoutStatus = harness.row.frame.height
 
-        harness.row.configure(with: makeBranchWrapSummary(secondPaneStatusText: "Agent ready"), theme: theme, animated: false)
+        harness.row.configure(with: makeBranchWrapSummary(secondPaneStatusText: "Compacting"), theme: theme, animated: false)
         harness.layout()
 
         XCTAssertGreaterThan(harness.row.frame.height, heightWithoutStatus)

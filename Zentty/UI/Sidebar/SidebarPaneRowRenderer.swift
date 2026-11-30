@@ -91,11 +91,17 @@ final class SidebarPaneRowRenderer {
         panePrimaryRows[rowIndex].setPrimaryText(text)
     }
 
+    /// Advances every pane's relative time without touching anything else.
+    func refreshRelativeTimes(now: Date) {
+        paneRowButtons.forEach { $0.refreshRelativeTime(now: now) }
+    }
+
     func configure(
         panePresentations: [SidebarWorklaneRowRenderPlan.PaneRow],
         animated: Bool,
         worklaneColor: WorklaneColor?,
         referenceWidthView: NSView,
+        now: Date = Date(),
         callbacks: Callbacks
     ) {
         ensureCapacity(panePresentations.count, referenceWidthView: referenceWidthView)
@@ -148,10 +154,15 @@ final class SidebarPaneRowRenderer {
             button.isLastPaneInOnlyWorklane = callbacks.isOnlyWorklane && button.isLastPaneInWorklane
             button.currentWorklaneColor = worklaneColor
             button.setAccessibilityLabel(
-                [paneRow.primaryText, paneRow.floatMode?.accessibilityLabel]
+                [
+                    paneRow.primaryText,
+                    SidebarPaneStatusMark(paneRow: paneRow).accessibilityName,
+                    paneRow.floatMode?.accessibilityLabel,
+                ]
                     .compactMap { $0 }
                     .joined(separator: ", ")
             )
+            button.configureActivityTime(paneRow.activityDate, now: now)
             button.onPaneClicked = callbacks.onPaneSelected
             button.onCloseWorklane = callbacks.onCloseWorklaneRequested
             button.onRenameWorklane = callbacks.onRenameWorklaneRequested
@@ -187,6 +198,38 @@ final class SidebarPaneRowRenderer {
         }
     }
 
+    /// Colors a pane's activity line; the user's own prompt keeps its
+    /// "You: " lead in `prefixColor`, a step lighter than the rest.
+    func applyActivityColors(
+        at index: Int,
+        isUserPrompt: Bool,
+        prefixColor: NSColor,
+        textColor: NSColor
+    ) {
+        guard paneDetailLabels.indices.contains(index) else { return }
+        let label = paneDetailLabels[index]
+        let text = label.stringValue
+        let font = label.font ?? ShellMetrics.sidebarActivityFont()
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attributed = NSMutableAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: textColor, .paragraphStyle: paragraph]
+        )
+        let prefix = PaneActivity.userPrefix
+        if isUserPrompt, text.hasPrefix(prefix) {
+            attributed.addAttribute(
+                .foregroundColor,
+                value: prefixColor,
+                range: NSRange(location: 0, length: (prefix as NSString).length)
+            )
+        }
+        label.textColor = textColor
+        if label.attributedStringValue != attributed {
+            label.attributedStringValue = attributed
+        }
+    }
+
     private func ensureCapacity(_ count: Int, referenceWidthView: NSView) {
         while panePrimaryRows.count < count {
             panePrimaryRows.append(SidebarPanePrimaryRowView())
@@ -196,9 +239,13 @@ final class SidebarPaneRowRenderer {
             let label = SidebarStaticLabel()
             configureLabel(
                 label,
-                font: ShellMetrics.sidebarDetailFont(),
-                lineBreakMode: .byTruncatingMiddle
+                font: ShellMetrics.sidebarActivityFont(),
+                lineBreakMode: .byTruncatingTail
             )
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            label.heightAnchor.constraint(
+                equalToConstant: ShellMetrics.sidebarPaneActivityLineHeight
+            ).isActive = true
             paneDetailLabels.append(label)
         }
 

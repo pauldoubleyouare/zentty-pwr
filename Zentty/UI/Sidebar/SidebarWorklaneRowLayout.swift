@@ -43,30 +43,37 @@ struct WorklaneRowLayoutMetrics: Equatable {
     let paneTopInset: CGFloat
     let paneBottomInset: CGFloat
     let interlineSpacing: CGFloat
+    let paneRowSpacing: CGFloat
+    let paneContentSpacing: CGFloat
     let titleLineHeight: CGFloat
-    let titleSeparatorSpacing: CGFloat
-    let titleSeparatorHeight: CGFloat
-    let titleVerticalPadding: CGFloat
+    let titleRowHeight: CGFloat
     let primaryLineHeight: CGFloat
+    let paneTitleLineHeight: CGFloat
+    let paneActivityLineHeight: CGFloat
     let statusLineHeight: CGFloat
     let detailLineHeight: CGFloat
     let overflowLineHeight: CGFloat
+    let collapsedSummaryHeight: CGFloat
     let paneButtonVerticalPadding: CGFloat
 
     static let sidebar = WorklaneRowLayoutMetrics(
         topInset: ShellMetrics.sidebarRowTopInset,
         bottomInset: ShellMetrics.sidebarRowBottomInset,
-        paneTopInset: ShellMetrics.sidebarPaneRowVerticalInset,
-        paneBottomInset: ShellMetrics.sidebarPaneRowVerticalInset,
+        paneTopInset: ShellMetrics.sidebarPaneCardTopInset,
+        paneBottomInset: ShellMetrics.sidebarPaneCardBottomInset,
         interlineSpacing: ShellMetrics.sidebarRowInterlineSpacing,
+        paneRowSpacing: ShellMetrics.sidebarPaneRowSpacing,
+        paneContentSpacing: ShellMetrics.sidebarPaneContentSpacing,
         titleLineHeight: ShellMetrics.sidebarTitleLineHeight,
-        titleSeparatorSpacing: ShellMetrics.sidebarTopLabelSeparatorSpacing,
-        titleSeparatorHeight: ShellMetrics.sidebarTopLabelSeparatorHeight,
-        titleVerticalPadding: ShellMetrics.sidebarTopLabelVerticalPadding,
+        titleRowHeight: ShellMetrics.sidebarTopLabelRowHeight,
         primaryLineHeight: ShellMetrics.sidebarPrimaryLineHeight,
+        paneTitleLineHeight: ShellMetrics.sidebarPaneTitleLineHeight,
+        paneActivityLineHeight: ShellMetrics.sidebarPaneActivityLineHeight,
         statusLineHeight: ShellMetrics.sidebarStatusLineHeight,
         detailLineHeight: ShellMetrics.sidebarDetailLineHeight,
         overflowLineHeight: ShellMetrics.sidebarOverflowLineHeight,
+        collapsedSummaryHeight: ShellMetrics.sidebarCollapsedSummaryLineHeight
+            + ShellMetrics.sidebarCollapsedSummaryBottomPadding,
         paneButtonVerticalPadding: ShellMetrics.sidebarPaneButtonVerticalInset * 2
     )
 
@@ -95,16 +102,6 @@ struct WorklaneRowLayoutMetrics: Equatable {
         detailLineHeight
     }
 
-    /// Height of the title header row: label plus the hairline separator
-    /// drawn beneath it (the header view owns both), padded top and bottom.
-    var titleRowHeight: CGFloat {
-        titleVerticalPadding
-            + titleLineHeight
-            + titleSeparatorSpacing
-            + titleSeparatorHeight
-            + titleVerticalPadding
-    }
-
     func rowHeight(
         includesTopLabel: Bool,
         includesStatus: Bool,
@@ -127,31 +124,49 @@ struct WorklaneRowLayoutMetrics: Equatable {
     }
 
     func height(for visibleRows: [WorklaneRowTextRow]) -> CGFloat {
-        var paneIndices = Set<Int>()
-        for row in visibleRows {
-            switch row {
-            case .panePrimary(let i), .paneDetail(let i), .paneStatus(let i), .paneServer(let i), .paneTaskList(let i), .paneSubagents(let i):
-                paneIndices.insert(i)
-            default:
-                break
-            }
-        }
-
-        // A collapsed card keeps the pane-card insets so its header does not
-        // shift when the card toggles.
-        let usesPaneInsets = !paneIndices.isEmpty || visibleRows.contains(.collapsedSummary)
-        var total = usesPaneInsets ? paneVerticalPadding : verticalPadding
-        for row in visibleRows {
-            total += lineHeight(for: row)
-        }
-        if visibleRows.count > 1 {
-            total += CGFloat(visibleRows.count - 1) * interlineSpacing
-        }
-        total += CGFloat(paneIndices.count) * paneButtonVerticalPadding
-        return total
+        height(for: visibleRows) { lineHeight(for: $0) }
     }
 
-    private func lineHeight(for row: WorklaneRowTextRow) -> CGFloat {
+    /// A pane card (pane rows, or the collapsed summary standing in for
+    /// them) stacks its header and pane buttons `paneRowSpacing` apart, each
+    /// button padded around rows `paneContentSpacing` apart. A paneless card
+    /// stacks plain lines `interlineSpacing` apart. Mirrors the stack views
+    /// in `SidebarWorklaneRowButton` and `SidebarPaneRowButton`.
+    func height(
+        for visibleRows: [WorklaneRowTextRow],
+        lineHeight: (WorklaneRowTextRow) -> CGFloat
+    ) -> CGFloat {
+        let isPaneCard = Self.isPaneCard(visibleRows)
+        let groups = SidebarWorklaneRowLayout.makeContentGroups(for: visibleRows)
+        let groupHeights = groups.map { group -> CGFloat in
+            switch group {
+            case .standalone(let row):
+                return lineHeight(row)
+            case .pane(_, let rows):
+                let contentHeight = rows.map(lineHeight).reduce(0, +)
+                let spacing = CGFloat(max(0, rows.count - 1)) * paneContentSpacing
+                return paneButtonVerticalPadding + contentHeight + spacing
+            }
+        }
+        let groupSpacing = isPaneCard ? paneRowSpacing : interlineSpacing
+        return (isPaneCard ? paneVerticalPadding : verticalPadding)
+            + groupHeights.reduce(0, +)
+            + CGFloat(max(0, groupHeights.count - 1)) * groupSpacing
+    }
+
+    static func isPaneCard(_ visibleRows: [WorklaneRowTextRow]) -> Bool {
+        visibleRows.contains { row in
+            switch row {
+            case .panePrimary, .paneDetail, .paneStatus, .paneServer, .paneTaskList, .paneSubagents,
+                 .collapsedSummary:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    fileprivate func lineHeight(for row: WorklaneRowTextRow) -> CGFloat {
         switch row {
         case .topLabel:
             return titleRowHeight
@@ -162,9 +177,9 @@ struct WorklaneRowLayoutMetrics: Equatable {
         case .status:
             return statusLineHeight
         case .panePrimary:
-            return primaryLineHeight
+            return paneTitleLineHeight
         case .paneDetail:
-            return detailLineHeight
+            return paneActivityLineHeight
         case .paneStatus:
             return statusLineHeight
         case .paneServer:
@@ -180,7 +195,7 @@ struct WorklaneRowLayoutMetrics: Equatable {
         case .overflow:
             return overflowLineHeight
         case .collapsedSummary:
-            return overflowLineHeight
+            return collapsedSummaryHeight
         }
     }
 }
@@ -406,7 +421,7 @@ struct SidebarWorklaneRowLayout: Equatable {
             return .inline
         }
 
-        let contentWidth = paneRowContentWidth(for: availableWidth)
+        let contentWidth = paneRowContentWidth(for: availableWidth, paneRow: paneRow)
         guard contentWidth > 0 else {
             return .inline
         }
@@ -471,58 +486,20 @@ struct SidebarWorklaneRowLayout: Equatable {
         _ paneRow: WorklaneSidebarPaneRow,
         availableWidth: CGFloat?
     ) -> Bool {
-        hasVisibleText(paneRow.statusText)
+        paneStatusIsRedundantWithMark(paneRow) == false
             || (
                 paneRowPresentationMode(for: paneRow, availableWidth: availableWidth) == .adaptive
                     && hasVisibleText(paneRow.trailingText)
             )
     }
 
+    /// The status line is always one line: it truncates instead of wrapping.
     static func paneRowStatusLineCount(
         for paneRow: WorklaneSidebarPaneRow,
         availableWidth: CGFloat?,
         metrics: WorklaneRowLayoutMetrics = .sidebar
     ) -> Int {
-        guard
-            let availableWidth,
-            let statusText = SidebarStatusResolver.resolveMeasurementStatusText(
-                statusText: paneRow.statusText,
-                attentionState: paneRow.attentionState,
-                interactionKind: paneRow.interactionKind,
-                interactionLabel: paneRow.interactionLabel
-            )
-        else {
-            return 1
-        }
-
-        let trailingLayout = paneRowPresentationMode(
-            for: paneRow,
-            availableWidth: availableWidth
-        ) == .adaptive
-            ? paneRowStatusTrailingLayout(
-                for: paneRow,
-                availableWidth: availableWidth,
-                metrics: metrics
-            )
-            : .hidden
-
-        return lineCount(
-            for: statusText,
-            font: ShellMetrics.sidebarStatusFont(),
-            lineHeight: metrics.statusLineHeight,
-            width: paneStatusTextContentWidth(
-                for: availableWidth,
-                trailingWidth: trailingLayout.isVisible ? trailingLayout.width : 0,
-                hasIcon: SidebarStatusResolver.resolveStatusSymbolName(
-                    statusSymbolName: paneRow.statusSymbolName,
-                    attentionState: paneRow.attentionState,
-                    interactionKind: paneRow.interactionKind,
-                    interactionSymbolName: paneRow.interactionSymbolName
-                ).isEmpty == false,
-                hasProgress: paneRow.taskProgress != nil
-            ),
-            maxLineCount: 1
-        )
+        1
     }
 
     static func paneRowStatusTrailingLayout(
@@ -545,35 +522,22 @@ struct SidebarWorklaneRowLayout: Equatable {
             return .hidden
         }
 
-        let contentWidth = paneRowContentWidth(for: availableWidth)
+        let contentWidth = paneRowContentWidth(for: availableWidth, paneRow: paneRow)
         guard contentWidth > 0 else {
             return .hidden
         }
 
-        guard
-            let statusText = SidebarStatusResolver.resolveMeasurementStatusText(
-                statusText: paneRow.statusText,
-                attentionState: paneRow.attentionState,
-                interactionKind: paneRow.interactionKind,
-                interactionLabel: paneRow.interactionLabel
-            )
-        else {
+        guard let statusText = paneStatusTextBesideMark(paneRow) else {
             return SidebarPaneStatusTrailingLayout(
                 isVisible: true,
                 width: min(intrinsicTrailingWidth, contentWidth)
             )
         }
 
-        let hasIcon = SidebarStatusResolver.resolveStatusSymbolName(
-            statusSymbolName: paneRow.statusSymbolName,
-            attentionState: paneRow.attentionState,
-            interactionKind: paneRow.interactionKind,
-            interactionSymbolName: paneRow.interactionSymbolName
-        ).isEmpty == false
-        let progressWidth: CGFloat = paneRow.taskProgress == nil
+        // Pane status lines carry no symbol: the leading mark replaced it.
+        let iconWidth: CGFloat = paneRow.taskProgress == nil
             ? 0
             : SidebarTaskProgressIndicatorMetrics.reservedWidth
-        let iconWidth: CGFloat = (hasIcon ? 11 + 4 : 0) + progressWidth
         let maximumStatusTextWidth = max(1, contentWidth - iconWidth)
         let preferredStatusTextWidth = measuredWidth(
             for: statusText,
@@ -612,8 +576,8 @@ struct SidebarWorklaneRowLayout: Equatable {
 
         let finalStatusTextWidth = paneStatusTextContentWidth(
             for: availableWidth,
+            paneRow: paneRow,
             trailingWidth: resolvedTrailingWidth,
-            hasIcon: hasIcon,
             hasProgress: paneRow.taskProgress != nil
         )
         guard
@@ -634,10 +598,23 @@ struct SidebarWorklaneRowLayout: Equatable {
         )
     }
 
-    private static func paneRowContentWidth(for availableWidth: CGFloat) -> CGFloat {
-        availableWidth
+    /// The text column of a pane row: the card width less the row insets,
+    /// the status-mark column and, when the pane has a timestamp, the time
+    /// column.
+    static func paneRowContentWidth(
+        for availableWidth: CGFloat,
+        paneRow: WorklaneSidebarPaneRow
+    ) -> CGFloat {
+        let timeColumnWidth = paneRow.activityDate == nil
+            ? 0
+            : ShellMetrics.sidebarPaneColumnSpacing + ShellMetrics.sidebarPaneTimeColumnWidth
+        return availableWidth
             - (ShellMetrics.sidebarPaneRowHorizontalInset * 2)
-            - (ShellMetrics.sidebarPaneButtonHorizontalInset * 2)
+            - ShellMetrics.sidebarPaneButtonHorizontalInset
+            - ShellMetrics.sidebarPaneButtonTrailingInset
+            - ShellMetrics.sidebarPaneStatusMarkColumnWidth
+            - ShellMetrics.sidebarPaneColumnSpacing
+            - timeColumnWidth
     }
 
     private static func worklaneTextContentWidth(for availableWidth: CGFloat) -> CGFloat {
@@ -656,14 +633,11 @@ struct SidebarWorklaneRowLayout: Equatable {
 
     private static func paneStatusTextContentWidth(
         for availableWidth: CGFloat,
+        paneRow: WorklaneSidebarPaneRow,
         trailingWidth: CGFloat,
-        hasIcon: Bool,
         hasProgress: Bool
     ) -> CGFloat {
-        var width = paneRowContentWidth(for: availableWidth)
-        if hasIcon {
-            width -= 11 + 4
-        }
+        var width = paneRowContentWidth(for: availableWidth, paneRow: paneRow)
         if hasProgress {
             width -= SidebarTaskProgressIndicatorMetrics.reservedWidth
         }
@@ -770,28 +744,9 @@ private extension WorklaneRowLayoutMetrics {
         summary: WorklaneSidebarSummary,
         availableWidth: CGFloat?
     ) -> CGFloat {
-        var paneIndices = Set<Int>()
-        for row in visibleRows {
-            switch row {
-            case .panePrimary(let i), .paneDetail(let i), .paneStatus(let i), .paneServer(let i), .paneTaskList(let i), .paneSubagents(let i):
-                paneIndices.insert(i)
-            default:
-                break
-            }
+        height(for: visibleRows) { row in
+            lineHeight(for: row, summary: summary, availableWidth: availableWidth)
         }
-
-        // A collapsed card keeps the pane-card insets so its header does not
-        // shift when the card toggles.
-        let usesPaneInsets = !paneIndices.isEmpty || visibleRows.contains(.collapsedSummary)
-        var total = usesPaneInsets ? paneVerticalPadding : verticalPadding
-        for row in visibleRows {
-            total += lineHeight(for: row, summary: summary, availableWidth: availableWidth)
-        }
-        if visibleRows.count > 1 {
-            total += CGFloat(visibleRows.count - 1) * interlineSpacing
-        }
-        total += CGFloat(paneIndices.count) * paneButtonVerticalPadding
-        return total
     }
 
     func lineHeight(
@@ -813,12 +768,8 @@ private extension WorklaneRowLayoutMetrics {
                     metrics: self
                 )
             )
-        case .panePrimary(let index):
-            guard summary.displayPaneRows.indices.contains(index) else {
-                return primaryLineHeight
-            }
-            // Always 1 — pane primaries are single-line for shimmer compatibility.
-            return primaryLineHeight
+        case .panePrimary:
+            return paneTitleLineHeight
         case .paneStatus(let index):
             guard summary.displayPaneRows.indices.contains(index) else {
                 return statusLineHeight

@@ -56,7 +56,7 @@ final class SidebarSubagentBadgeTests: AppKitTestCase {
         XCTAssertGreaterThanOrEqual(badgeFrame.width, SidebarSubagentBadgeMetrics.minimumWidth)
         XCTAssertEqual(
             row.intrinsicContentSize.height,
-            collapsedHeight + 2 * ShellMetrics.sidebarDetailLineHeight + ShellMetrics.sidebarRowInterlineSpacing,
+            collapsedHeight + 2 * ShellMetrics.sidebarDetailLineHeight + ShellMetrics.sidebarPaneContentSpacing,
             accuracy: 0.001
         )
 
@@ -83,18 +83,18 @@ final class SidebarSubagentBadgeTests: AppKitTestCase {
         XCTAssertEqual(row.debugSnapshotForTesting.paneSubagentListTexts, [[]])
     }
 
-    func test_badge_uses_status_color_as_fill_like_the_status_icon() throws {
+    /// The status text went grey when the leading mark took over the state;
+    /// the badge keeps the running hue so it still reads as live work.
+    func test_badge_fill_keeps_the_running_status_color() throws {
         let theme = ZenttyTheme.fallback(for: nil)
         let row = makeRow()
         row.configure(with: makeSummary(subagents: threeSubagents), theme: theme, animated: false)
         row.layoutSubtreeIfNeeded()
 
-        let snapshot = row.debugSnapshotForTesting
         XCTAssertEqual(
-            snapshot.firstPaneSubagentBadgeFillColor?.srgbClamped,
-            snapshot.firstPaneStatusTextColor?.srgbClamped
+            row.debugSnapshotForTesting.firstPaneSubagentBadgeFillColor?.srgbClamped,
+            theme.statusRunning.srgbClamped
         )
-        XCTAssertEqual(snapshot.firstPaneStatusTextColor?.srgbClamped, theme.statusRunning.srgbClamped)
     }
 
     // MARK: - Helpers

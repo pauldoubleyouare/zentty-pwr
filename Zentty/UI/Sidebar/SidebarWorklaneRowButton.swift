@@ -17,9 +17,11 @@ final class SidebarWorklaneRowButton: NSButton {
     let worklaneID: WorklaneID?
 
     private let topLabel = SidebarStaticLabel()
-    private let topLabelSeparator = NSView()
     private let topLabelHeaderView = NSView()
+    private let headerTitleStack = NSStackView()
     private let collapseControl = SidebarWorklaneCollapseControl()
+    private let attentionBadge = SidebarWorklaneAttentionBadge()
+    private let paneCountLabel = SidebarStaticLabel()
     private let collapsedSummaryLabel = SidebarStaticLabel()
     private let collapsedSummaryContainer = NSView()
     private let primaryTextContainer = SidebarPrimaryTextContainerView()
@@ -363,10 +365,14 @@ final class SidebarWorklaneRowButton: NSButton {
             return nil
         }
 
-        // The chevron/badge toggles the card; it must never select the
-        // worklane or start a row drag, so it wins before the row itself.
+        // The chevron and badge toggle the card; they must never select the
+        // worklane or start a row drag, so they win before the row itself.
         if collapseControl.isDescendant(of: self), !collapseControl.isHiddenOrHasHiddenAncestor,
            let hit = collapseControl.hitTest(topLabelHeaderView.convert(point, from: superview)) {
+            return hit
+        }
+        if attentionBadge.isDescendant(of: self), !attentionBadge.isHiddenOrHasHiddenAncestor,
+           let hit = attentionBadge.hitTest(headerTitleStack.convert(point, from: superview)) {
             return hit
         }
 
@@ -689,23 +695,32 @@ final class SidebarWorklaneRowButton: NSButton {
         currentRenderPlan = renderPlan
         applyTextStackVerticalInsets(renderPlan)
 
-        topLabel.stringValue = summary.showsCollapsedCard
-            ? summary.collapsedHeaderText
-            : (summary.topLabel ?? "")
-        collapseControl.isHidden = summary.displayPaneRows.isEmpty
-        collapseControl.configure(
-            isCollapsed: summary.showsCollapsedCard,
-            badgeCount: summary.collapsedAttentionBadgeCount
+        topLabel.stringValue = (
+            summary.showsCollapsedCard
+                ? summary.collapsedHeaderText
+                : (summary.topLabel ?? "")
+        ).localizedUppercase
+        let hasPaneRows = summary.displayPaneRows.isEmpty == false
+        collapseControl.isHidden = !hasPaneRows
+        collapseControl.configure(isCollapsed: summary.showsCollapsedCard)
+        attentionBadge.configure(count: summary.collapsedAttentionBadgeCount)
+        paneCountLabel.stringValue = hasPaneRows ? "\(summary.displayPaneRows.count)" : ""
+        paneCountLabel.isHidden = !hasPaneRows
+        paneCountLabel.setAccessibilityLabel(
+            summary.displayPaneRows.count == 1 ? "1 pane" : "\(summary.displayPaneRows.count) panes"
         )
         collapsedSummaryLabel.stringValue = summary.showsCollapsedCard
             ? summary.collapsedSummaryText
             : ""
-        // Align the title with pane-row text (indented inside the pane
-        // button); paneless lanes render primary text un-indented, so the
-        // title follows suit there.
-        topLabelLeadingConstraint?.constant = summary.displayPaneRows.isEmpty
-            ? 0
-            : ShellMetrics.sidebarPaneButtonHorizontalInset
+        // Pane lanes put the title after the chevron, over the pane-row
+        // text; paneless lanes have no chevron and align it with their
+        // un-indented primary text.
+        topLabelLeadingConstraint?.constant = hasPaneRows
+            ? ShellMetrics.sidebarHeaderTitleLeadingInset
+            : 0
+        textStack.spacing = WorklaneRowLayoutMetrics.isPaneCard(renderPlan.visibleTextRows)
+            ? ShellMetrics.sidebarPaneRowSpacing
+            : ShellMetrics.sidebarRowInterlineSpacing
         overflowLabel.stringValue = summary.overflowText ?? ""
         contextPrefixLabel.stringValue = summary.contextPrefixText ?? ""
         if summary.displayPaneRows.isEmpty {
@@ -979,16 +994,26 @@ final class SidebarWorklaneRowButton: NSButton {
         let activeTextColor = selectedChrome.text
         let inactiveTextColor = currentTheme.sidebarButtonInactiveText
 
-        topLabel.textColor = SidebarWorklaneRowStyleResolver.topLabelTextColor(
+        let hasPaneRows = summary.displayPaneRows.isEmpty == false
+        let paneCardPalette = SidebarWorklaneRowStyleResolver.paneCardPalette(
             worklaneColor: summary.color,
             isActive: summary.isActive,
-            activeTextColor: activeTextColor,
+            isHovered: isHovered,
+            isPaneRowHovered: isPaneRowHovered,
             theme: currentTheme
         )
-        topLabelSeparator.layer?.backgroundColor = SidebarWorklaneRowStyleResolver.headerRuleColor(
-            worklaneColor: summary.color,
-            theme: currentTheme
-        ).cgColor
+        renderTopLabel(
+            text: topLabel.stringValue,
+            color: hasPaneRows
+                ? paneCardPalette.laneTitle
+                : SidebarWorklaneRowStyleResolver.topLabelTextColor(
+                    worklaneColor: summary.color,
+                    isActive: summary.isActive,
+                    activeTextColor: activeTextColor,
+                    theme: currentTheme
+                )
+        )
+        paneCountLabel.textColor = paneCardPalette.paneCount
         overflowLabel.textColor = SidebarWorklaneRowStyleResolver.overflowTextColor(
             isActive: summary.isActive,
             activeTextColor: activeTextColor,
@@ -999,8 +1024,8 @@ final class SidebarWorklaneRowButton: NSButton {
             isActive: summary.isActive,
             theme: currentTheme
         )
-        collapsedSummaryLabel.textColor = secondaryTextColor
-        collapseControl.applyColors(chevron: secondaryTextColor)
+        collapsedSummaryLabel.textColor = hasPaneRows ? paneCardPalette.collapsedSummary : secondaryTextColor
+        collapseControl.applyColors(chevron: paneCardPalette.chevron)
 
         if summary.displayPaneRows.isEmpty {
             let primaryColor = SidebarWorklaneRowStyleResolver.primaryTextColor(
@@ -1068,9 +1093,9 @@ final class SidebarWorklaneRowButton: NSButton {
             primaryBaseLabel.isHidden = false
             applyPaneRowColors(
                 paneRows: summary.displayPaneRows,
+                palette: paneCardPalette,
                 activeTextColor: activeTextColor,
-                inactiveTextColor: inactiveTextColor,
-                suppressesShimmer: summary.showsCollapsedCard
+                inactiveTextColor: inactiveTextColor
             )
         }
 
@@ -1078,10 +1103,14 @@ final class SidebarWorklaneRowButton: NSButton {
             worklaneColor: summary.color,
             theme: currentTheme
         )
-        for button in paneRowButtons {
+        for (index, button) in paneRowButtons.enumerated() {
+            let isFocusedInActiveLane = summary.isActive
+                && summary.displayPaneRows.indices.contains(index)
+                && summary.displayPaneRows[index].isFocused
             button.updateTheme(
                 hoverColor: paneRowInteractionColors.hover,
-                pressedColor: paneRowInteractionColors.pressed
+                pressedColor: paneRowInteractionColors.pressed,
+                restingColor: isFocusedInActiveLane ? paneCardPalette.focusedPaneBackground : .clear
             )
         }
 
@@ -1094,6 +1123,7 @@ final class SidebarWorklaneRowButton: NSButton {
             isHovered: isHovered,
             isPaneRowHovered: isPaneRowHovered,
             isReorderDragActive: isReorderDragActive,
+            isPaneCard: hasPaneRows,
             animated: animated,
             layer: layer
         )
@@ -1153,40 +1183,28 @@ final class SidebarWorklaneRowButton: NSButton {
         )
     }
 
-    /// `suppressesShimmer` is set while the card is collapsed: the pane rows
-    /// are off screen, and a shimmering label keeps the shared timer alive.
+    /// Pane rows carry no shimmer: the leading mark says a pane is working.
     private func applyPaneRowColors(
         paneRows: [WorklaneSidebarPaneRow],
+        palette: SidebarWorklaneRowStyleResolver.PaneCardPalette,
         activeTextColor: NSColor,
-        inactiveTextColor: NSColor,
-        suppressesShimmer: Bool = false
+        inactiveTextColor: NSColor
     ) {
+        let reducedMotion = reducedMotionProvider()
         for (index, paneRow) in paneRows.enumerated() {
             guard panePrimaryRows.indices.contains(index),
                 paneDetailLabels.indices.contains(index),
                 paneStatusRows.indices.contains(index),
                 paneServerRows.indices.contains(index),
                 paneTaskListRows.indices.contains(index),
-                paneSubagentRows.indices.contains(index)
+                paneSubagentRows.indices.contains(index),
+                paneRowButtons.indices.contains(index)
             else {
                 continue
             }
 
-            let isActive = currentSummary?.isActive ?? false
-            let primaryColor = SidebarWorklaneRowStyleResolver.panePrimaryTextColor(
-                isFocused: paneRow.isFocused,
-                isActive: isActive,
-                activeTextColor: activeTextColor,
-                inactiveTextColor: inactiveTextColor,
-                theme: currentTheme
-            )
-            let trailingColor = SidebarWorklaneRowStyleResolver.paneTrailingTextColor(
-                isFocused: paneRow.isFocused,
-                isActive: isActive,
-                activeTextColor: activeTextColor,
-                inactiveTextColor: inactiveTextColor,
-                theme: currentTheme
-            )
+            let mark = SidebarPaneStatusMark(paneRow: paneRow)
+            let primaryColor = mark == .idle ? palette.idlePaneTitle : palette.paneTitle
             let presentationMode: SidebarPaneRowPresentationMode
             if let panePresentations = currentRenderPlan?.paneRows,
                panePresentations.indices.contains(index) {
@@ -1194,67 +1212,45 @@ final class SidebarWorklaneRowButton: NSButton {
             } else {
                 presentationMode = .inline
             }
-            let paneShimmerTreatment: SidebarShimmerColorResolver.Treatment = isActive ? .shadow : .highlight
             panePrimaryRows[index].applyColors(
                 primaryColor: primaryColor,
-                trailingColor: trailingColor,
-                isShimmering: paneRow.isWorking && !suppressesShimmer,
-                shimmerColor: SidebarWorklaneRowStyleResolver.shimmerColor(
-                    baseTextColor: primaryColor,
-                    worklaneColor: currentSummary?.color,
-                    coloredEmphasis: paneRow.isFocused ? .focusedPane : .unfocusedPane,
-                    treatment: paneShimmerTreatment,
-                    isActive: isActive,
-                    theme: currentTheme
-                ),
-                reducedMotion: reducedMotionProvider(),
-                animatesLocalCodexSpinner: paneRow.animatesLocalCodexSpinner
+                trailingColor: palette.time,
+                isShimmering: false,
+                shimmerColor: primaryColor,
+                reducedMotion: reducedMotion,
+                animatesLocalCodexSpinner: false
             )
-            let detailColor = SidebarWorklaneRowStyleResolver.paneDetailTextColor(
-                isFocused: paneRow.isFocused,
-                isWorking: paneRow.isWorking,
-                isActive: isActive,
-                activeTextColor: activeTextColor,
-                inactiveTextColor: inactiveTextColor,
-                theme: currentTheme
+            paneRowButtons[index].configureStatusMark(
+                mark,
+                respondedColor: palette.respondedMark,
+                idleColor: palette.idleMark,
+                reducedMotion: reducedMotion
             )
-            paneDetailLabels[index].textColor = detailColor
+            paneRowButtons[index].applyTimeColor(
+                mark.emphasizesTime ? palette.needsYouTime : palette.time
+            )
+            paneRowRenderer.applyActivityColors(
+                at: index,
+                isUserPrompt: paneRow.detailIsUserPrompt,
+                prefixColor: palette.userPrompt,
+                textColor: palette.activity
+            )
             paneTaskListRows[index].applyColors(
                 primary: primaryColor,
-                secondary: detailColor,
+                secondary: palette.activity,
                 ruleColor: currentTheme.statusRunning
             )
-            paneSubagentRows[index].applyColors(primary: primaryColor, secondary: detailColor)
+            paneSubagentRows[index].applyColors(primary: primaryColor, secondary: palette.activity)
             paneStatusRows[index].applyColors(
-                textColor: SidebarWorklaneRowStyleResolver.statusTextColor(
-                    attentionState: paneRow.attentionState,
-                    theme: currentTheme
-                ),
-                trailingTextColor: presentationMode == .adaptive ? trailingColor : nil,
+                textColor: palette.activity,
+                trailingTextColor: presentationMode == .adaptive ? palette.time : nil,
                 progressColor: currentTheme.statusRunning,
-                isShimmering: paneRow.isWorking && paneRow.attentionState == .running && !suppressesShimmer,
-                shimmerColor: SidebarWorklaneRowStyleResolver.shimmerColor(
-                    baseTextColor: SidebarWorklaneRowStyleResolver.statusShimmerBaseColor(
-                        statusColor: currentTheme.statusRunning,
-                        theme: currentTheme
-                    ),
-                    worklaneColor: nil,
-                    coloredEmphasis: .full,
-                    treatment: .highlight,
-                    isActive: isActive,
-                    theme: currentTheme
-                ),
-                reducedMotion: reducedMotionProvider()
+                isShimmering: false,
+                shimmerColor: palette.activity,
+                reducedMotion: reducedMotion
             )
             paneServerRows[index].applyColors(
-                defaultColor: SidebarWorklaneRowStyleResolver.paneDetailTextColor(
-                    isFocused: paneRow.isFocused,
-                    isWorking: paneRow.isWorking,
-                    isActive: isActive,
-                    activeTextColor: activeTextColor,
-                    inactiveTextColor: inactiveTextColor,
-                    theme: currentTheme
-                ),
+                defaultColor: palette.activity,
                 hoverColor: currentTheme.statusRunning
             )
         }
@@ -1273,83 +1269,126 @@ final class SidebarWorklaneRowButton: NSButton {
 
     // MARK: - Layout Composition
 
-    /// Composes the title header: label with a hairline separator below,
-    /// rendered as one row so the layout's titleRowHeight stays in lockstep.
-    /// The label's leading inset is adjusted at configure time so the title
-    /// lines up with pane-row text (which is indented inside its button).
+    /// Composes the lane header, one fixed-height row: the chevron at the
+    /// leading edge, then the title, the collapsed card's attention badge,
+    /// and the pane count pinned to the trailing edge. The title's leading
+    /// inset is set at configure time: past the chevron on pane lanes, flush
+    /// on paneless ones.
     private func configureTopLabelHeader() {
         topLabelHeaderView.translatesAutoresizingMaskIntoConstraints = false
-        topLabelSeparator.translatesAutoresizingMaskIntoConstraints = false
-        topLabelSeparator.wantsLayer = true
-        topLabelHeaderView.addSubview(topLabel)
-        topLabelHeaderView.addSubview(topLabelSeparator)
-        topLabelHeaderView.addSubview(collapseControl)
+        topLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        topLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
+        headerTitleStack.orientation = .horizontal
+        headerTitleStack.alignment = .centerY
+        headerTitleStack.spacing = ShellMetrics.sidebarHeaderItemSpacing
+        headerTitleStack.detachesHiddenViews = true
+        headerTitleStack.translatesAutoresizingMaskIntoConstraints = false
+        headerTitleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        headerTitleStack.addArrangedSubview(topLabel)
+        headerTitleStack.addArrangedSubview(attentionBadge)
+        attentionBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        attentionBadge.target = self
+        attentionBadge.action = #selector(handleCollapseControlClicked(_:))
+
+        configureLabel(
+            paneCountLabel,
+            font: ShellMetrics.sidebarMetadataFont(),
+            lineBreakMode: .byClipping
+        )
+        paneCountLabel.alignment = .right
+        paneCountLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        paneCountLabel.setContentHuggingPriority(.required, for: .horizontal)
+
         collapseControl.target = self
         collapseControl.action = #selector(handleCollapseControlClicked(_:))
-        collapseControl.setContentCompressionResistancePriority(.required, for: .horizontal)
-        collapseControl.setContentHuggingPriority(.required, for: .horizontal)
-        topLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let topLabelLeading = topLabel.leadingAnchor.constraint(
+
+        topLabelHeaderView.addSubview(collapseControl)
+        topLabelHeaderView.addSubview(headerTitleStack)
+        topLabelHeaderView.addSubview(paneCountLabel)
+
+        let contentCenterOffset = ShellMetrics.sidebarTopLabelTopPadding
+            + ShellMetrics.sidebarTopLabelContentHeight / 2
+        let titleLeading = headerTitleStack.leadingAnchor.constraint(
             equalTo: topLabelHeaderView.leadingAnchor,
-            constant: ShellMetrics.sidebarPaneButtonHorizontalInset
+            constant: ShellMetrics.sidebarHeaderTitleLeadingInset
         )
-        topLabelLeadingConstraint = topLabelLeading
+        topLabelLeadingConstraint = titleLeading
         NSLayoutConstraint.activate([
-            topLabel.topAnchor.constraint(
+            topLabelHeaderView.heightAnchor.constraint(
+                equalToConstant: ShellMetrics.sidebarTopLabelRowHeight
+            ),
+            collapseControl.leadingAnchor.constraint(
+                equalTo: topLabelHeaderView.leadingAnchor,
+                constant: ShellMetrics.sidebarHeaderChevronLeadingInset
+                    - SidebarWorklaneCollapseControl.Metrics.hitPadding
+            ),
+            collapseControl.topAnchor.constraint(equalTo: topLabelHeaderView.topAnchor),
+            collapseControl.bottomAnchor.constraint(equalTo: topLabelHeaderView.bottomAnchor),
+            titleLeading,
+            headerTitleStack.centerYAnchor.constraint(
                 equalTo: topLabelHeaderView.topAnchor,
-                constant: ShellMetrics.sidebarTopLabelVerticalPadding
+                constant: contentCenterOffset
             ),
-            topLabelLeading,
-            topLabel.trailingAnchor.constraint(
-                lessThanOrEqualTo: collapseControl.leadingAnchor,
-                constant: -SidebarWorklaneCollapseControl.Metrics.spacing
+            headerTitleStack.heightAnchor.constraint(
+                equalToConstant: ShellMetrics.sidebarTopLabelContentHeight
             ),
-            collapseControl.trailingAnchor.constraint(
+            headerTitleStack.trailingAnchor.constraint(
+                lessThanOrEqualTo: paneCountLabel.leadingAnchor,
+                constant: -ShellMetrics.sidebarHeaderItemSpacing
+            ),
+            paneCountLabel.trailingAnchor.constraint(
                 equalTo: topLabelHeaderView.trailingAnchor,
-                constant: -ShellMetrics.sidebarPaneButtonHorizontalInset
+                constant: -ShellMetrics.sidebarHeaderTrailingInset
             ),
-            collapseControl.centerYAnchor.constraint(equalTo: topLabel.centerYAnchor),
-            collapseControl.heightAnchor.constraint(
-                equalToConstant: SidebarWorklaneCollapseControl.Metrics.badgeHeight
-            ),
-            topLabelSeparator.topAnchor.constraint(
-                equalTo: topLabel.bottomAnchor,
-                constant: ShellMetrics.sidebarTopLabelSeparatorSpacing
-            ),
-            topLabelSeparator.leadingAnchor.constraint(equalTo: topLabelHeaderView.leadingAnchor),
-            topLabelSeparator.trailingAnchor.constraint(equalTo: topLabelHeaderView.trailingAnchor),
-            topLabelSeparator.heightAnchor.constraint(
-                equalToConstant: ShellMetrics.sidebarTopLabelSeparatorHeight
-            ),
-            topLabelSeparator.bottomAnchor.constraint(
-                equalTo: topLabelHeaderView.bottomAnchor,
-                constant: -ShellMetrics.sidebarTopLabelVerticalPadding
+            paneCountLabel.centerYAnchor.constraint(equalTo: headerTitleStack.centerYAnchor),
+            paneCountLabel.widthAnchor.constraint(
+                greaterThanOrEqualToConstant: ShellMetrics.sidebarHeaderPaneCountMinimumWidth
             ),
         ])
     }
 
+    /// The title is uppercase with a little tracking; both live in the
+    /// attributed string so the color has to be set here too.
+    private func renderTopLabel(text: String, color: NSColor) {
+        topLabel.textColor = color
+        topLabel.attributedStringValue = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: ShellMetrics.sidebarTitleFont(),
+                .foregroundColor: color,
+                .kern: ShellMetrics.SidebarRowTypography.topLabelKern,
+            ]
+        )
+    }
+
     /// The collapsed summary line sits under the title at the title's
-    /// indent (pane-row text indent), one overflow-font line tall.
+    /// indent, one activity-font line plus the card's closing padding.
     private func configureCollapsedSummaryLabel() {
         configureLabel(
             collapsedSummaryLabel,
-            font: ShellMetrics.sidebarOverflowFont(),
+            font: ShellMetrics.sidebarActivityFont(),
             lineBreakMode: .byTruncatingTail
         )
+        collapsedSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         collapsedSummaryContainer.translatesAutoresizingMaskIntoConstraints = false
         collapsedSummaryContainer.addSubview(collapsedSummaryLabel)
         NSLayoutConstraint.activate([
             collapsedSummaryLabel.leadingAnchor.constraint(
                 equalTo: collapsedSummaryContainer.leadingAnchor,
-                constant: ShellMetrics.sidebarPaneButtonHorizontalInset
+                constant: ShellMetrics.sidebarHeaderTitleLeadingInset
             ),
             collapsedSummaryLabel.trailingAnchor.constraint(
                 lessThanOrEqualTo: collapsedSummaryContainer.trailingAnchor,
-                constant: -ShellMetrics.sidebarPaneButtonHorizontalInset
+                constant: -ShellMetrics.sidebarHeaderTrailingInset
             ),
-            collapsedSummaryLabel.centerYAnchor.constraint(equalTo: collapsedSummaryContainer.centerYAnchor),
+            collapsedSummaryLabel.topAnchor.constraint(equalTo: collapsedSummaryContainer.topAnchor),
+            collapsedSummaryLabel.heightAnchor.constraint(
+                equalToConstant: ShellMetrics.sidebarCollapsedSummaryLineHeight
+            ),
             collapsedSummaryContainer.heightAnchor.constraint(
-                equalToConstant: ShellMetrics.sidebarOverflowLineHeight
+                equalToConstant: ShellMetrics.sidebarCollapsedSummaryLineHeight
+                    + ShellMetrics.sidebarCollapsedSummaryBottomPadding
             ),
         ])
     }
@@ -1383,6 +1422,10 @@ final class SidebarWorklaneRowButton: NSButton {
             buttons: paneRowButtons,
             containers: paneRowContainers
         )
+    }
+
+    func refreshRelativeTimes(now: Date) {
+        paneRowRenderer.refreshRelativeTimes(now: now)
     }
 
     func primaryMinX(in view: NSView) -> CGFloat {
@@ -1440,8 +1483,9 @@ final class SidebarWorklaneRowButton: NSButton {
             paneRowButtons: paneRowButtons,
             paneRowContainers: paneRowContainers,
             tintLayer: chrome.tintLayer,
-            topLabelSeparator: topLabelSeparator,
             collapseControl: collapseControl,
+            attentionBadge: attentionBadge,
+            paneCountLabel: paneCountLabel,
             collapsedSummaryLabel: collapsedSummaryLabel,
             setHovered: { [weak self] hovered in
                 self?.isHovered = hovered

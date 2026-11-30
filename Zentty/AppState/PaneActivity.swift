@@ -13,10 +13,13 @@ struct PaneActivity: Equatable, Sendable {
         self.updatedAt = updatedAt
     }
 
+    /// Leads the user's own prompt in the sidebar line.
+    static let userPrefix = "You: "
+
     /// The sidebar line: the user's prompt reads "You: …", a reply reads as is.
     var displayText: String? {
         guard let text = AgentActivityText.summaryLine(text) else { return nil }
-        return role == .user ? "You: \(text)" : text
+        return role == .user ? Self.userPrefix + text : text
     }
 
     /// Folds one lifecycle payload into the pane's activity.

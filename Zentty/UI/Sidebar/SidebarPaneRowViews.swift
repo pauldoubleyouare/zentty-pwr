@@ -683,6 +683,10 @@ final class SidebarPanePrimaryRowView: NSView {
         shimmerLabel.shimmerColor
     }
 
+    var isShimmeringForTesting: Bool {
+        shimmerLabel.isShimmering
+    }
+
     var renderedTrailingTextColorForTesting: NSColor {
         trailingLabelView.textColor ?? .clear
     }
@@ -726,7 +730,7 @@ final class SidebarPanePrimaryRowView: NSView {
     override var intrinsicContentSize: NSSize {
         NSSize(
             width: NSView.noIntrinsicMetric,
-            height: heightConstraint?.constant ?? ShellMetrics.sidebarPrimaryLineHeight
+            height: heightConstraint?.constant ?? ShellMetrics.sidebarPaneTitleLineHeight
         )
     }
 
@@ -799,7 +803,7 @@ final class SidebarPanePrimaryRowView: NSView {
         stack.addArrangedSubview(trailingLabelView)
         addSubview(stack)
 
-        let heightConstraint = heightAnchor.constraint(equalToConstant: ShellMetrics.sidebarPrimaryLineHeight)
+        let heightConstraint = heightAnchor.constraint(equalToConstant: ShellMetrics.sidebarPaneTitleLineHeight)
         heightConstraint.priority = .defaultHigh
         self.heightConstraint = heightConstraint
         NSLayoutConstraint.activate([
@@ -948,7 +952,7 @@ final class SidebarPanePrimaryRowView: NSView {
         trailingLabelView.isHidden =
             movesTrailingToStatusRow || (trailingText?.isEmpty ?? true)
         stack.alignment = .centerY
-        heightConstraint?.constant = ShellMetrics.sidebarPrimaryLineHeight
+        heightConstraint?.constant = ShellMetrics.sidebarPaneTitleLineHeight
         invalidateIntrinsicContentSize()
     }
 
@@ -1149,8 +1153,10 @@ final class SidebarPaneTextRowView: NSView {
         self.textColor = textColor
         self.trailingTextColor = trailingTextColor ?? .clear
         self.reducedMotion = reducedMotion
-        // Same tint as the status icon and text so the line reads as one unit.
-        subagentBadgeView.applyFillColor(textColor)
+        // The status text is grey beside the leading mark; the badge keeps
+        // the running hue, like the task-progress ring, because subagents are
+        // live work.
+        subagentBadgeView.applyFillColor(progressColor)
         let dimmedColor = isShimmering
             ? textColor.withAlphaComponent(textColor.alphaComponent * 0.90)
             : textColor

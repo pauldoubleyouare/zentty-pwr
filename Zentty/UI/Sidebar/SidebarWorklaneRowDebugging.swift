@@ -93,8 +93,6 @@ struct SidebarWorklaneRowDebugSnapshot {
     /// an ordinary drop shadow instead.
     let groupGlowColor: NSColor?
     let groupGlowRadius: CGFloat
-    /// The rule under the lane header title.
-    let headerRuleColor: NSColor?
     let appearanceMatch: NSAppearance.Name?
     let configureApplyCount: Int
 }
@@ -150,8 +148,9 @@ struct SidebarWorklaneRowDebugAccess {
     let paneRowButtons: [SidebarPaneRowButton]
     let paneRowContainers: [SidebarInsetContainerView]
     let tintLayer: CALayer
-    let topLabelSeparator: NSView
     let collapseControl: SidebarWorklaneCollapseControl
+    let attentionBadge: SidebarWorklaneAttentionBadge
+    let paneCountLabel: SidebarStaticLabel
     let collapsedSummaryLabel: SidebarStaticLabel
     let setHovered: (Bool) -> Void
     let setStatusProgressRevealVisible: (Bool, Bool) -> Void
@@ -325,8 +324,6 @@ extension SidebarWorklaneRowButton {
             // card shadow always falls downward.
             groupGlowColor: isGlowing ? glowColor : nil,
             groupGlowRadius: isGlowing ? (access.owner.layer?.shadowRadius ?? 0) : 0,
-            headerRuleColor: access.topLabelSeparator.layer?.backgroundColor
-                .flatMap(NSColor.init(cgColor:)),
             appearanceMatch: access.owner.appearance?.bestMatch(from: [.darkAqua, .aqua]),
             configureApplyCount: access.configureApplyCount
         )

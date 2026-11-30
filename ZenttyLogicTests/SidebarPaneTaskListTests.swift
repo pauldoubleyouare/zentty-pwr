@@ -176,7 +176,7 @@ final class SidebarPaneTaskListTests: AppKitTestCase {
         )
         XCTAssertEqual(
             expanded.rowHeight - collapsed.rowHeight,
-            3 * ShellMetrics.sidebarDetailLineHeight + ShellMetrics.sidebarRowInterlineSpacing,
+            3 * ShellMetrics.sidebarDetailLineHeight + ShellMetrics.sidebarPaneContentSpacing,
             accuracy: 0.001
         )
     }
@@ -206,7 +206,7 @@ final class SidebarPaneTaskListTests: AppKitTestCase {
         )
         XCTAssertEqual(
             row.intrinsicContentSize.height,
-            collapsedHeight + 3 * ShellMetrics.sidebarDetailLineHeight + ShellMetrics.sidebarRowInterlineSpacing,
+            collapsedHeight + 3 * ShellMetrics.sidebarDetailLineHeight + ShellMetrics.sidebarPaneContentSpacing,
             accuracy: 0.001
         )
 

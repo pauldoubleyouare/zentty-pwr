@@ -103,12 +103,30 @@ enum ChromeGeometry {
 
 enum ShellMetrics {
     enum SidebarRowTypography {
+        /// Lane title: uppercase monospaced caps, tracked out.
         static func topLabelFont() -> NSFont {
-            NSFont.systemFont(ofSize: 11, weight: .semibold)
+            NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
         }
 
+        /// 0.08em at 11pt.
+        static let topLabelKern: CGFloat = 0.88
+
         static func primaryFont() -> NSFont {
-            NSFont.systemFont(ofSize: 13, weight: .semibold)
+            NSFont.systemFont(ofSize: 13, weight: .medium)
+        }
+
+        /// The pane's latest prompt or reply under its title.
+        static func activityFont() -> NSFont {
+            NSFont.systemFont(ofSize: 12, weight: .regular)
+        }
+
+        /// Pane count, relative time and attention badge.
+        static func metadataFont() -> NSFont {
+            NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        }
+
+        static func badgeFont() -> NSFont {
+            NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
         }
 
         static func statusFont() -> NSFont {
@@ -166,11 +184,27 @@ enum ShellMetrics {
     static let sidebarRowVerticalPadding: CGFloat = sidebarRowTopInset + sidebarRowBottomInset
     static let sidebarRowInterlineSpacing: CGFloat = 3
     static let sidebarTitleLineHeight: CGFloat = SidebarRowTypography.topLabelLineHeight
-    /// Hairline separator drawn below a worklane's custom title header.
-    static let sidebarTopLabelSeparatorSpacing: CGFloat = 5
-    static let sidebarTopLabelSeparatorHeight: CGFloat = 1
-    /// Breathing room above the title label and below its separator.
-    static let sidebarTopLabelVerticalPadding: CGFloat = 3
+    /// Worklane header: padding above and below one content line tall enough
+    /// for the attention badge, so the header never changes height with it.
+    static let sidebarTopLabelTopPadding: CGFloat = 8
+    static let sidebarTopLabelBottomPadding: CGFloat = 6
+    static let sidebarTopLabelContentHeight: CGFloat = 18
+    static let sidebarTopLabelRowHeight: CGFloat =
+        sidebarTopLabelTopPadding + sidebarTopLabelContentHeight + sidebarTopLabelBottomPadding
+    /// Header columns, measured from the header's leading edge: the chevron
+    /// sits over the pane rows' status marks, the title over their text.
+    static let sidebarHeaderChevronLeadingInset: CGFloat = 6
+    static let sidebarHeaderChevronSize: CGFloat = 10
+    static let sidebarHeaderItemSpacing: CGFloat = 8
+    static let sidebarHeaderTitleLeadingInset: CGFloat =
+        sidebarHeaderChevronLeadingInset + sidebarHeaderChevronSize + sidebarHeaderItemSpacing
+    static let sidebarHeaderTrailingInset: CGFloat = 8
+    static let sidebarHeaderPaneCountMinimumWidth: CGFloat = 16
+    static let sidebarHeaderBadgeHeight: CGFloat = 18
+    static let sidebarHeaderBadgeHorizontalPadding: CGFloat = 5
+    /// Collapsed card: one summary line under the title, then breathing room.
+    static let sidebarCollapsedSummaryLineHeight: CGFloat = 16
+    static let sidebarCollapsedSummaryBottomPadding: CGFloat = 6
     static let sidebarPrimaryLineHeight: CGFloat = SidebarRowTypography.primaryLineHeight
     static let sidebarStatusLineHeight: CGFloat = SidebarRowTypography.statusLineHeight
     static let sidebarDetailLineHeight: CGFloat = SidebarRowTypography.detailLineHeight
@@ -196,14 +230,31 @@ enum ShellMetrics {
     static let sidebarCreateWorklanePeekVerticalOffset: CGFloat = 8
     static let sidebarCreateWorklanePinnedLeadingPad: CGFloat = 4
     static let footerHeight: CGFloat = sidebarCreateWorklaneButtonHeight
-    static let sidebarPaneRowHorizontalInset: CGFloat = 6
-    static let sidebarPaneRowVerticalInset: CGFloat = 6
+    /// Card edge (border included) to pane row, each side.
+    static let sidebarPaneRowHorizontalInset: CGFloat = 5
+    /// Card edge to header (top) and to the last pane row (bottom).
+    static let sidebarPaneCardTopInset: CGFloat = 3
+    static let sidebarPaneCardBottomInset: CGFloat = 5
+    /// Gap between two pane rows in one card.
+    static let sidebarPaneRowSpacing: CGFloat = 1
     static let sidebarPaneButtonHorizontalInset: CGFloat = 6
-    static let sidebarPaneButtonVerticalInset: CGFloat = 3.5
-    static let sidebarPaneButtonCornerRadius: CGFloat = ChromeGeometry.innerRadius(
-        outerRadius: sidebarRowCornerRadius,
-        inset: sidebarPaneRowHorizontalInset
+    static let sidebarPaneButtonTrailingInset: CGFloat = 8
+    static let sidebarPaneButtonVerticalInset: CGFloat = 7
+    static let sidebarPaneButtonCornerRadius: CGFloat = 6
+    /// Pane row columns: status mark, text, relative time.
+    static let sidebarPaneStatusMarkColumnWidth: CGFloat = 14
+    static let sidebarPaneColumnSpacing: CGFloat = 10
+    /// Wide enough for "59m", "23h" or "now" in the metadata font.
+    static let sidebarPaneTimeColumnWidth: CGFloat = ceil(
+        NSAttributedString(
+            string: "00m",
+            attributes: [.font: SidebarRowTypography.metadataFont()]
+        ).size().width
     )
+    static let sidebarPaneTitleLineHeight: CGFloat = 18
+    static let sidebarPaneActivityLineHeight: CGFloat = 16
+    /// Between a pane's title, activity and any status, server or list rows.
+    static let sidebarPaneContentSpacing: CGFloat = 2
     static let paneSubRowHeight: CGFloat = 24
     static let paneSubRowIndent: CGFloat = 16
     /// Band stolen from each adjacent worklane row edge so the narrow
@@ -224,10 +275,7 @@ enum ShellMetrics {
         includesOverflow: Bool
     ) -> CGFloat {
         let clampedDetailLineCount = max(0, detailLineCount)
-        let topLabelRowHeight = sidebarTitleLineHeight
-            + sidebarTopLabelSeparatorSpacing
-            + sidebarTopLabelSeparatorHeight
-            + sidebarTopLabelVerticalPadding * 2
+        let topLabelRowHeight = sidebarTopLabelRowHeight
         let visibleLineHeights: [CGFloat] =
             [
                 includesTopLabel ? topLabelRowHeight : nil,
@@ -265,5 +313,13 @@ enum ShellMetrics {
 
     static func sidebarOverflowFont() -> NSFont {
         SidebarRowTypography.overflowFont()
+    }
+
+    static func sidebarActivityFont() -> NSFont {
+        SidebarRowTypography.activityFont()
+    }
+
+    static func sidebarMetadataFont() -> NSFont {
+        SidebarRowTypography.metadataFont()
     }
 }

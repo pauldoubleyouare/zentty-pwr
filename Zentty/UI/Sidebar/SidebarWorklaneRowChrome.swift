@@ -96,6 +96,7 @@ final class SidebarWorklaneRowChrome {
         isHovered: Bool,
         isPaneRowHovered: Bool,
         isReorderDragActive: Bool,
+        isPaneCard: Bool = false,
         animated: Bool,
         layer: CALayer?
     ) {
@@ -107,7 +108,7 @@ final class SidebarWorklaneRowChrome {
         let inactiveBorder = theme.sidebarButtonInactiveBorder.withAlphaComponent(
             isHovered ? 0.30 : 0.22
         )
-        let groupBorder = SidebarWorklaneRowStyleResolver.groupBorder(
+        let resolvedBorder = SidebarWorklaneRowStyleResolver.groupBorder(
             worklaneColor: summary.color,
             isActive: summary.isActive,
             isHovered: isHovered,
@@ -116,6 +117,15 @@ final class SidebarWorklaneRowChrome {
             inactiveBorder: inactiveBorder,
             theme: theme
         )
+        // A pane card marks its active state with the brighter stroke and
+        // the focused pane's fill; a bloom and a solid fill would bury both.
+        let groupBorder = isPaneCard
+            ? SidebarWorklaneRowStyleResolver.GroupBorder(
+                color: resolvedBorder.color,
+                width: resolvedBorder.width,
+                glow: nil
+            )
+            : resolvedBorder
         let normalShadowStyle = Self.shadowStyle(
             for: groupBorder,
             isActive: summary.isActive
@@ -126,7 +136,7 @@ final class SidebarWorklaneRowChrome {
             layer?.zPosition = summary.isActive ? 10 : 0
             layer?.backgroundColor =
                 SidebarWorklaneRowStyleResolver.resolvedBackgroundColor(
-                    isActive: summary.isActive,
+                    isActive: summary.isActive && !isPaneCard,
                     isWorking: isWorking,
                     isHovered: isHovered,
                     isPaneRowHovered: isPaneRowHovered,
@@ -145,7 +155,8 @@ final class SidebarWorklaneRowChrome {
                 worklaneColor: summary.color,
                 isActive: summary.isActive,
                 isHovered: isHovered,
-                isPaneRowHovered: isPaneRowHovered
+                isPaneRowHovered: isPaneRowHovered,
+                theme: theme
             )
         }
     }
