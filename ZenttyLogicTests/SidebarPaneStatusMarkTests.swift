@@ -64,11 +64,16 @@ final class SidebarPaneStatusMarkTests: AppKitTestCase {
         XCTAssertEqual(mark(attentionState: nil), .idle)
     }
 
-    func test_mark_without_attention_follows_working_and_starting() {
+    func test_mark_without_attention_follows_working() {
         XCTAssertEqual(mark(attentionState: nil, isWorking: true), .working)
+    }
+
+    /// A resumed Claude session reports "starting" until its first prompt,
+    /// which can be days: it sits at the prompt, so it reads as idle.
+    func test_starting_without_work_reads_as_idle() {
         var starting = paneRow(attentionState: nil)
         starting.isStarting = true
-        XCTAssertEqual(SidebarPaneStatusMark(paneRow: starting), .working)
+        XCTAssertEqual(SidebarPaneStatusMark(paneRow: starting), .idle)
     }
 
     func test_any_pending_interaction_needs_you_whatever_the_attention_state() {

@@ -3,7 +3,8 @@ import Foundation
 /// The glyph in a pane row's leading column: what the pane's agent is doing,
 /// reduced to the four states worth a glance.
 enum SidebarPaneStatusMark: Equatable {
-    /// Running or starting: a blue ring.
+    /// Running: a blue ring. Starting is not working: a resumed session
+    /// stays "starting" at its prompt until the next turn.
     case working
     /// Waiting on input, an approval or another interaction: a red dot.
     case needsYou
@@ -26,7 +27,7 @@ enum SidebarPaneStatusMark: Equatable {
         case .needsInput:
             self = .needsYou
         case nil:
-            self = paneRow.isWorking || paneRow.isStarting ? .working : .idle
+            self = paneRow.isWorking ? .working : .idle
         }
     }
 
