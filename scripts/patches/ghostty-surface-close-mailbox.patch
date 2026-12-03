@@ -1,0 +1,58 @@
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 59bddf04c..fd4942589 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -139,6 +139,13 @@ io: termio.Termio,
+ io_thread: termio.Thread,
+ io_thr: std.Thread,
+ 
++/// Zentty: set once deinit starts tearing down this surface's threads.
++/// From then on a `.forever` push into the app mailbox from a renderer,
++/// io or read thread gives up instead of blocking (see apprt/surface.zig
++/// Mailbox.push), because the main thread that drains that mailbox is
++/// blocked joining those same threads.
++closing: std.atomic.Value(bool) = .init(false),
++
+ /// Terminal inspector
+ inspector: ?*inspectorpkg.Inspector = null,
+ 
+@@ -848,6 +855,7 @@ pub fn deinit(self: *Surface) void {
+ 
+     // Stop rendering thread
+     {
++        self.closing.store(true, .release);
+         self.renderer_thread.stop.notify() catch |err|
+             log.err("error notifying renderer thread to stop, may stall err={}", .{err});
+         self.renderer_thr.join();
+diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
+index 3b1a04d8a..73e3c8524 100644
+--- a/src/apprt/surface.zig
++++ b/src/apprt/surface.zig
+@@ -197,12 +197,25 @@ pub const Mailbox = struct {
+         // Surface message sending is actually implemented on the app
+         // thread, so we have to rewrap the message with our surface
+         // pointer and send it to the app thread.
+-        return self.app.push(.{
++        const wrapped: App.Message = .{
+             .surface_message = .{
+                 .surface = self.surface,
+                 .message = msg,
+             },
+-        }, timeout);
++        };
++        if (timeout != .forever) return self.app.push(wrapped, timeout);
++
++        // Zentty: a `.forever` push from a surface thread into a full app
++        // mailbox deadlocks pane close. Surface.deinit runs on the main
++        // thread, the only thread that drains the app mailbox, and joins the
++        // renderer and io threads; the io thread in turn joins the read
++        // thread. Retry in short slices and drop the message once the
++        // surface is closing: nobody will read it for a dying surface.
++        while (true) {
++            const n = self.app.push(wrapped, .{ .ns = 10 * std.time.ns_per_ms });
++            if (n > 0) return n;
++            if (self.surface.closing.load(.acquire)) return 0;
++        }
+     }
+ };
+ 
