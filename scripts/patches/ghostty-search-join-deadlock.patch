@@ -1,0 +1,131 @@
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 898e65689..59bddf04c 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -188,6 +188,10 @@ command_timer: ?std.Io.Timestamp = null,
+ /// Search state
+ search: ?Search = null,
+ 
++/// True while the main thread stops and joins the search thread. Read on
++/// the search thread by `pushSearchSurfaceMessage` (Zentty patch).
++search_stopping: std.atomic.Value(bool) = .init(false),
++
+ /// Used to rate limit BEL handling.
+ last_bell_time: ?std.Io.Timestamp = null,
+ 
+@@ -215,7 +219,14 @@ const Search = struct {
+     state: terminal.search.Thread,
+     thread: std.Thread,
+ 
+-    pub fn deinit(self: *Search) void {
++    /// `stopping` is the surface's `search_stopping` flag. It is raised
++    /// before the join so a search thread blocked pushing into the full
++    /// app mailbox gives up: the main thread, which joins here, is the
++    /// only thread that drains that mailbox (Zentty patch).
++    pub fn deinit(self: *Search, stopping: *std.atomic.Value(bool)) void {
++        stopping.store(true, .release);
++        defer stopping.store(false, .release);
++
+         // Notify the thread to stop
+         self.state.stop.notify() catch |err| log.err(
+             "error notifying search thread to stop, may stall err={}",
+@@ -833,7 +844,7 @@ pub fn init(
+ 
+ pub fn deinit(self: *Surface) void {
+     // Stop search thread
+-    if (self.search) |*s| s.deinit();
++    if (self.search) |*s| s.deinit(&self.search_stopping);
+ 
+     // Stop rendering thread
+     {
+@@ -1492,6 +1503,20 @@ fn passwordInput(self: *Surface, v: bool) !void {
+     try self.queueRender();
+ }
+ 
++/// Push a search-thread message into the surface mailbox (Zentty patch).
++///
++/// The surface mailbox forwards to the app mailbox, which only the main
++/// thread drains, and the main thread joins this thread when a search ends.
++/// A `.forever` push into a full app mailbox during that join deadlocks the
++/// app: with dozens of busy surfaces the mailbox is often full. So push in
++/// short slices, and drop the message once the search is stopping.
++fn pushSearchSurfaceMessage(self: *Surface, msg: Message) void {
++    while (true) {
++        if (self.surfaceMailbox().push(msg, .{ .ns = 10 * std.time.ns_per_ms }) > 0) return;
++        if (self.search_stopping.load(.acquire)) return;
++    }
++}
++
+ fn searchCallback(event: terminal.search.Thread.Event, ud: ?*anyopaque) void {
+     // IMPORTANT: This function is run on the SEARCH THREAD! It is NOT SAFE
+     // to access anything other than values that never change on the surface.
+@@ -1547,10 +1572,7 @@ fn searchCallback_(
+                 );
+ 
+                 // Send the selected index to the surface mailbox
+-                _ = self.surfaceMailbox().push(
+-                    .{ .search_selected = sel.idx },
+-                    .forever,
+-                );
++                self.pushSearchSurfaceMessage(.{ .search_selected = sel.idx });
+             } else {
+                 // Reset our selected match
+                 _ = self.renderer_thread.mailbox.push(
+@@ -1560,20 +1582,14 @@ fn searchCallback_(
+                 );
+ 
+                 // Reset the selected index
+-                _ = self.surfaceMailbox().push(
+-                    .{ .search_selected = null },
+-                    .forever,
+-                );
++                self.pushSearchSurfaceMessage(.{ .search_selected = null });
+             }
+ 
+             try self.renderer_thread.wakeup.notify();
+         },
+ 
+         .total_matches => |total| {
+-            _ = self.surfaceMailbox().push(
+-                .{ .search_total = total },
+-                .forever,
+-            );
++            self.pushSearchSurfaceMessage(.{ .search_total = total });
+         },
+ 
+         // When we quit, tell our renderer to reset any search state.
+@@ -1594,14 +1610,8 @@ fn searchCallback_(
+             try self.renderer_thread.wakeup.notify();
+ 
+             // Reset search totals in the surface
+-            _ = self.surfaceMailbox().push(
+-                .{ .search_total = null },
+-                .forever,
+-            );
+-            _ = self.surfaceMailbox().push(
+-                .{ .search_selected = null },
+-                .forever,
+-            );
++            self.pushSearchSurfaceMessage(.{ .search_total = null });
++            self.pushSearchSurfaceMessage(.{ .search_selected = null });
+         },
+ 
+         // Unhandled, so far.
+@@ -5366,7 +5376,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+             const performed = self.search != null;
+ 
+             if (self.search) |*s| {
+-                s.deinit();
++                s.deinit(&self.search_stopping);
+                 self.search = null;
+             }
+ 
+@@ -5411,7 +5421,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+ 
+             // Zero-length text means stop searching.
+             if (text.len == 0) {
+-                s.deinit();
++                s.deinit(&self.search_stopping);
+                 self.search = null;
+                 break :search;
+             }

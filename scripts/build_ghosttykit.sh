@@ -173,6 +173,16 @@ if grep -q "kCVPixelFormatType_30RGB_r210" "${pixel_format_file}"; then
   grep -q "0x72323130" "${pixel_format_file}" || { echo "pixel_format patch failed" >&2; exit 1; }
 fi
 
+# Patches on top of the pinned revision. scripts/ghosttykit-inputs folds them
+# into the build stamp, so adding or changing one forces a rebuild.
+for patch_file in "${SCRIPT_DIR}"/patches/ghostty-*.patch; do
+  [[ -e "${patch_file}" ]] || continue
+  if git -C "${SOURCE_DIR}" apply --reverse --check "${patch_file}" >/dev/null 2>&1; then
+    continue
+  fi
+  git -C "${SOURCE_DIR}" apply "${patch_file}" || { echo "Failed to apply ${patch_file}" >&2; exit 1; }
+done
+
 (
   cd "${SOURCE_DIR}"
   "${BUILD_ENV[@]}" "${ZIG_COMMAND}" build -Doptimize=ReleaseFast -Demit-macos-app=false -Dxcframework-target="${build_target}"
