@@ -918,6 +918,18 @@ final class SidebarPanePrimaryRowView: NSView {
         baseLabel.isHidden = false
     }
 
+    /// Bold while the pane holds an unread reply, medium once it's read.
+    func applyTitleWeight(isUnread: Bool) {
+        let font = ShellMetrics.sidebarPaneTitleFont(isUnread: isUnread)
+        guard baseLabel.font != font else { return }
+        baseLabel.font = font
+        shimmerLabel.font = font
+    }
+
+    var titleFontForTesting: NSFont {
+        baseLabel.font ?? ShellMetrics.sidebarPrimaryFont()
+    }
+
     func setShimmerCoordinator(_ coordinator: SidebarShimmerCoordinator?) {
         shimmerLabel.shimmerCoordinator = coordinator
     }

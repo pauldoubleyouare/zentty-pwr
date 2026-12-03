@@ -309,7 +309,7 @@ enum SidebarWorklaneRowStyleResolver {
             userPrompt: legible(quietTitle),
             time: metadata,
             needsYouTime: legible(SidebarPaneStatusMarkView.Palette.needsYouTime),
-            respondedMark: legible(theme.primaryText),
+            respondedMark: legible(SidebarPaneStatusMarkView.Palette.responded),
             idleMark: opaque(theme.tertiaryText)
                 .mixed(towards: surface, amount: PaneCardMetrics.idleMarkSurfaceMix),
             focusedPaneBackground: focusedPaneBackground

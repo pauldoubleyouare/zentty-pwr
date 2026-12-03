@@ -9,6 +9,9 @@ final class SidebarPaneStatusMarkView: NSView {
     enum Palette {
         static let working = NSColor(srgbRed: 0x5A / 255, green: 0xB0 / 255, blue: 0xFF / 255, alpha: 1)
         static let needsYou = NSColor(srgbRed: 0xFF / 255, green: 0x4D / 255, blue: 0x3D / 255, alpha: 1)
+        /// An agent finished and Paul hasn't looked yet. The pane card
+        /// darkens it on light themes until it clears contrast.
+        static let responded = NSColor(srgbRed: 0x30 / 255, green: 0xD1 / 255, blue: 0x58 / 255, alpha: 1)
         /// The trailing time of a pane that needs you.
         static let needsYouTime = NSColor(srgbRed: 0xFF / 255, green: 0x6B / 255, blue: 0x5E / 255, alpha: 1)
     }
@@ -69,8 +72,9 @@ final class SidebarPaneStatusMarkView: NSView {
         )
     }
 
-    /// `respondedColor` and `idleColor` follow the theme's text greys; the
-    /// working blue and needs-you red do not.
+    /// `respondedColor` is the green tuned to the card's surface and
+    /// `idleColor` follows the theme's text greys; the working blue and
+    /// needs-you red are fixed.
     func configure(
         mark: SidebarPaneStatusMark,
         respondedColor: NSColor,

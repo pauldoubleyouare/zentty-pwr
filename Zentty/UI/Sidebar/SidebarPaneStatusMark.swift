@@ -9,7 +9,7 @@ enum SidebarPaneStatusMark: Equatable {
     /// Waiting on input, an approval or another interaction: a red dot.
     case needsYou
     /// Finished a turn Paul hasn't looked at (ready, check back) or stopped
-    /// early: a near-white dot.
+    /// early: a green dot.
     case responded
     /// Nothing pending: a hollow grey ring.
     case idle
@@ -44,6 +44,12 @@ enum SidebarPaneStatusMark: Equatable {
     /// The trailing time turns red only when the pane is waiting on Paul.
     var emphasizesTime: Bool {
         self == .needsYou
+    }
+
+    /// An unread reply: the title goes bold and takes the mark's green, and
+    /// so does the time, until Paul opens the pane. Reads like an inbox.
+    var isUnread: Bool {
+        self == .responded
     }
 }
 

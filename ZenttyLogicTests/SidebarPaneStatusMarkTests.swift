@@ -88,6 +88,21 @@ final class SidebarPaneStatusMarkTests: AppKitTestCase {
         XCTAssertFalse(SidebarPaneStatusMark.idle.emphasizesTime)
     }
 
+    func test_only_responded_reads_as_unread() {
+        XCTAssertTrue(SidebarPaneStatusMark.responded.isUnread)
+        XCTAssertFalse(SidebarPaneStatusMark.working.isUnread)
+        XCTAssertFalse(SidebarPaneStatusMark.needsYou.isUnread)
+        XCTAssertFalse(SidebarPaneStatusMark.idle.isUnread)
+    }
+
+    func test_unread_title_is_bold_and_read_title_is_not() {
+        let row = SidebarPanePrimaryRowView()
+        row.applyTitleWeight(isUnread: true)
+        XCTAssertTrue(row.titleFontForTesting.fontDescriptor.symbolicTraits.contains(.bold))
+        row.applyTitleWeight(isUnread: false)
+        XCTAssertFalse(row.titleFontForTesting.fontDescriptor.symbolicTraits.contains(.bold))
+    }
+
     func test_mark_names_its_state_for_voiceover() {
         XCTAssertEqual(SidebarPaneStatusMark.working.accessibilityName, "Working")
         XCTAssertEqual(SidebarPaneStatusMark.needsYou.accessibilityName, "Needs you")

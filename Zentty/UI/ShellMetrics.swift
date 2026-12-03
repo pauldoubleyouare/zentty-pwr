@@ -115,6 +115,11 @@ enum ShellMetrics {
             NSFont.systemFont(ofSize: 13, weight: .medium)
         }
 
+        /// A pane title with an unread reply: bold, like an unread message.
+        static func unreadPrimaryFont() -> NSFont {
+            NSFont.systemFont(ofSize: 13, weight: .bold)
+        }
+
         /// The pane's latest prompt or reply under its title.
         static func activityFont() -> NSFont {
             NSFont.systemFont(ofSize: 12, weight: .regular)
@@ -301,6 +306,10 @@ enum ShellMetrics {
 
     static func sidebarPrimaryFont() -> NSFont {
         SidebarRowTypography.primaryFont()
+    }
+
+    static func sidebarPaneTitleFont(isUnread: Bool) -> NSFont {
+        isUnread ? SidebarRowTypography.unreadPrimaryFont() : SidebarRowTypography.primaryFont()
     }
 
     static func sidebarStatusFont() -> NSFont {

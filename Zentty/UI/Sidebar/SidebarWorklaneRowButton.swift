@@ -1205,6 +1205,7 @@ final class SidebarWorklaneRowButton: NSButton {
 
             let mark = SidebarPaneStatusMark(paneRow: paneRow)
             let primaryColor = mark == .idle ? palette.idlePaneTitle : palette.paneTitle
+            let titleColor = mark.isUnread ? palette.respondedMark : primaryColor
             let presentationMode: SidebarPaneRowPresentationMode
             if let panePresentations = currentRenderPlan?.paneRows,
                panePresentations.indices.contains(index) {
@@ -1212,11 +1213,12 @@ final class SidebarWorklaneRowButton: NSButton {
             } else {
                 presentationMode = .inline
             }
+            panePrimaryRows[index].applyTitleWeight(isUnread: mark.isUnread)
             panePrimaryRows[index].applyColors(
-                primaryColor: primaryColor,
+                primaryColor: titleColor,
                 trailingColor: palette.time,
                 isShimmering: false,
-                shimmerColor: primaryColor,
+                shimmerColor: titleColor,
                 reducedMotion: reducedMotion,
                 animatesLocalCodexSpinner: false
             )
@@ -1227,7 +1229,9 @@ final class SidebarWorklaneRowButton: NSButton {
                 reducedMotion: reducedMotion
             )
             paneRowButtons[index].applyTimeColor(
-                mark.emphasizesTime ? palette.needsYouTime : palette.time
+                mark.emphasizesTime ? palette.needsYouTime
+                    : mark.isUnread ? palette.respondedMark
+                    : palette.time
             )
             paneRowRenderer.applyActivityColors(
                 at: index,

@@ -428,7 +428,9 @@ struct SidebarWorklaneRowLayout: Equatable {
 
         let titleWidth = measuredWidth(
             for: paneRow.primaryText,
-            font: ShellMetrics.sidebarPrimaryFont()
+            font: ShellMetrics.sidebarPaneTitleFont(
+                isUnread: SidebarPaneStatusMark(paneRow: paneRow).isUnread
+            )
         )
         let trailingWidth = measuredWidth(
             for: paneRow.trailingText,
