@@ -21,7 +21,7 @@ enum WorklaneRowTextRow: Equatable {
     case context
     case detail(Int)
     case overflow
-    /// Collapsed card only: "4 panes · 1 working · 2 need you".
+    /// Collapsed card only: "1 working · 2 need you", or "4 panes" when idle.
     case collapsedSummary
 }
 

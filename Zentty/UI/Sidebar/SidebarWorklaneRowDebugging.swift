@@ -150,6 +150,7 @@ struct SidebarWorklaneRowDebugAccess {
     let tintLayer: CALayer
     let collapseControl: SidebarWorklaneCollapseControl
     let attentionBadge: SidebarWorklaneAttentionBadge
+    let unreadBadge: SidebarWorklaneAttentionBadge
     let paneCountLabel: SidebarStaticLabel
     let collapsedSummaryLabel: SidebarStaticLabel
     let setHovered: (Bool) -> Void

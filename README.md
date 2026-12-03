@@ -25,7 +25,7 @@
 
 - **Worklane borders.** Each worklane group is outlined with a 2-3px border in its own color, so lane boundaries read at a glance instead of blending into one long list.
 - **Neon worklane palette.** 24 higher-chroma colors in a 6×4 picker, with saturation and luminance adjusted per light/dark appearance so they stay legible either way.
-- **Collapsible worklanes.** The chevron on a worklane title (or right-click → Collapse Worklane, or View → Collapse All Worklanes) folds the lane to one line, such as "4 panes · 1 working · 2 need you". A red count on a collapsed lane shows how many panes are waiting on you or have a reply you haven't seen.
+- **Collapsible worklanes.** The chevron on a worklane title (or right-click → Collapse Worklane, or View → Collapse All Worklanes) folds the lane to one line, such as "1 working · 1 needs you · 2 unread" (an idle lane just says "4 panes"). On a collapsed lane, a red count shows how many panes are waiting on you and a green count how many have a reply you haven't seen.
 - **Pane rows show the latest activity.** Under each pane title is your last prompt ("You: …") or the agent's last reply (from Claude Code hooks). Within a worklane the most recently active pane sorts first, and the order holds still while the pointer is over the sidebar. The working-directory line, listening ports and scroll bar are gone; `show_server_ports = true` under `[sidebar]` brings the ports back.
 - **Unread replies stand out.** A pane whose agent replied since you last looked shows a green dot and a bold green title, like an unread email. Clicking into the pane marks it read.
 - **Drag pane rows.** Drag a pane row to reorder it within a worklane or move it to another one.

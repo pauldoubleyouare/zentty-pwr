@@ -3,7 +3,7 @@ import XCTest
 @testable import Zentty
 
 /// A collapsed worklane card: header + one summary line, a red "needs you"
-/// pill only while collapsed, and a shorter row.
+/// pill and a green "unread" pill only while collapsed, and a shorter row.
 @MainActor
 final class WorklaneSidebarCollapsedCardTests: AppKitTestCase {
     // MARK: - Summary line
@@ -16,7 +16,18 @@ final class WorklaneSidebarCollapsedCardTests: AppKitTestCase {
             paneRow("d", attentionState: nil),
         ])
 
-        XCTAssertEqual(summary.collapsedSummaryText, "4 panes · 1 working · 1 needs you")
+        XCTAssertEqual(summary.collapsedSummaryText, "1 working · 1 needs you")
+    }
+
+    func test_summary_line_counts_needs_you_and_unread_separately() {
+        let summary = makeSummary(collapsed: true, paneRows: [
+            paneRow("a", attentionState: .running, isWorking: true),
+            paneRow("b", attentionState: .needsInput),
+            paneRow("c", attentionState: .ready),
+            paneRow("d", attentionState: .checkBack),
+        ])
+
+        XCTAssertEqual(summary.collapsedSummaryText, "1 working · 1 needs you · 2 unread")
     }
 
     func test_summary_line_omits_zero_parts_and_uses_singular() {
@@ -24,12 +35,18 @@ final class WorklaneSidebarCollapsedCardTests: AppKitTestCase {
         XCTAssertEqual(single.collapsedSummaryText, "1 pane")
 
         let twoNeedYou = makeSummary(collapsed: true, paneRows: [
-            paneRow("a", attentionState: .ready),
-            paneRow("b", attentionState: .checkBack),
+            paneRow("a", attentionState: .needsInput),
+            paneRow("b", attentionState: nil, interactionKind: .approval),
             paneRow("c", attentionState: .running, isWorking: true),
             paneRow("d", attentionState: .running, isWorking: true),
         ])
-        XCTAssertEqual(twoNeedYou.collapsedSummaryText, "4 panes · 2 working · 2 need you")
+        XCTAssertEqual(twoNeedYou.collapsedSummaryText, "2 working · 2 need you")
+
+        let oneUnread = makeSummary(collapsed: true, paneRows: [
+            paneRow("a", attentionState: .unresolvedStop),
+            paneRow("b", attentionState: nil),
+        ])
+        XCTAssertEqual(oneUnread.collapsedSummaryText, "1 unread")
     }
 
     func test_working_pane_that_needs_input_counts_once_as_needs_you() {
@@ -38,33 +55,72 @@ final class WorklaneSidebarCollapsedCardTests: AppKitTestCase {
             paneRow("b", attentionState: nil),
         ])
 
-        XCTAssertEqual(summary.collapsedSummaryText, "2 panes · 1 needs you")
+        XCTAssertEqual(summary.collapsedSummaryText, "1 needs you")
     }
 
-    // MARK: - Needs-you badge
+    func test_working_pane_with_unread_reply_counts_once_as_unread() {
+        let summary = makeSummary(collapsed: true, paneRows: [
+            paneRow("a", attentionState: .ready, isWorking: true),
+            paneRow("b", attentionState: nil),
+        ])
 
-    func test_badge_counts_needs_input_and_check_back_but_not_idle_only_when_collapsed() {
+        XCTAssertEqual(summary.collapsedSummaryText, "1 unread")
+    }
+
+    func test_pane_buckets_match_the_expanded_row_status_mark() {
+        let states: [WorklaneAttentionState?] = [nil, .running, .needsInput, .unresolvedStop, .ready, .checkBack]
+        for state in states {
+            for interactionKind in [nil, PaneInteractionKind.approval] {
+                let row = paneRow("x", attentionState: state, interactionKind: interactionKind)
+                let mark = SidebarPaneStatusMark(paneRow: row)
+                XCTAssertEqual(WorklaneSidebarSummary.paneNeedsYou(row), mark == .needsYou, "\(String(describing: state))")
+                XCTAssertEqual(WorklaneSidebarSummary.paneHasUnreadReply(row), mark == .responded, "\(String(describing: state))")
+            }
+        }
+    }
+
+    // MARK: - Needs-you and unread badges
+
+    func test_red_badge_counts_needs_you_and_green_badge_counts_unread_only_when_collapsed() {
         let rows = [
             paneRow("input", attentionState: .needsInput),
+            paneRow("approval", attentionState: nil, interactionKind: .approval),
             paneRow("check-back", attentionState: .checkBack),
+            paneRow("ready", attentionState: .ready),
+            paneRow("stopped", attentionState: .unresolvedStop),
             paneRow("idle", attentionState: nil),
             paneRow("running", attentionState: .running, isWorking: true),
         ]
 
-        XCTAssertEqual(makeSummary(collapsed: true, paneRows: rows).collapsedAttentionBadgeCount, 2)
-        XCTAssertNil(makeSummary(collapsed: false, paneRows: rows).collapsedAttentionBadgeCount)
+        let collapsed = makeSummary(collapsed: true, paneRows: rows)
+        XCTAssertEqual(collapsed.collapsedAttentionBadgeCount, 2)
+        XCTAssertEqual(collapsed.collapsedUnreadBadgeCount, 3)
+        let expanded = makeSummary(collapsed: false, paneRows: rows)
+        XCTAssertNil(expanded.collapsedAttentionBadgeCount)
+        XCTAssertNil(expanded.collapsedUnreadBadgeCount)
     }
 
-    func test_badge_hidden_when_collapsed_lane_has_nothing_waiting() {
+    func test_badges_hidden_when_collapsed_lane_has_nothing_waiting() {
         let summary = makeSummary(collapsed: true, paneRows: [
             paneRow("idle", attentionState: nil),
             paneRow("running", attentionState: .running, isWorking: true),
         ])
 
         XCTAssertNil(summary.collapsedAttentionBadgeCount)
+        XCTAssertNil(summary.collapsedUnreadBadgeCount)
     }
 
-    func test_store_derived_check_back_and_needs_input_panes_count_toward_badge() throws {
+    func test_only_unread_replies_show_green_badge_without_red() {
+        let summary = makeSummary(collapsed: true, paneRows: [
+            paneRow("ready", attentionState: .ready),
+            paneRow("idle", attentionState: nil),
+        ])
+
+        XCTAssertNil(summary.collapsedAttentionBadgeCount)
+        XCTAssertEqual(summary.collapsedUnreadBadgeCount, 1)
+    }
+
+    func test_store_derived_check_back_and_needs_input_panes_count_toward_their_badges() throws {
         let store = WorklaneStore(readyStatusDebounceInterval: 0)
         let agentPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
         store.send(.splitHorizontally)
@@ -84,9 +140,10 @@ final class WorklaneSidebarCollapsedCardTests: AppKitTestCase {
         let summary = WorklaneSidebarSummaryBuilder.summary(for: worklane, isActive: true)
 
         XCTAssertEqual(summary.paneRows.count, 3)
-        XCTAssertEqual(summary.collapsedAttentionBadgeCount, 2)
-        XCTAssertTrue(summary.collapsedSummaryText.hasPrefix("3 panes"))
-        XCTAssertTrue(summary.collapsedSummaryText.hasSuffix("2 need you"))
+        XCTAssertEqual(summary.collapsedAttentionBadgeCount, 1)
+        XCTAssertEqual(summary.collapsedUnreadBadgeCount, 1)
+        XCTAssertTrue(summary.collapsedSummaryText.hasSuffix("1 needs you · 1 unread"))
+        XCTAssertFalse(summary.collapsedSummaryText.contains("panes"), "The header shows the pane count")
     }
 
     // MARK: - Layout
@@ -116,34 +173,131 @@ final class WorklaneSidebarCollapsedCardTests: AppKitTestCase {
 
     // MARK: - Row button
 
-    func test_row_shows_pill_and_right_chevron_only_when_collapsed() {
+    func test_row_shows_pills_and_right_chevron_only_when_collapsed() {
         let row = makeRow()
         let theme = ZenttyTheme.fallback(for: nil)
         let rows = [
             paneRow("input", attentionState: .needsInput),
             paneRow("check-back", attentionState: .checkBack),
+            paneRow("ready", attentionState: .ready),
             paneRow("idle", attentionState: nil),
         ]
         let control = row.debugAccessForTesting.collapseControl
         let badge = row.debugAccessForTesting.attentionBadge
+        let unreadBadge = row.debugAccessForTesting.unreadBadge
 
         row.configure(with: makeSummary(collapsed: false, paneRows: rows), theme: theme, animated: false)
         XCTAssertFalse(control.isHidden)
         XCTAssertTrue(badge.isHidden, "An expanded card shows no pill")
+        XCTAssertTrue(unreadBadge.isHidden, "An expanded card shows no pill")
         XCTAssertEqual(control.chevronSymbolForTesting, "chevron.down")
-        XCTAssertTrue(visiblePaneButtons(in: row).count == 3)
+        XCTAssertTrue(visiblePaneButtons(in: row).count == 4)
 
         row.configure(with: makeSummary(collapsed: true, paneRows: rows), theme: theme, animated: false)
         XCTAssertFalse(badge.isHidden)
-        XCTAssertEqual(badge.textForTesting, "2")
+        XCTAssertEqual(badge.textForTesting, "1")
+        XCTAssertEqual(badge.accessibilityLabel(), "1 pane needs you")
+        XCTAssertFalse(unreadBadge.isHidden)
+        XCTAssertEqual(unreadBadge.textForTesting, "2")
+        XCTAssertEqual(unreadBadge.accessibilityLabel(), "2 unread replies")
+        XCTAssertEqual(unreadBadge.toolTip, "2 unread replies")
         XCTAssertEqual(control.chevronSymbolForTesting, "chevron.right")
-        XCTAssertEqual(row.debugAccessForTesting.collapsedSummaryLabel.stringValue, "3 panes · 2 need you")
+        XCTAssertEqual(
+            row.debugAccessForTesting.collapsedSummaryLabel.stringValue,
+            "1 needs you · 2 unread"
+        )
         XCTAssertTrue(visiblePaneButtons(in: row).isEmpty, "A collapsed card renders no pane rows")
 
         row.configure(with: makeSummary(collapsed: false, paneRows: rows), theme: theme, animated: false)
         XCTAssertTrue(badge.isHidden)
+        XCTAssertTrue(unreadBadge.isHidden)
         XCTAssertEqual(control.chevronSymbolForTesting, "chevron.down")
-        XCTAssertEqual(visiblePaneButtons(in: row).count, 3)
+        XCTAssertEqual(visiblePaneButtons(in: row).count, 4)
+    }
+
+    func test_unread_pill_sits_after_red_pill_and_hides_alone_when_zero() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        let row = makeRow()
+        container.addSubview(row)
+        let theme = ZenttyTheme.fallback(for: nil)
+        let badge = row.debugAccessForTesting.attentionBadge
+        let unreadBadge = row.debugAccessForTesting.unreadBadge
+
+        row.configure(
+            with: makeSummary(collapsed: true, paneRows: [
+                paneRow("input", attentionState: .needsInput),
+                paneRow("ready", attentionState: .ready),
+            ]),
+            theme: theme,
+            animated: false
+        )
+        container.layoutSubtreeIfNeeded()
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertFalse(unreadBadge.isHidden)
+        XCTAssertGreaterThan(unreadBadge.frame.minX, badge.frame.maxX)
+        XCTAssertEqual(unreadBadge.accessibilityLabel(), "1 unread reply")
+
+        row.configure(
+            with: makeSummary(collapsed: true, paneRows: [
+                paneRow("input", attentionState: .needsInput),
+                paneRow("idle", attentionState: nil),
+            ]),
+            theme: theme,
+            animated: false
+        )
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertTrue(unreadBadge.isHidden)
+
+        row.configure(
+            with: makeSummary(collapsed: true, paneRows: [
+                paneRow("ready", attentionState: .ready),
+                paneRow("idle", attentionState: nil),
+            ]),
+            theme: theme,
+            animated: false
+        )
+        XCTAssertTrue(badge.isHidden)
+        XCTAssertFalse(unreadBadge.isHidden)
+    }
+
+    func test_unread_pill_uses_the_dot_green_with_readable_count() throws {
+        let row = makeRow()
+        let rows = [
+            paneRow("ready", attentionState: .ready),
+            paneRow("idle", attentionState: nil),
+        ]
+        for dark in [true, false] {
+            let theme = SidebarRestyleVisualReviewTests.theme(dark: dark)
+            row.configure(with: makeSummary(collapsed: true, paneRows: rows), theme: theme, animated: false)
+            let unreadBadge = row.debugAccessForTesting.unreadBadge
+            let palette = SidebarWorklaneRowStyleResolver.paneCardPalette(
+                worklaneColor: nil,
+                isActive: true,
+                isHovered: false,
+                isPaneRowHovered: false,
+                theme: theme
+            )
+            let fill = unreadBadge.fillColor
+            let expected = palette.respondedMark.srgbClamped
+            XCTAssertEqual(fill.redComponent, expected.redComponent, accuracy: 0.002, "dark: \(dark)")
+            XCTAssertEqual(fill.greenComponent, expected.greenComponent, accuracy: 0.002, "dark: \(dark)")
+            XCTAssertEqual(fill.blueComponent, expected.blueComponent, accuracy: 0.002, "dark: \(dark)")
+            let textColor = try XCTUnwrap(unreadBadge.textColorForTesting)
+            XCTAssertGreaterThanOrEqual(textColor.contrastRatio(against: fill), 4.5, "dark: \(dark)")
+        }
+    }
+
+    func test_badge_count_text_is_white_on_red_and_dark_on_bright_green() {
+        XCTAssertEqual(
+            SidebarWorklaneAttentionBadge.countTextColor(on: SidebarWorklaneAttentionBadge.needsYouFillColor),
+            SidebarWorklaneAttentionBadge.lightTextColor
+        )
+        XCTAssertEqual(
+            SidebarWorklaneAttentionBadge.countTextColor(on: SidebarPaneStatusMarkView.Palette.responded),
+            SidebarWorklaneAttentionBadge.darkTextColor
+        )
+        let redBadge = SidebarWorklaneAttentionBadge(kind: .needsYou)
+        XCTAssertEqual(redBadge.textColorForTesting, SidebarWorklaneAttentionBadge.lightTextColor)
     }
 
     func test_header_shows_uppercase_title_and_pane_count() {

@@ -207,6 +207,8 @@ enum ShellMetrics {
     static let sidebarHeaderPaneCountMinimumWidth: CGFloat = 16
     static let sidebarHeaderBadgeHeight: CGFloat = 18
     static let sidebarHeaderBadgeHorizontalPadding: CGFloat = 5
+    /// Between the red and green pills when a collapsed card shows both.
+    static let sidebarHeaderBadgeSpacing: CGFloat = 4
     /// Collapsed card: one summary line under the title, then breathing room.
     static let sidebarCollapsedSummaryLineHeight: CGFloat = 16
     static let sidebarCollapsedSummaryBottomPadding: CGFloat = 6

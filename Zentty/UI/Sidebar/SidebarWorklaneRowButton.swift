@@ -20,7 +20,8 @@ final class SidebarWorklaneRowButton: NSButton {
     private let topLabelHeaderView = NSView()
     private let headerTitleStack = NSStackView()
     private let collapseControl = SidebarWorklaneCollapseControl()
-    private let attentionBadge = SidebarWorklaneAttentionBadge()
+    private let attentionBadge = SidebarWorklaneAttentionBadge(kind: .needsYou)
+    private let unreadBadge = SidebarWorklaneAttentionBadge(kind: .unreadReply)
     private let paneCountLabel = SidebarStaticLabel()
     private let collapsedSummaryLabel = SidebarStaticLabel()
     private let collapsedSummaryContainer = NSView()
@@ -365,15 +366,17 @@ final class SidebarWorklaneRowButton: NSButton {
             return nil
         }
 
-        // The chevron and badge toggle the card; they must never select the
+        // The chevron and badges toggle the card; they must never select the
         // worklane or start a row drag, so they win before the row itself.
         if collapseControl.isDescendant(of: self), !collapseControl.isHiddenOrHasHiddenAncestor,
            let hit = collapseControl.hitTest(topLabelHeaderView.convert(point, from: superview)) {
             return hit
         }
-        if attentionBadge.isDescendant(of: self), !attentionBadge.isHiddenOrHasHiddenAncestor,
-           let hit = attentionBadge.hitTest(headerTitleStack.convert(point, from: superview)) {
-            return hit
+        for badge in [attentionBadge, unreadBadge]
+        where badge.isDescendant(of: self) && !badge.isHiddenOrHasHiddenAncestor {
+            if let hit = badge.hitTest(headerTitleStack.convert(point, from: superview)) {
+                return hit
+            }
         }
 
         let activePaneCount = renderedPaneRowCount
@@ -704,6 +707,7 @@ final class SidebarWorklaneRowButton: NSButton {
         collapseControl.isHidden = !hasPaneRows
         collapseControl.configure(isCollapsed: summary.showsCollapsedCard)
         attentionBadge.configure(count: summary.collapsedAttentionBadgeCount)
+        unreadBadge.configure(count: summary.collapsedUnreadBadgeCount)
         paneCountLabel.stringValue = hasPaneRows ? "\(summary.displayPaneRows.count)" : ""
         paneCountLabel.isHidden = !hasPaneRows
         paneCountLabel.setAccessibilityLabel(
@@ -1026,6 +1030,7 @@ final class SidebarWorklaneRowButton: NSButton {
         )
         collapsedSummaryLabel.textColor = hasPaneRows ? paneCardPalette.collapsedSummary : secondaryTextColor
         collapseControl.applyColors(chevron: paneCardPalette.chevron)
+        unreadBadge.applyFill(paneCardPalette.respondedMark)
 
         if summary.displayPaneRows.isEmpty {
             let primaryColor = SidebarWorklaneRowStyleResolver.primaryTextColor(
@@ -1274,10 +1279,10 @@ final class SidebarWorklaneRowButton: NSButton {
     // MARK: - Layout Composition
 
     /// Composes the lane header, one fixed-height row: the chevron at the
-    /// leading edge, then the title, the collapsed card's attention badge,
-    /// and the pane count pinned to the trailing edge. The title's leading
-    /// inset is set at configure time: past the chevron on pane lanes, flush
-    /// on paneless ones.
+    /// leading edge, then the title, the collapsed card's red needs-you and
+    /// green unread pills, and the pane count pinned to the trailing edge.
+    /// The title's leading inset is set at configure time: past the chevron
+    /// on pane lanes, flush on paneless ones.
     private func configureTopLabelHeader() {
         topLabelHeaderView.translatesAutoresizingMaskIntoConstraints = false
         topLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1290,10 +1295,13 @@ final class SidebarWorklaneRowButton: NSButton {
         headerTitleStack.translatesAutoresizingMaskIntoConstraints = false
         headerTitleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         headerTitleStack.addArrangedSubview(topLabel)
-        headerTitleStack.addArrangedSubview(attentionBadge)
-        attentionBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
-        attentionBadge.target = self
-        attentionBadge.action = #selector(handleCollapseControlClicked(_:))
+        for badge in [attentionBadge, unreadBadge] {
+            headerTitleStack.addArrangedSubview(badge)
+            badge.setContentCompressionResistancePriority(.required, for: .horizontal)
+            badge.target = self
+            badge.action = #selector(handleCollapseControlClicked(_:))
+        }
+        headerTitleStack.setCustomSpacing(ShellMetrics.sidebarHeaderBadgeSpacing, after: attentionBadge)
 
         configureLabel(
             paneCountLabel,
@@ -1489,6 +1497,7 @@ final class SidebarWorklaneRowButton: NSButton {
             tintLayer: chrome.tintLayer,
             collapseControl: collapseControl,
             attentionBadge: attentionBadge,
+            unreadBadge: unreadBadge,
             paneCountLabel: paneCountLabel,
             collapsedSummaryLabel: collapsedSummaryLabel,
             setHovered: { [weak self] hovered in

@@ -214,23 +214,18 @@ struct WorklaneSidebarSummary: Equatable {
 // MARK: - Collapsed card
 
 extension WorklaneSidebarSummary {
-    /// Attention states that mean "go look at this pane": waiting on input
-    /// or approval, stopped early, or an agent reply not yet seen (ready /
-    /// check back). Same set the attention notifications fire for. The
-    /// focused pane's ready state is already cleared upstream, so a reply
-    /// Paul is looking at never counts.
-    private static let needsYouAttentionStates: Set<WorklaneAttentionState> = [
-        .needsInput, .unresolvedStop, .ready, .checkBack,
-    ]
-
+    /// Waiting on input, an approval or another interaction: the red dot an
+    /// expanded row draws. Read from the row's status mark so the collapsed
+    /// card and the rows never disagree.
     static func paneNeedsYou(_ row: WorklaneSidebarPaneRow) -> Bool {
-        if row.interactionKind != nil {
-            return true
-        }
-        guard let attentionState = row.attentionState else {
-            return false
-        }
-        return needsYouAttentionStates.contains(attentionState)
+        SidebarPaneStatusMark(paneRow: row) == .needsYou
+    }
+
+    /// An agent reply not yet seen (ready, check back) or an early stop: the
+    /// green dot an expanded row draws. The focused pane's ready state is
+    /// already cleared upstream, so a reply Paul is looking at never counts.
+    static func paneHasUnreadReply(_ row: WorklaneSidebarPaneRow) -> Bool {
+        SidebarPaneStatusMark(paneRow: row).isUnread
     }
 
     /// True when the card renders as header + one summary line. A worklane
@@ -243,9 +238,16 @@ extension WorklaneSidebarSummary {
         displayPaneRows.filter(Self.paneNeedsYou).count
     }
 
-    /// Working panes that don't also need Paul, so no pane counts twice.
+    var unreadReplyPaneCount: Int {
+        displayPaneRows.filter(Self.paneHasUnreadReply).count
+    }
+
+    /// Working panes that neither need Paul nor hold an unread reply, so no
+    /// pane counts twice.
     var workingPaneCount: Int {
-        displayPaneRows.filter { $0.isWorking && !Self.paneNeedsYou($0) }.count
+        displayPaneRows.filter {
+            $0.isWorking && !Self.paneNeedsYou($0) && !Self.paneHasUnreadReply($0)
+        }.count
     }
 
     /// Red header pill count: only on a collapsed card, only when nonzero.
@@ -255,17 +257,25 @@ extension WorklaneSidebarSummary {
         return count > 0 ? count : nil
     }
 
+    /// Green header pill count: unread replies, only on a collapsed card,
+    /// only when nonzero.
+    var collapsedUnreadBadgeCount: Int? {
+        guard showsCollapsedCard else { return nil }
+        let count = unreadReplyPaneCount
+        return count > 0 ? count : nil
+    }
+
     /// The header title on a collapsed card. Untitled worklanes fall back to
     /// their primary text so the card never collapses to an empty header.
     var collapsedHeaderText: String {
         WorklaneContextFormatter.trimmed(topLabel) ?? primaryText
     }
 
-    /// "4 panes · 1 working · 2 need you". Zero parts are omitted; the pane
-    /// count always shows.
+    /// "1 working · 1 needs you · 2 unread". Zero parts are omitted. The
+    /// header already shows the pane count on the right, so "4 panes" only
+    /// fills the line when nothing is going on.
     var collapsedSummaryText: String {
-        let paneCount = displayPaneRows.count
-        var parts = ["\(paneCount) \(paneCount == 1 ? "pane" : "panes")"]
+        var parts: [String] = []
         let working = workingPaneCount
         if working > 0 {
             parts.append("\(working) working")
@@ -273,6 +283,14 @@ extension WorklaneSidebarSummary {
         let needsYou = needsYouPaneCount
         if needsYou > 0 {
             parts.append("\(needsYou) \(needsYou == 1 ? "needs" : "need") you")
+        }
+        let unread = unreadReplyPaneCount
+        if unread > 0 {
+            parts.append("\(unread) unread")
+        }
+        guard !parts.isEmpty else {
+            let paneCount = displayPaneRows.count
+            return "\(paneCount) \(paneCount == 1 ? "pane" : "panes")"
         }
         return parts.joined(separator: " · ")
     }

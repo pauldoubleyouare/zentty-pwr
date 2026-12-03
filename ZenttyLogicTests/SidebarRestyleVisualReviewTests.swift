@@ -4,7 +4,8 @@ import XCTest
 
 /// Renders a stack of worklane cards shaped like the approved sidebar mockup:
 /// two expanded lanes (one active, with a focused pane), several collapsed
-/// lanes with "needs you" badges, and every status mark. Always renders, so
+/// lanes with red "needs you" and green "unread" badges (alone and side by
+/// side), and every status mark. Always renders, so
 /// the offscreen path is exercised; writes the PNG only when
 /// `ZENTTY_VISUAL_REVIEW=1` reaches the test runner
 /// (`TEST_RUNNER_ZENTTY_VISUAL_REVIEW=1` on xcodebuild).
@@ -142,7 +143,7 @@ final class SidebarRestyleVisualReviewTests: AppKitTestCase {
             Pane(title: "Solar", status: .working, activity: "Comparing the two inverter quotes", minutesAgo: 1),
             Pane(title: "Electrical", status: .needs,
                  activity: "Book the panel inspection: Tuesday or Thursday?", minutesAgo: 9),
-            Pane(title: "Floors + Tile Care", status: .idle, activity: "Sealer schedule set", minutesAgo: 120),
+            Pane(title: "Floors + Tile Care", status: .reply, activity: "Sealer schedule set", minutesAgo: 120),
             Pane(title: "BBQ Cleaning", status: .idle, minutesAgo: 2 * 1440),
         ]),
         Lane(title: "8cg House", color: .emerald, isCollapsed: false, isActive: true, panes: [
@@ -174,7 +175,7 @@ final class SidebarRestyleVisualReviewTests: AppKitTestCase {
             Pane(title: "Garage Workshop", status: .idle, minutesAgo: 2 * 1440),
         ]),
         Lane(title: "Cooking", color: .orange, isCollapsed: true, panes: [
-            Pane(title: "Bakery Recipes", status: .idle, minutesAgo: 1440),
+            Pane(title: "Bakery Recipes", status: .reply, minutesAgo: 30),
             Pane(title: "Veggie Recipes", status: .idle, minutesAgo: 3 * 1440),
         ]),
         Lane(title: "General Work", color: .violet, isCollapsed: true, panes: [
