@@ -1265,6 +1265,8 @@ final class AgentIPCServer: @unchecked Sendable {
             return "pane_not_found"
         case PaneRoutingError.paneTargetAmbiguous:
             return "pane_target_ambiguous"
+        case WorklaneCommandIPCError.worklaneNotFound:
+            return "worklane_not_found"
         case PaneNotificationIPCError.missingTitle:
             return "missing_title"
         case PaneNotificationIPCError.missingValue:
@@ -1299,29 +1301,34 @@ final class AgentIPCServer: @unchecked Sendable {
         authentication: AgentIPCAuthentication
     ) throws -> ResolvedPaneRequest {
         let selectors = try ParsedPaneSelectors.parse(arguments: request.arguments)
+        let isWorklaneScoped = request.kind == .pane && request.subcommand == PaneControlIPC.addSubcommand
 
-        let target: AgentIPCTarget
+        let resolved: (target: AgentIPCTarget, authorizingTargets: [AgentIPCTarget])
         let resolveTarget = {
             try MainActorShim.assumeIsolated {
-                try resolvePaneTarget(
+                try resolvePaneTargetAndAuthorizers(
                     selectors: selectors,
-                    environment: request.environment
+                    environment: request.environment,
+                    worklaneScoped: isWorklaneScoped
                 )
             }
         }
         if Thread.isMainThread {
-            target = try resolveTarget()
+            resolved = try resolveTarget()
         } else {
-            target = try DispatchQueue.main.sync(execute: resolveTarget)
+            resolved = try DispatchQueue.main.sync(execute: resolveTarget)
         }
+        let target = resolved.target
 
         let token = selectors.paneToken ?? request.environment["ZENTTY_PANE_TOKEN"] ?? ""
-        guard authentication.isValid(
-            token: token,
-            windowID: target.windowID,
-            worklaneID: target.worklaneID,
-            paneID: target.paneID
-        ) else {
+        guard resolved.authorizingTargets.contains(where: { candidate in
+            authentication.isValid(
+                token: token,
+                windowID: candidate.windowID,
+                worklaneID: candidate.worklaneID,
+                paneID: candidate.paneID
+            )
+        }) else {
             throw PaneRoutingError.invalidPaneToken
         }
 
@@ -1349,6 +1356,43 @@ final class AgentIPCServer: @unchecked Sendable {
             ),
             target: target
         )
+    }
+
+    /// The pane a request acts on, plus the panes whose token authorizes it.
+    /// A pane command needs the token of the pane it resolves to. A
+    /// worklane-scoped one (`pane add`) acts on the whole worklane, so the
+    /// token of any pane in it will do: the caller's own when it runs inside
+    /// that worklane, or one from `zentty list panes --include-control-token`.
+    @MainActor
+    private static func resolvePaneTargetAndAuthorizers(
+        selectors: ParsedPaneSelectors,
+        environment: [String: String],
+        worklaneScoped: Bool
+    ) throws -> (target: AgentIPCTarget, authorizingTargets: [AgentIPCTarget]) {
+        guard worklaneScoped else {
+            let target = try resolvePaneTarget(selectors: selectors, environment: environment)
+            return (target, [target])
+        }
+        guard let appDelegate = NSApp.delegate as? AppDelegate else {
+            throw PaneRoutingError.paneNotFound
+        }
+        if let worklaneID = selectors.worklaneID,
+           appDelegate.windowController(containingWorklane: worklaneID) == nil {
+            throw WorklaneCommandIPCError.worklaneNotFound(worklaneID.rawValue)
+        }
+
+        let target = try resolvePaneTarget(selectors: selectors, environment: environment)
+        let worklanePanes = appDelegate.orderedWindowControllersForDiscovery().flatMap { controller in
+            guard target.windowID.map({ $0 == controller.windowID }) ?? true,
+                  let worklane = controller.discoveryWorkspaceState.worklanes
+                      .first(where: { $0.id == target.worklaneID }) else {
+                return [AgentIPCTarget]()
+            }
+            return worklane.allPanes.map { pane in
+                AgentIPCTarget(windowID: controller.windowID, worklaneID: worklane.id, paneID: pane.id)
+            }
+        }
+        return (target, [target] + worklanePanes)
     }
 
     @MainActor

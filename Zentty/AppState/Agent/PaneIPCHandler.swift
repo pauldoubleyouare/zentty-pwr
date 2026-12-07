@@ -125,6 +125,7 @@ enum PaneIPCSubcommand: String {
     case worklaneRename = "worklane-rename"
     case paneRename = "pane-rename"
     case paneFork = "pane-fork"
+    case paneAdd = "pane-add"
     case theme
     case send
     case sendKey = "send-key"
@@ -152,13 +153,14 @@ enum PaneIPCSubcommand: String {
     }
 
     /// Commands that act on the targeted pane by focusing it first. Reads,
-    /// renames, notifications, and scripted input leave focus alone.
+    /// renames, notifications, scripted input, and `pane add` (which may
+    /// target a worklane the user is not looking at) leave focus alone.
     var focusesTarget: Bool {
         switch self {
         case .split, .grid, .focus, .close, .resize, .layout, .paneFork:
             return true
         case .overlayOpen, .overlayList, .overlayShow, .overlayClose, .list, .notify,
-             .worklaneColor, .worklaneRename, .paneRename, .theme, .send, .sendKey, .read,
+             .worklaneColor, .worklaneRename, .paneRename, .paneAdd, .theme, .send, .sendKey, .read,
              .paneFloat, .paneDock, .panePip, .paneMinimize, .paneRestore,
              .floatNew, .floatList, .floatHide, .floatShow:
             return false
@@ -169,7 +171,8 @@ enum PaneIPCSubcommand: String {
     /// of reporting success without doing anything.
     var requiresResolvedTarget: Bool {
         switch self {
-        case .notify, .overlayOpen, .overlayList, .overlayShow, .overlayClose, .paneFork, .send, .sendKey, .read,
+        case .notify, .overlayOpen, .overlayList, .overlayShow, .overlayClose, .paneFork, .paneAdd,
+             .send, .sendKey, .read,
              .paneFloat, .paneDock, .panePip, .paneMinimize, .paneRestore,
              .floatNew, .floatList, .floatHide, .floatShow:
             return true
@@ -591,6 +594,8 @@ enum PaneIPCHandler {
             )
         case .paneFork:
             return try handlePaneFork(arguments: request.arguments, target: target, windowController: windowController)
+        case .paneAdd:
+            return try handlePaneAdd(arguments: request.arguments, target: target, windowController: windowController)
         case .theme:
             return try handleTheme(arguments: request.arguments, windowController: windowController)
         case .send:
@@ -631,6 +636,29 @@ enum PaneIPCHandler {
             destination: parsed.destination
         )
         return AgentIPCResponseResult(stdout: "\(result.paneID.rawValue)\n")
+    }
+
+    /// `zentty pane add`: a new pane in the target worklane, placed like ⌘D
+    /// there. Focus moves only with `--focus`, so `focusesTarget` is false.
+    @MainActor
+    private static func handlePaneAdd(
+        arguments: [String],
+        target: AgentIPCTarget,
+        windowController: MainWindowController
+    ) throws -> AgentIPCResponseResult {
+        let options = try PaneAddIPCOptions.parse(arguments: arguments)
+        let command = options.command.isEmpty
+            ? nil
+            : try GridLaunchCommandBuilder.command(from: options.command)
+        guard let paneID = windowController.addPane(
+            toWorklane: target.worklaneID,
+            command: command,
+            focus: options.focus
+        ) else {
+            throw WorklaneCommandIPCError.worklaneNotFound(target.worklaneID.rawValue)
+        }
+        let result = PaneAddResult(paneID: paneID.rawValue, worklaneID: target.worklaneID.rawValue)
+        return AgentIPCResponseResult(stdout: try result.output(json: options.json))
     }
 
     @MainActor

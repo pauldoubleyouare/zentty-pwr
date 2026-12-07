@@ -60,6 +60,56 @@ final class PaneCommandExecutorTests: XCTestCase {
         XCTAssertEqual(pane.sessionRequest.command, "codex resume abc")
     }
 
+    func test_user_add_pane_right_starts_new_pane_command_but_ipc_does_not() throws {
+        let store = makeStore(newPaneCommand: "claude --dangerously-skip-permissions")
+        let executor = makeExecutor(store: store)
+
+        executor.handlePaneCommand(.addPaneRightWithoutResizing, source: .userCommand)
+        let userPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
+        executor.handlePaneCommand(.addPaneRightWithoutResizing, source: .automation)
+        let ipcPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
+        executor.handlePaneCommand(.splitVertically)
+        let defaultPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
+
+        let panes = try XCTUnwrap(store.activeWorklane?.paneStripState.panes)
+        func command(_ id: PaneID) -> String? {
+            panes.first { $0.id == id }?.sessionRequest.command
+        }
+        XCTAssertEqual(command(userPaneID), "claude --dangerously-skip-permissions")
+        XCTAssertNil(command(ipcPaneID))
+        XCTAssertNil(command(defaultPaneID))
+    }
+
+    func test_add_pane_to_background_worklane_starts_session_now_without_moving_focus() throws {
+        let store = makeStore(paneCount: 2)
+        let backgroundID = store.createWorklane()
+        let backgroundPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
+        store.selectWorklane(id: worklaneID)
+        let canvas = StubCanvas()
+        let registry = PaneRuntimeRegistry(adapterFactory: { _ in MockTerminalAdapter() })
+        let executor = makeExecutor(store: store, runtimeRegistry: registry, canvas: canvas)
+
+        let paneID = try XCTUnwrap(executor.addPane(to: backgroundID, command: "claude", focus: false))
+
+        XCTAssertEqual(canvas.settleCount, 1)
+        XCTAssertEqual(store.activeWorklaneID, worklaneID)
+        XCTAssertEqual(store.activeWorklane?.focusedPaneID, paneA)
+        let background = try XCTUnwrap(store.worklanes.first { $0.id == backgroundID })
+        XCTAssertEqual(background.focusedPaneID, backgroundPaneID)
+        XCTAssertEqual(background.paneStripState.panes.map(\.id), [backgroundPaneID, paneID])
+        let runtime = try XCTUnwrap(registry.runtime(for: paneID))
+        XCTAssertTrue(runtime.hasAttemptedSessionStart)
+        XCTAssertEqual(runtime.snapshot.metadata.title, "shell", "the mock adapter's session started")
+    }
+
+    func test_add_pane_to_unknown_worklane_returns_nil() {
+        let store = makeStore()
+        let executor = makeExecutor(store: store)
+
+        XCTAssertNil(executor.addPane(to: WorklaneID("missing"), command: nil, focus: false))
+        XCTAssertEqual(store.activeWorklane?.paneStripState.panes.count, 1)
+    }
+
     func test_split_startup_command_reconstructs_quoted_tokens() throws {
         let command = try parseSplitStartupCommand(from: [
             "down", "--golden", "--command-json", #"["codex","--model","gpt 5","it's ok",""]"#,
@@ -185,13 +235,14 @@ final class PaneCommandExecutorTests: XCTestCase {
     private func makeExecutor(
         store: WorklaneStore,
         configStore: AppConfigStore? = nil,
+        runtimeRegistry: PaneRuntimeRegistry? = nil,
         canvas: StubCanvas = StubCanvas(),
         hooks: PaneCommandExecutor.UIHooks? = nil
     ) -> PaneCommandExecutor {
         PaneCommandExecutor(
             worklaneStore: store,
             configStore: configStore ?? makeConfigStore(),
-            runtimeRegistry: PaneRuntimeRegistry(adapterFactory: { _ in MockTerminalAdapter() }),
+            runtimeRegistry: runtimeRegistry ?? PaneRuntimeRegistry(adapterFactory: { _ in MockTerminalAdapter() }),
             canvas: canvas,
             hooks: hooks ?? HooksSpy().makeHooks()
         )
@@ -204,8 +255,12 @@ final class PaneCommandExecutorTests: XCTestCase {
         return AppConfigStore(fileURL: url)
     }
 
-    private func makeStore(paneCount: Int = 1, focusedHasHistory: Bool = false) -> WorklaneStore {
-        let store = WorklaneStore()
+    private func makeStore(
+        paneCount: Int = 1,
+        focusedHasHistory: Bool = false,
+        newPaneCommand: String? = nil
+    ) -> WorklaneStore {
+        let store = WorklaneStore(newPaneCommandProvider: { newPaneCommand })
         var panes = [PaneState(id: paneA, title: "server")]
         if paneCount >= 2 {
             panes.append(PaneState(id: paneB, title: "frontend"))

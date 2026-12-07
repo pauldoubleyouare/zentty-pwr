@@ -131,6 +131,54 @@ final class PaneRuntimeRegistryTests: AppKitTestCase {
         XCTAssertEqual(adapterFactory.adaptersByPaneID[hiddenShell.id]?.startSessionCallCount, 1)
     }
 
+    func test_start_session_now_starts_inactive_worklane_pane_without_waiting_for_deferred_queue() {
+        let adapterFactory = PaneRuntimeAdapterFactorySpy()
+        let deferredScheduler = PaneRuntimeDeferredStartSchedulerSpy()
+        let registry = PaneRuntimeRegistry(adapterFactory: { paneID in
+            adapterFactory.makeAdapter(for: paneID)
+        }, deferredStartScheduler: deferredScheduler.schedule)
+        let mainShell = PaneState(id: PaneID("worklane-main-shell"), title: "shell")
+        let hiddenShell = PaneState(id: PaneID("worklane-2-shell"), title: "shell")
+        let addedPane = PaneState(
+            id: PaneID("worklane-2-added"),
+            title: "pane 2",
+            sessionRequest: TerminalSessionRequest(command: "claude", inheritFromPaneID: hiddenShell.id)
+        )
+        let worklanes = [
+            WorklaneState(
+                id: WorklaneID("worklane-main"),
+                title: nil,
+                paneStripState: PaneStripState(panes: [mainShell], focusedPaneID: mainShell.id)
+            ),
+            WorklaneState(
+                id: WorklaneID("worklane-2"),
+                title: nil,
+                paneStripState: PaneStripState(panes: [hiddenShell, addedPane], focusedPaneID: hiddenShell.id)
+            ),
+        ]
+        registry.synchronize(with: worklanes)
+        registry.updateSurfaceActivities(
+            worklanes: worklanes,
+            activeWorklaneID: WorklaneID("worklane-main"),
+            windowIsVisible: true,
+            windowIsKey: true
+        )
+        XCTAssertEqual(adapterFactory.adaptersByPaneID[addedPane.id]?.startSessionCallCount, 0)
+
+        registry.startSessionNow(for: addedPane)
+
+        let addedAdapter = adapterFactory.adaptersByPaneID[addedPane.id]
+        XCTAssertEqual(addedAdapter?.startSessionCallCount, 1)
+        XCTAssertTrue(addedAdapter?.prepareSourceAdapter === adapterFactory.adaptersByPaneID[hiddenShell.id])
+        XCTAssertEqual(addedAdapter?.lastSurfaceActivity.isVisible, false, "still off screen")
+
+        deferredScheduler.fireNext()
+        deferredScheduler.fireNext()
+
+        XCTAssertEqual(adapterFactory.adaptersByPaneID[hiddenShell.id]?.startSessionCallCount, 1)
+        XCTAssertEqual(addedAdapter?.startSessionCallCount, 1)
+    }
+
     func test_registry_promotes_peek_visible_pane_to_immediate_start() {
         let adapterFactory = PaneRuntimeAdapterFactorySpy()
         let deferredScheduler = PaneRuntimeDeferredStartSchedulerSpy()

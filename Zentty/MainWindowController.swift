@@ -1263,7 +1263,13 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     // MARK: - Pane IPC
 
     func handlePaneIPCCommand(_ command: PaneCommand) {
-        rootViewController.paneCommands.handlePaneCommand(command)
+        rootViewController.paneCommands.handlePaneCommand(command, source: .automation)
+    }
+
+    /// `zentty pane add`. Nil when the worklane is not in this window.
+    @discardableResult
+    func addPane(toWorklane worklaneID: WorklaneID, command: String?, focus: Bool) -> PaneID? {
+        rootViewController.paneCommands.addPane(to: worklaneID, command: command, focus: focus)
     }
 
     @discardableResult

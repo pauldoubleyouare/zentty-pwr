@@ -137,6 +137,21 @@ Programs can set their pane's sidebar status by printing the OSC 9;4 progress se
 program_status = false
 ```
 
+## New pane command
+
+To start a program in every pane you open inside a worklane, set `new_pane_command`:
+
+```toml
+[panes]
+new_pane_command = "claude --dangerously-skip-permissions"
+```
+
+- It applies to panes you open from the keyboard, the menus, the command palette, the sidebar or a pane's context menu: add pane right or left, split right, and add pane below or above.
+- It doesn't apply to new worklanes, floats, restored panes, or panes that `zentty` commands open.
+- The command is typed into the pane's shell and run, so the shell stays when the program exits, and the pane opens in the folder it would without the setting.
+- Reopening a closed pane or relaunching Zentty doesn't run the command again. A Claude Code session that was still running resumes as usual.
+- Leave it out, or set it to `""`, for a plain shell.
+
 ## Custom notification sounds
 
 macOS only plays notification sounds from `~/Library/Sounds`. When you pick a custom sound, Zentty installs it there and keeps a copy in `~/.config/zentty/sounds/`. A Mac that receives the setting through sync installs the sound from that copy the first time it needs it.

@@ -662,6 +662,7 @@ struct PaneCommandGroup: ParsableCommand {
         abstract: "Manage panes.",
         subcommands: [
             PaneListCommand.self,
+            PaneAddCommand.self,
             PaneFocusCommand.self,
             PaneCloseCommand.self,
             PaneForkCommand.self,
@@ -702,6 +703,68 @@ struct PaneListCommand: ParsableCommand {
             arguments.append(contentsOf: ["--worklane-id", worklaneID])
         }
         try renderPanes(arguments: arguments, json: json)
+    }
+}
+
+struct PaneAddCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "add",
+        abstract: "Add a pane to a worklane, optionally running a command in it.",
+        discussion: """
+            The pane opens where Add Pane Right (pane.add_right.force) would open it in that worklane: \
+            a new column right after the worklane's focused pane. The command after '--' is typed into \
+            the pane's shell, so the shell stays when it exits; without one the pane opens a shell. \
+            The selected worklane and the focused pane stay as they are unless --focus is given. \
+            Prints the new pane ID. Outside the target worklane, pass --pane-token with the token of \
+            any pane in it ('zentty list panes --worklane-id <id> --include-control-token --json').
+            """
+    )
+
+    @Option(name: .long, help: "Worklane to add the pane to (defaults to the calling pane's worklane).")
+    var worklaneID: String?
+
+    @Option(name: .long, help: "Token of any pane in the target worklane, for control from outside it.")
+    var paneToken: String?
+
+    @Flag(name: .long, help: "Select the worklane and focus the new pane.")
+    var focus = false
+
+    @Flag(name: .long, help: "Output as JSON.")
+    var json = false
+
+    @Argument(parsing: .postTerminator, help: "Command to run in the new pane. Place it after '--'.")
+    var command: [String] = []
+
+    mutating func run() throws {
+        if worklaneID?.isEmpty == true {
+            throw ValidationError("Missing value for --worklane-id.")
+        }
+        var arguments = try PaneAddIPCOptions(command: command, focus: focus, json: json).arguments()
+        if let worklaneID {
+            arguments += ["--worklane-id", worklaneID]
+        }
+        if let paneToken {
+            arguments += ["--pane-token", paneToken]
+        }
+        let response: AgentIPCResponse?
+        do {
+            response = try PaneIPC.send(subcommand: PaneControlIPC.addSubcommand, arguments: arguments)
+        } catch AgentIPCClientError.responseError(let error) where error.code == "invalid_pane_token" {
+            throw PaneAddTokenError(message: error.message, worklaneID: worklaneID)
+        }
+        if let stdout = response?.result?.stdout {
+            print(stdout, terminator: "")
+        }
+    }
+}
+
+private struct PaneAddTokenError: LocalizedError {
+    let message: String
+    let worklaneID: String?
+
+    var errorDescription: String? {
+        "\(message) To add a pane to a worklane you are not in, pass --pane-token with the token of a pane in it: "
+            + "zentty list panes --worklane-id \(worklaneID ?? "<id>") --include-control-token --json"
     }
 }
 

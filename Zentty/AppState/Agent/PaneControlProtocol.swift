@@ -1,10 +1,10 @@
 import Foundation
 
-/// Wire contract for `zentty pane send`, `pane send-key`, `pane read`, and
-/// `zentty events`. Compiled into both the app and the CLI so the argument
-/// shapes cannot drift apart.
+/// Wire contract for `zentty pane send`, `pane send-key`, `pane read`,
+/// `pane add`, and `zentty events`. Compiled into both the app and the CLI so
+/// the argument shapes cannot drift apart.
 ///
-/// All four ride `kind: .pane` requests, so they share the selector and
+/// All of them ride `kind: .pane` requests, so they share the selector and
 /// pane-token rules of the other pane commands. The flags below are
 /// handler-private: `ParsedPaneSelectors` strips the routing selectors
 /// (`--pane-id`, `--pane-index`, ...) and passes these through untouched.
@@ -13,6 +13,7 @@ enum PaneControlIPC {
     static let sendKeySubcommand = "send-key"
     static let readSubcommand = "read"
     static let eventsSubcommand = "events"
+    static let addSubcommand = "pane-add"
 
     /// Raw text sent in one request. The encoded request must also fit in
     /// `maxRequestBytes`, which escape-heavy text can exceed first.
@@ -280,6 +281,67 @@ struct PaneEventTypeFilter: Equatable, Sendable {
     private static func pattern(_ pattern: String, matches type: String) -> Bool {
         let family = pattern.hasSuffix(".*") ? String(pattern.dropLast(2)) : pattern
         return type == family || type.hasPrefix(family + ".")
+    }
+}
+
+/// Arguments for `pane add`. The target worklane travels as the routing
+/// selector `--worklane-id`; the command as JSON tokens, like `split`.
+struct PaneAddIPCOptions: Equatable, Sendable {
+    var command: [String] = []
+    var focus: Bool = false
+    var json: Bool = false
+
+    func arguments() throws -> [String] {
+        var arguments: [String] = []
+        if focus { arguments.append("--focus") }
+        if json { arguments.append("--json") }
+        if !command.isEmpty {
+            let data = try JSONEncoder().encode(command)
+            arguments += ["--command-json", String(decoding: data, as: UTF8.self)]
+        }
+        return arguments
+    }
+
+    static func parse(arguments: [String]) throws -> PaneAddIPCOptions {
+        var options = PaneAddIPCOptions()
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            switch argument {
+            case "--focus":
+                options.focus = true
+                index += 1
+            case "--json":
+                options.json = true
+                index += 1
+            case "--command-json":
+                let raw = try PaneControlArgumentReader.value(after: argument, in: arguments, at: index)
+                guard let tokens = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) else {
+                    throw PaneControlIPCError.invalidValue(argument, raw)
+                }
+                options.command = tokens
+                index += 2
+            default:
+                throw PaneControlIPCError.unexpectedArgument(argument)
+            }
+        }
+        return options
+    }
+}
+
+/// Response payload of `pane add`: the new pane and the worklane it joined.
+struct PaneAddResult: Codable, Equatable, Sendable {
+    let paneID: String
+    let worklaneID: String
+
+    /// The pane ID on one line, or `{"paneID":…,"worklaneID":…}` with `json`.
+    func output(json: Bool) throws -> String {
+        guard json else {
+            return paneID + "\n"
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(self), as: UTF8.self) + "\n"
     }
 }
 

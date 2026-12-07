@@ -233,6 +233,34 @@ List panes in the current worklane by default.
 zentty pane list [--window-id <window-id>] [--worklane-id <worklane-id>] [--include-control-token] [--json]
 ```
 
+### Add
+
+Add a pane to an existing worklane, optionally running a program in it. Prints the new pane ID.
+
+```bash
+zentty pane add [--worklane-id <worklane-id>] [--pane-token <pane-token>] [--focus] [--json] [-- <command> ...]
+```
+
+- The pane opens where **Add Pane Right** (`pane.add_right.force`) would open it in that worklane: a new column right after the worklane's focused pane, in the working directory that shortcut would use.
+- The program after `--` is typed into the pane's shell and run, as with `zentty split -- <command>`, so the shell stays when the program exits. Without one, the pane opens a shell. Reopening the pane after closing it doesn't run the program again.
+- The selected worklane and the focused pane don't change. The program starts right away, even when the worklane isn't on screen.
+- Without `--worklane-id`, the pane joins the calling pane's worklane.
+
+Options:
+
+- `--worklane-id <worklane-id>`: the worklane to add the pane to. An unknown ID fails with `No worklane with id '…' in any window.`
+- `--pane-token <pane-token>`: the control token of any pane in the target worklane. Not needed when the command runs in a pane of that worklane. Get one with `zentty list panes --worklane-id <worklane-id> --include-control-token --json`.
+- `--focus`: select the worklane and focus the new pane.
+- `--json`: print `{"paneID":"…","worklaneID":"…"}` instead of the pane ID.
+
+Examples:
+
+```bash
+zentty pane add -- claude
+zentty pane add --worklane-id wl_123 --pane-token "$TOKEN" -- claude --dangerously-skip-permissions
+zentty pane add --worklane-id wl_123 --pane-token "$TOKEN" --json -- npm run dev
+```
+
 ### Focus
 
 Focus a pane by index, pane ID, or direction.

@@ -441,6 +441,9 @@ final class WorklaneStore {
     private let serverDetectionProvider: @MainActor () -> AppConfig.ServerDetection
     /// `panes.program_status`: whether OSC 9;4 sets a program status.
     let programStatusEnabledProvider: @MainActor () -> Bool
+    /// `panes.new_pane_command`: the command a pane the user opens starts
+    /// with (see `userOpenedPaneSessionRequest`), or nil for a plain shell.
+    let newPaneCommandProvider: @MainActor () -> String?
     /// `floats.auto_pop_needs_input`: whether a pill pops up as a PiP while
     /// its agent needs input.
     let autoPopNeedsInputProvider: @MainActor () -> Bool
@@ -557,6 +560,7 @@ final class WorklaneStore {
         agentTeamsEnabledProvider: @escaping @MainActor () -> Bool = { false },
         serverDetectionProvider: @escaping @MainActor () -> AppConfig.ServerDetection = { .default },
         programStatusEnabledProvider: @escaping @MainActor () -> Bool = { true },
+        newPaneCommandProvider: @escaping @MainActor () -> String? = { nil },
         autoPopNeedsInputProvider: @escaping @MainActor () -> Bool = { true },
         claudeHookSessionStoreProvider: @escaping @MainActor () -> ClaudeHookSessionStore? = { nil }
     ) {
@@ -577,6 +581,7 @@ final class WorklaneStore {
         self.agentTeamsEnabledProvider = agentTeamsEnabledProvider
         self.serverDetectionProvider = serverDetectionProvider
         self.programStatusEnabledProvider = programStatusEnabledProvider
+        self.newPaneCommandProvider = newPaneCommandProvider
         self.autoPopNeedsInputProvider = autoPopNeedsInputProvider
         self.claudeHookSessionStoreProvider = claudeHookSessionStoreProvider
         self.runtimeIdentity = runtimeIdentity
@@ -962,7 +967,9 @@ final class WorklaneStore {
         paneViewportHeight = max(1, height)
     }
 
-    func send(_ command: PaneCommand) {
+    /// `source` decides whether a pane the command opens starts
+    /// `panes.new_pane_command`: only `.userCommand` splits do.
+    func send(_ command: PaneCommand, source: PaneCommandSource = .automation) {
         guard var worklane = activeWorklane else {
             return
         }
@@ -1005,37 +1012,65 @@ final class WorklaneStore {
             return
         case .split, .splitHorizontally:
             worklane.focusedFloatID = nil
-            insertNewPaneRight(into: &worklane, behavior: layoutContext.rightPaneInsertionBehavior)
+            insertNewPaneRight(
+                into: &worklane,
+                behavior: layoutContext.rightPaneInsertionBehavior,
+                sessionRequest: newPaneSessionRequest(for: source)
+            )
             changeType = .paneStructure(activeWorklaneID)
         case .splitRightVisibly:
             worklane.focusedFloatID = nil
-            insertNewPaneRight(into: &worklane, behavior: .visibleSplit)
+            insertNewPaneRight(
+                into: &worklane,
+                behavior: .visibleSplit,
+                sessionRequest: newPaneSessionRequest(for: source)
+            )
             changeType = .paneStructure(activeWorklaneID)
         case .addPaneRightWithoutResizing:
             worklane.focusedFloatID = nil
-            insertNewPaneRight(into: &worklane, behavior: .worklaneAdd)
+            insertNewPaneRight(
+                into: &worklane,
+                behavior: .worklaneAdd,
+                sessionRequest: newPaneSessionRequest(for: source)
+            )
             changeType = .paneStructure(activeWorklaneID)
         case .splitAfterFocusedPane:
             worklane.focusedFloatID = nil
-            insertNewPaneHorizontally(into: &worklane, placement: .afterFocused)
+            insertNewPaneHorizontally(
+                into: &worklane,
+                placement: .afterFocused,
+                sessionRequest: newPaneSessionRequest(for: source)
+            )
             changeType = .paneStructure(activeWorklaneID)
         case .splitVertically:
             worklane.focusedFloatID = nil
             // A refused insert (empty strip, column too short) changes nothing.
-            guard insertNewPaneVertically(into: &worklane, placement: .afterFocused) else {
+            guard insertNewPaneVertically(
+                into: &worklane,
+                placement: .afterFocused,
+                sessionRequest: newPaneSessionRequest(for: source)
+            ) else {
                 return
             }
             changeType = .paneStructure(activeWorklaneID)
         case .splitVerticallyBefore:
             worklane.focusedFloatID = nil
             // A refused insert (empty strip, column too short) changes nothing.
-            guard insertNewPaneVertically(into: &worklane, placement: .beforeFocused) else {
+            guard insertNewPaneVertically(
+                into: &worklane,
+                placement: .beforeFocused,
+                sessionRequest: newPaneSessionRequest(for: source)
+            ) else {
                 return
             }
             changeType = .paneStructure(activeWorklaneID)
         case .splitBeforeFocusedPane:
             worklane.focusedFloatID = nil
-            insertNewPaneHorizontally(into: &worklane, placement: .beforeFocused)
+            insertNewPaneHorizontally(
+                into: &worklane,
+                placement: .beforeFocused,
+                sessionRequest: newPaneSessionRequest(for: source)
+            )
             changeType = .paneStructure(activeWorklaneID)
         case .closeFocusedPane:
             _ = closeFocusedPane()
@@ -1142,6 +1177,27 @@ final class WorklaneStore {
                 notify(.floats(activeWorklaneID))
             }
         }
+    }
+
+    private func newPaneSessionRequest(for source: PaneCommandSource) -> TerminalSessionRequest? {
+        source == .userCommand ? userOpenedPaneSessionRequest() : nil
+    }
+
+    /// The startup request for a pane the user opens in a worklane, from
+    /// `panes.new_pane_command`; nil when that is unset. Only the command is
+    /// set, so the pane keeps the working directory a plain split gets. The
+    /// command is typed into the pane's login shell like `zentty split --
+    /// <cmd>`, so the shell outlives it, and it is one-shot: a restored pane
+    /// resumes its agent session (or opens a shell) instead of running the
+    /// command a second time.
+    func userOpenedPaneSessionRequest() -> TerminalSessionRequest? {
+        guard let command = newPaneCommandProvider()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !command.isEmpty else {
+            return nil
+        }
+        var request = TerminalSessionRequest(command: command)
+        request.replaysCommandOnRestore = false
+        return request
     }
 
     private static func isStripFocusMove(_ command: PaneCommand) -> Bool {
@@ -1326,6 +1382,50 @@ final class WorklaneStore {
             }
         }
         return newPaneID
+    }
+
+    /// `zentty pane add`: opens a pane in `worklaneID` where ⌘D
+    /// (`pane.add_right.force`, the `.worklaneAdd` insert) puts one in that
+    /// worklane: a new column right after the worklane's focused column, in
+    /// the working directory ⌘D would give it. `command` is typed into the
+    /// pane's shell like `zentty split -- <cmd>` and is one-shot, like
+    /// `openSplit`. The selected worklane and the worklane's focus (strip and
+    /// float) stay as they were unless `focus` is set, which selects the
+    /// worklane and focuses the new pane. Nil when the worklane is gone.
+    @discardableResult
+    func addPane(toWorklane worklaneID: WorklaneID, command: String?, focus: Bool) -> PaneID? {
+        guard let worklaneIndex = worklanes.firstIndex(where: { $0.id == worklaneID }) else {
+            return nil
+        }
+        var worklane = worklanes[worklaneIndex]
+        let priorStripFocusID = worklane.paneStripState.focusedPaneID
+        let priorFocusedFloatID = worklane.focusedFloatID
+        var sessionRequest: TerminalSessionRequest?
+        if let command {
+            var request = TerminalSessionRequest(command: command)
+            request.replaysCommandOnRestore = false
+            sessionRequest = request
+        }
+
+        worklane.focusedFloatID = nil
+        insertNewPaneRight(into: &worklane, behavior: .worklaneAdd, sessionRequest: sessionRequest)
+        guard let paneID = worklane.paneStripState.focusedPaneID, paneID != priorStripFocusID else {
+            return nil
+        }
+        // The insert focuses the new column; put the worklane's focus back.
+        if let priorStripFocusID {
+            worklane.paneStripState.focusPane(id: priorStripFocusID)
+        }
+        worklane.focusedFloatID = priorFocusedFloatID
+        worklanes[worklaneIndex] = worklane
+
+        batchUpdate {
+            notify(.paneStructure(worklaneID))
+            if focus {
+                selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
+            }
+        }
+        return paneID
     }
 
     @discardableResult

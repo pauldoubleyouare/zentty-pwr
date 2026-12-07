@@ -350,6 +350,9 @@ final class RootViewController: NSViewController {
             programStatusEnabledProvider: { [weak configStore] in
                 configStore?.current.panes.programStatusEnabled ?? true
             },
+            newPaneCommandProvider: { [weak configStore] in
+                configStore?.current.panes.newPaneCommand
+            },
             autoPopNeedsInputProvider: { [weak configStore] in
                 configStore?.current.floats.autoPopNeedsInput ?? true
             },
@@ -1268,23 +1271,23 @@ final class RootViewController: NSViewController {
         }
         sidebarView.onSplitHorizontalRequested = { [weak self] worklaneID, paneID in
             self?.worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
-            self?.worklaneStore.send(.splitHorizontally)
+            self?.worklaneStore.send(.splitHorizontally, source: .userCommand)
         }
         sidebarView.onSplitVerticalRequested = { [weak self] worklaneID, paneID in
             self?.worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
-            self?.worklaneStore.send(.splitVertically)
+            self?.worklaneStore.send(.splitVertically, source: .userCommand)
         }
         sidebarView.onAddPaneLeftRequested = { [weak self] worklaneID, paneID in
             self?.worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
-            self?.worklaneStore.send(.splitBeforeFocusedPane)
+            self?.worklaneStore.send(.splitBeforeFocusedPane, source: .userCommand)
         }
         sidebarView.onForceSplitRightRequested = { [weak self] worklaneID, paneID in
             self?.worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
-            self?.worklaneStore.send(.splitRightVisibly)
+            self?.worklaneStore.send(.splitRightVisibly, source: .userCommand)
         }
         sidebarView.onForceAddPaneRightRequested = { [weak self] worklaneID, paneID in
             self?.worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
-            self?.worklaneStore.send(.addPaneRightWithoutResizing)
+            self?.worklaneStore.send(.addPaneRightWithoutResizing, source: .userCommand)
         }
         sidebarView.rightPaneCommandPresentationProvider = { [weak self] in
             self?.currentPaneLayoutContext.rightPaneCommandPresentation ?? .addsToWorklane
@@ -3516,7 +3519,7 @@ extension RootViewController: AppActionRouterEnvironment {
     }
 
     func routePaneCommand(_ command: PaneCommand) {
-        paneCommands.handlePaneCommand(command)
+        paneCommands.handlePaneCommand(command, source: .userCommand)
     }
 
     func routeMoveFocusedPaneToNewWindow() {

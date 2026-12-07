@@ -120,6 +120,78 @@ final class PaneControlCLITests: XCTestCase {
         }
     }
 
+    // MARK: - pane add
+
+    func test_add_forwards_worklane_token_flags_and_command_and_prints_the_pane_id() throws {
+        for json in [false, true] {
+            let added = PaneAddResult(paneID: "pn_new", worklaneID: "wl_jobs")
+            let server = try TmuxCaptureServer(response: AgentIPCResponse(
+                id: "add", ok: true, result: AgentIPCResponseResult(stdout: try added.output(json: json))
+            ))
+            defer { server.invalidate() }
+
+            let result = try runCLI(
+                ["pane", "add", "--worklane-id", "wl_jobs", "--pane-token", "tok", "--focus"]
+                    + (json ? ["--json"] : [])
+                    + ["--", "claude", "--dangerously-skip-permissions", "it's on"],
+                server: server
+            )
+
+            XCTAssertEqual(result.status, 0, result.stderr)
+            let request = try XCTUnwrap(result.request)
+            XCTAssertEqual(request.kind, .pane)
+            XCTAssertEqual(request.subcommand, "pane-add")
+            let parsed = try ParsedPaneSelectors.parse(arguments: request.arguments)
+            XCTAssertEqual(parsed.worklaneID, WorklaneID("wl_jobs"))
+            XCTAssertEqual(parsed.paneToken, "tok")
+            XCTAssertEqual(
+                try PaneAddIPCOptions.parse(arguments: parsed.arguments),
+                PaneAddIPCOptions(command: ["claude", "--dangerously-skip-permissions", "it's on"], focus: true, json: json)
+            )
+            if json {
+                XCTAssertEqual(try JSONDecoder().decode(PaneAddResult.self, from: Data(result.stdout.utf8)), added)
+            } else {
+                XCTAssertEqual(result.stdout, "pn_new\n")
+            }
+        }
+    }
+
+    func test_add_without_command_or_worklane_targets_the_calling_pane() throws {
+        let server = try TmuxCaptureServer(response: AgentIPCResponse(
+            id: "add", ok: true, result: AgentIPCResponseResult(stdout: "pn_new\n")
+        ))
+        defer { server.invalidate() }
+
+        let result = try runCLI(["pane", "add"], server: server)
+
+        XCTAssertEqual(result.status, 0, result.stderr)
+        XCTAssertEqual(result.request?.subcommand, "pane-add")
+        XCTAssertEqual(result.request?.arguments, [])
+    }
+
+    func test_add_reports_unknown_worklane_and_explains_a_rejected_token() throws {
+        let missing = try TmuxCaptureServer(response: AgentIPCResponse(
+            id: "add", ok: false,
+            error: AgentIPCResponseError(code: "worklane_not_found", message: "No worklane with id 'wl_x' in any window.")
+        ))
+        defer { missing.invalidate() }
+        let missingResult = try runCLI(["pane", "add", "--worklane-id", "wl_x", "--", "claude"], server: missing)
+        XCTAssertNotEqual(missingResult.status, 0)
+        XCTAssertTrue(missingResult.stderr.contains("No worklane with id 'wl_x'"), missingResult.stderr)
+
+        let rejected = try TmuxCaptureServer(response: AgentIPCResponse(
+            id: "add", ok: false,
+            error: AgentIPCResponseError(code: "invalid_pane_token", message: "The provided pane token is invalid.")
+        ))
+        defer { rejected.invalidate() }
+        let rejectedResult = try runCLI(["pane", "add", "--worklane-id", "wl_x", "--", "claude"], server: rejected)
+        XCTAssertNotEqual(rejectedResult.status, 0)
+        XCTAssertTrue(
+            rejectedResult.stderr.contains("zentty list panes --worklane-id wl_x --include-control-token --json"),
+            rejectedResult.stderr
+        )
+    }
+
     // MARK: - events
 
     func test_events_prints_streamed_lines_after_the_acknowledgement() throws {

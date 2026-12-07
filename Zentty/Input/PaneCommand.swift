@@ -68,3 +68,13 @@ enum PaneCommand: Equatable, Sendable {
     case moveUp
     case moveDown
 }
+
+/// Who sent a `PaneCommand`. A pane the user opens with a split or add-pane
+/// command starts `panes.new_pane_command`; one a script or the CLI opens
+/// over IPC does not.
+enum PaneCommandSource: Equatable, Sendable {
+    /// Keyboard shortcut, menu, command palette, sidebar or pane context menu.
+    case userCommand
+    /// IPC and CLI (`zentty split`), and anything else not typed by the user.
+    case automation
+}

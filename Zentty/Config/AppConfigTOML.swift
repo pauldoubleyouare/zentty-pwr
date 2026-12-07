@@ -77,6 +77,9 @@ enum AppConfigTOML {
         lines.append("focus_on_1password_prompt = \(config.panes.focusOnOnePasswordPrompt)")
         lines.append("return_after_1password_prompt = \(config.panes.returnAfterOnePasswordPrompt)")
         lines.append("program_status = \(config.panes.programStatusEnabled)")
+        if let newPaneCommand = config.panes.newPaneCommand {
+            lines.append("new_pane_command = \(encode(string: newPaneCommand))")
+        }
         lines.append("")
 
         if config.appearance != .default {
@@ -732,6 +735,11 @@ enum AppConfigTOML {
                 return false
             }
             config.panes.programStatusEnabled = value
+        case "new_pane_command":
+            guard let value = decodeString(assignment.value) else {
+                return false
+            }
+            config.panes.newPaneCommand = value
         default:
             return .unknownKey
         }

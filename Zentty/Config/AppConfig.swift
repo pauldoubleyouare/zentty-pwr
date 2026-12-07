@@ -155,6 +155,10 @@ struct AppConfig: Equatable, Sendable {
         var returnAfterOnePasswordPrompt: Bool
         /// Show the status a program sets with the OSC 9;4 progress sequence.
         var programStatusEnabled: Bool
+        /// `new_pane_command`: typed into the login shell of each pane the
+        /// user opens in a worklane (⌘D, split right/left, add pane below or
+        /// above). Nil leaves new panes at a plain shell.
+        var newPaneCommand: String?
 
         static let minimumInactiveOpacity: CGFloat = 0.6
         static let maximumInactiveOpacity: CGFloat = 1.0
@@ -169,7 +173,8 @@ struct AppConfig: Equatable, Sendable {
             focusFollowsMouseDelay: FocusFollowsMouseDelay = .short,
             focusOnOnePasswordPrompt: Bool = true,
             returnAfterOnePasswordPrompt: Bool = true,
-            programStatusEnabled: Bool = true
+            programStatusEnabled: Bool = true,
+            newPaneCommand: String? = nil
         ) {
             self.showLabels = showLabels
             self.showBorders = showBorders
@@ -181,6 +186,7 @@ struct AppConfig: Equatable, Sendable {
             self.focusOnOnePasswordPrompt = focusOnOnePasswordPrompt
             self.returnAfterOnePasswordPrompt = returnAfterOnePasswordPrompt
             self.programStatusEnabled = programStatusEnabled
+            self.newPaneCommand = newPaneCommand
         }
 
         static let `default` = Panes(
@@ -193,7 +199,8 @@ struct AppConfig: Equatable, Sendable {
             focusFollowsMouseDelay: .short,
             focusOnOnePasswordPrompt: true,
             returnAfterOnePasswordPrompt: true,
-            programStatusEnabled: true
+            programStatusEnabled: true,
+            newPaneCommand: nil
         )
     }
 
@@ -635,7 +642,12 @@ extension AppConfig.Panes {
             focusFollowsMouseDelay: focusFollowsMouseDelay,
             focusOnOnePasswordPrompt: focusOnOnePasswordPrompt,
             returnAfterOnePasswordPrompt: returnAfterOnePasswordPrompt,
-            programStatusEnabled: programStatusEnabled
+            programStatusEnabled: programStatusEnabled,
+            // Blank means off, like an absent key.
+            newPaneCommand: newPaneCommand.flatMap { command in
+                let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         )
     }
 }

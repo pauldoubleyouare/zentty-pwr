@@ -91,7 +91,10 @@ final class PaneCommandExecutor {
         }
     }
 
-    func handlePaneCommand(_ command: PaneCommand) {
+    /// `source` is `.userCommand` for keyboard, menu, palette and pane
+    /// context-menu commands: the panes they open start
+    /// `panes.new_pane_command`.
+    func handlePaneCommand(_ command: PaneCommand, source: PaneCommandSource = .automation) {
         switch command {
         case .moveLeft, .moveRight, .moveUp, .moveDown:
             canvas.settlePaneStripPresentationNow()
@@ -169,7 +172,7 @@ final class PaneCommandExecutor {
         case .forkAgentConversation:
             performForkAgentConversation()
         default:
-            worklaneStore.send(command)
+            worklaneStore.send(command, source: source)
         }
     }
 
@@ -377,6 +380,20 @@ final class PaneCommandExecutor {
             preserveFocusPaneID: preserveFocusPaneID,
             sessionRequest: sessionRequest
         )
+    }
+
+    /// `zentty pane add`: see `WorklaneStore.addPane(toWorklane:command:focus:)`.
+    /// The session starts now even when the worklane is off screen, where
+    /// panes otherwise start from the deferred queue.
+    @discardableResult
+    func addPane(to worklaneID: WorklaneID, command: String?, focus: Bool) -> PaneID? {
+        canvas.settlePaneStripPresentationNow()
+        guard let paneID = worklaneStore.addPane(toWorklane: worklaneID, command: command, focus: focus),
+              let pane = worklaneStore.worklanes.first(where: { $0.id == worklaneID })?.pane(id: paneID) else {
+            return nil
+        }
+        runtimeRegistry.startSessionNow(for: pane)
+        return paneID
     }
 
     @discardableResult

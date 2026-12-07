@@ -1172,6 +1172,63 @@ final class AppConfigStoreTests: XCTestCase {
         XCTAssertTrue(missingKeyDecoded.panes.showBorders)
     }
 
+    func test_new_pane_command_round_trips_through_toml_and_is_off_when_missing_or_blank() throws {
+        var config = AppConfig.default
+        config.panes.newPaneCommand = #"claude --dangerously-skip-permissions --append-system-prompt "be \"brief\"""#
+
+        let encoded = AppConfigTOML.encode(config)
+        XCTAssertTrue(
+            encoded.contains(#"new_pane_command = "claude --dangerously-skip-permissions --append-system-prompt \"be \\\"brief\\\"\"""#),
+            encoded
+        )
+        let decoded = try XCTUnwrap(AppConfigTOML.decode(encoded))
+        XCTAssertEqual(decoded.panes.newPaneCommand, config.panes.newPaneCommand)
+
+        XCTAssertNil(AppConfig.default.panes.newPaneCommand)
+        XCTAssertFalse(AppConfigTOML.encode(.default).contains("new_pane_command"))
+        let missing = try XCTUnwrap(AppConfigTOML.decode("[panes]\nshow_labels = true"))
+        XCTAssertNil(missing.panes.newPaneCommand)
+        let blank = try XCTUnwrap(AppConfigTOML.decode("[panes]\nnew_pane_command = \"  \""))
+        XCTAssertNil(blank.normalized().panes.newPaneCommand)
+    }
+
+    func test_store_reads_new_pane_command_and_keeps_it_when_saving_other_settings() throws {
+        let fileURL = temporaryDirectoryURL.appendingPathComponent("config.toml")
+        try """
+        [panes]
+        show_labels = true
+        new_pane_command = "claude --dangerously-skip-permissions"
+        """.write(to: fileURL, atomically: true, encoding: .utf8)
+        let store = AppConfigStore(
+            fileURL: fileURL,
+            sidebarWidthDefaults: sidebarWidthDefaults,
+            sidebarVisibilityDefaults: sidebarVisibilityDefaults,
+            paneLayoutDefaults: paneLayoutDefaults
+        )
+        XCTAssertEqual(store.current.panes.newPaneCommand, "claude --dangerously-skip-permissions")
+
+        try store.update { config in
+            config.panes.showLabels = false
+        }
+
+        let persisted = try String(contentsOf: fileURL)
+        XCTAssertTrue(persisted.contains(#"new_pane_command = "claude --dangerously-skip-permissions""#), persisted)
+        XCTAssertTrue(persisted.contains("show_labels = false"), persisted)
+        let reloaded = AppConfigStore(
+            fileURL: fileURL,
+            sidebarWidthDefaults: sidebarWidthDefaults,
+            sidebarVisibilityDefaults: sidebarVisibilityDefaults,
+            paneLayoutDefaults: paneLayoutDefaults
+        )
+        XCTAssertEqual(reloaded.current.panes.newPaneCommand, "claude --dangerously-skip-permissions")
+
+        try store.update { config in
+            config.panes.newPaneCommand = ""
+        }
+        XCTAssertNil(store.current.panes.newPaneCommand)
+        XCTAssertFalse(try String(contentsOf: fileURL).contains("new_pane_command"))
+    }
+
     func test_store_reads_legacy_local_theme_name_as_always_dark_preference() throws {
         let fileURL = temporaryDirectoryURL.appendingPathComponent("config.toml")
         try """

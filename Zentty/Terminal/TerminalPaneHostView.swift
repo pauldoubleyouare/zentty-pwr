@@ -1219,6 +1219,18 @@ final class PaneRuntimeRegistry {
         }
     }
 
+    /// Starts `pane`'s session now. Panes of a worklane that is not on screen
+    /// otherwise wait in the deferred-start queue; `zentty pane add` starts
+    /// its pane at once so the command runs while the user stays elsewhere.
+    func startSessionNow(for pane: PaneState) {
+        let runtime = runtime(for: pane)
+        let sourcePaneID = pane.sessionRequest.configInheritanceSourcePaneID
+            ?? pane.sessionRequest.inheritFromPaneID
+        runtime.prepareSessionStart(from: sourcePaneID.flatMap { runtimes[$0] })
+        removeDeferredStart(for: pane.id)
+        runtime.ensureStarted()
+    }
+
     func destroyAll() {
         runtimes.values.forEach { $0.adapter.close() }
         runtimes.removeAll()
