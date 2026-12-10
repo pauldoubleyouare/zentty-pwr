@@ -152,6 +152,21 @@ new_pane_command = "claude --dangerously-skip-permissions"
 - Reopening a closed pane or relaunching Zentty doesn't run the command again. A Claude Code session that was still running resumes as usual.
 - Leave it out, or set it to `""`, for a plain shell.
 
+## Collapse inactive worklanes
+
+To keep only the worklane you're in open in the sidebar:
+
+```toml
+[sidebar]
+collapse_inactive_worklanes = true
+```
+
+- Switching worklanes collapses the one you leave and expands the one you enter. Every way of switching counts: a click in the sidebar, ⌘1–9, next or previous worklane, Ctrl-Tab and the command palette. So do notifications, `zentty` commands, closing a worklane and moving a pane to another one.
+- Clicking a collapsed worklane opens its pane that needs you (an approval or a question), else its newest unread reply, else the pane you last used there. Those are the panes behind the card's red and green counts.
+- Only the worklanes you leave and enter change. One you expand by hand stays open until you go into it and leave it again. The one you're in stays collapsed if you collapse it, and opens again the next time you enter it. Collapse All Worklanes and Expand All Worklanes work as before.
+- Turning it on folds nothing until you next switch worklanes. To start from a folded list, use View → Collapse All Worklanes: the next switch opens the worklane you enter.
+- It's off by default, and a change applies on the next switch without a restart.
+
 ## Custom notification sounds
 
 macOS only plays notification sounds from `~/Library/Sounds`. When you pick a custom sound, Zentty installs it there and keeps a copy in `~/.config/zentty/sounds/`. A Mac that receives the setting through sync installs the sound from that copy the first time it needs it.

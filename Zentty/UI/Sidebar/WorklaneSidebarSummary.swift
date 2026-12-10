@@ -250,6 +250,29 @@ extension WorklaneSidebarSummary {
         }.count
     }
 
+    /// Where a click on the collapsed card lands: the pane that needs you,
+    /// else the unread reply, newest activity first within each, so the
+    /// click opens what the red and green counts point at. Nil on an
+    /// expanded card or when nothing waits: the worklane's last-focused pane.
+    var collapsedCardLandingPaneID: PaneID? {
+        guard showsCollapsedCard else { return nil }
+        return Self.newestActivityRow(in: displayPaneRows.filter(Self.paneNeedsYou))?.paneID
+            ?? Self.newestActivityRow(in: displayPaneRows.filter(Self.paneHasUnreadReply))?.paneID
+    }
+
+    /// Rows already sort newest first, but the sidebar can freeze that order
+    /// under the pointer, so pick by date; ties keep row order.
+    private static func newestActivityRow(in rows: [WorklaneSidebarPaneRow]) -> WorklaneSidebarPaneRow? {
+        rows.enumerated().max { lhs, rhs in
+            let lhsDate = lhs.element.activityDate ?? .distantPast
+            let rhsDate = rhs.element.activityDate ?? .distantPast
+            if lhsDate != rhsDate {
+                return lhsDate < rhsDate
+            }
+            return lhs.offset > rhs.offset
+        }?.element
+    }
+
     /// Red header pill count: only on a collapsed card, only when nonzero.
     var collapsedAttentionBadgeCount: Int? {
         guard showsCollapsedCard else { return nil }

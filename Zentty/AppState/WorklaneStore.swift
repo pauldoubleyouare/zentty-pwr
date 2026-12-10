@@ -447,6 +447,9 @@ final class WorklaneStore {
     /// `floats.auto_pop_needs_input`: whether a pill pops up as a PiP while
     /// its agent needs input.
     let autoPopNeedsInputProvider: @MainActor () -> Bool
+    /// `sidebar.collapse_inactive_worklanes`: whether switching worklanes
+    /// collapses the one you leave and expands the one you enter.
+    let collapseInactiveWorklanesProvider: @MainActor () -> Bool
     /// Reaches the Claude hook bridge's on-disk session store so in-app
     /// resumes (spinner title after a prompt) can drop the pending prompt the
     /// bridge remembered. `nil` (tests, previews) leaves the store alone.
@@ -475,7 +478,15 @@ final class WorklaneStore {
     /// SGR sequences. Session restore filters the text before replaying it.
     var styledScrollbackProvider: ((PaneID) -> String?)?
 
-    var activeWorklaneID: WorklaneID
+    /// Every way of switching worklanes (sidebar, keyboard, palette, close,
+    /// pane moves, `zentty` CLI) lands here, so the sidebar's accordion hooks
+    /// the observer. The caller's own notification redraws the sidebar.
+    var activeWorklaneID: WorklaneID {
+        didSet {
+            guard activeWorklaneID != oldValue else { return }
+            collapseSidebarOnWorklaneSwitch(from: oldValue, to: activeWorklaneID)
+        }
+    }
 
     private var subscribers: [(id: UUID, handler: (WorklaneChange) -> Void)] = []
 
@@ -562,6 +573,7 @@ final class WorklaneStore {
         programStatusEnabledProvider: @escaping @MainActor () -> Bool = { true },
         newPaneCommandProvider: @escaping @MainActor () -> String? = { nil },
         autoPopNeedsInputProvider: @escaping @MainActor () -> Bool = { true },
+        collapseInactiveWorklanesProvider: @escaping @MainActor () -> Bool = { false },
         claudeHookSessionStoreProvider: @escaping @MainActor () -> ClaudeHookSessionStore? = { nil }
     ) {
         self.windowID = windowID
@@ -583,6 +595,7 @@ final class WorklaneStore {
         self.programStatusEnabledProvider = programStatusEnabledProvider
         self.newPaneCommandProvider = newPaneCommandProvider
         self.autoPopNeedsInputProvider = autoPopNeedsInputProvider
+        self.collapseInactiveWorklanesProvider = collapseInactiveWorklanesProvider
         self.claudeHookSessionStoreProvider = claudeHookSessionStoreProvider
         self.runtimeIdentity = runtimeIdentity
         self.serverRegistry = serverRegistry

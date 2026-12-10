@@ -990,6 +990,14 @@ final class SidebarView: NSView {
             .firstIndex(where: { $0.paneID == paneID })
     }
 
+    /// The pane a click on this worklane's collapsed card should land on, as
+    /// rendered; nil when the card is expanded or nothing waits on Paul.
+    func collapsedCardLandingPaneID(for worklaneID: WorklaneID) -> PaneID? {
+        worklaneSummaries
+            .first(where: { $0.worklaneID == worklaneID })?
+            .collapsedCardLandingPaneID
+    }
+
     func commitPaneRowDrop(_ outcome: PaneDragOutcome) {
         onPaneDragOutcome?(outcome)
     }

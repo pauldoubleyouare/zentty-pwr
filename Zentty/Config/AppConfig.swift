@@ -85,6 +85,10 @@ struct AppConfig: Equatable, Sendable {
         /// Listening-port chips under pane rows. Off in the PWR fork: an
         /// agent pane's ports are mostly the agent's own, not a dev server.
         var showServerPorts: Bool = false
+        /// Accordion: switching worklanes collapses the one you leave and
+        /// expands the one you enter, and a click on a collapsed card lands
+        /// on the pane that needs you. Off by default.
+        var collapseInactiveWorklanes: Bool = false
     }
 
     struct OpenWith: Equatable, Sendable {

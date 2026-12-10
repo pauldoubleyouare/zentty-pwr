@@ -29,4 +29,19 @@ extension WorklaneStore {
         }
         return changed
     }
+
+    /// `sidebar.collapse_inactive_worklanes`: the worklane you leave collapses
+    /// and the one you enter expands. Other worklanes keep whatever state they
+    /// have, so a lane expanded by hand stays open until you visit and leave
+    /// it. Called from `activeWorklaneID`'s observer and doesn't notify: the
+    /// switch's own notification redraws the sidebar.
+    func collapseSidebarOnWorklaneSwitch(from previousID: WorklaneID, to nextID: WorklaneID) {
+        guard collapseInactiveWorklanesProvider() else { return }
+        if let index = worklanes.firstIndex(where: { $0.id == previousID }) {
+            worklanes[index].isSidebarCollapsed = true
+        }
+        if let index = worklanes.firstIndex(where: { $0.id == nextID }) {
+            worklanes[index].isSidebarCollapsed = false
+        }
+    }
 }

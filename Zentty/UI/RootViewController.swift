@@ -356,6 +356,9 @@ final class RootViewController: NSViewController {
             autoPopNeedsInputProvider: { [weak configStore] in
                 configStore?.current.floats.autoPopNeedsInput ?? true
             },
+            collapseInactiveWorklanesProvider: { [weak configStore] in
+                configStore?.current.sidebar.collapseInactiveWorklanes ?? false
+            },
             claudeHookSessionStoreProvider: { ClaudeHookSessionStore() }
         )
         self.peekController = WorklanePeekController(
@@ -1209,7 +1212,7 @@ final class RootViewController: NSViewController {
 
     private func setupSidebarCallbacks() {
         sidebarView.onWorklaneSelected = { [weak self] id in
-            self?.selectWorklaneFromNavigation(id: id)
+            self?.selectWorklaneFromSidebar(id: id)
         }
         sidebarView.onPaneDragOutcome = { [weak self] outcome in
             self?.applySidebarPaneDragOutcome(outcome)
@@ -3447,6 +3450,20 @@ extension RootViewController: AppActionRouterEnvironment {
             return
         }
         worklaneStore.selectWorklane(id: worklaneID)
+    }
+
+    /// A click on a worklane card. With `collapse_inactive_worklanes` on, a
+    /// collapsed card lands on the pane that needs you, else the newest unread
+    /// reply (`WorklaneSidebarSummary.collapsedCardLandingPaneID`). Anything
+    /// else opens the worklane on its last-focused pane, as ⌘1–9 do.
+    private func selectWorklaneFromSidebar(id worklaneID: WorklaneID) {
+        if peekController.phase == .idle,
+           configStore.current.sidebar.collapseInactiveWorklanes,
+           let paneID = sidebarView.collapsedCardLandingPaneID(for: worklaneID) {
+            worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
+            return
+        }
+        selectWorklaneFromNavigation(id: worklaneID)
     }
 
     func routeMoveWorklaneUp() {
