@@ -45,19 +45,26 @@ final class CommandPaletteWorklaneColorTests: XCTestCase {
 
     func test_builder_emits_one_item_per_color_plus_reset() {
         let items = CommandPaletteItemBuilder.buildWorklaneColorItems()
-        XCTAssertEqual(items.count, WorklaneColor.allCases.count + 1)
+        XCTAssertEqual(items.count, WorklaneColor.pickerColors.count + 1)
         XCTAssertTrue(items.allSatisfy { $0.family == .worklaneColor })
     }
 
-    func test_each_color_case_has_an_item_and_reset_is_last() {
+    func test_items_follow_the_picker_order_and_reset_is_last() {
         let items = CommandPaletteItemBuilder.buildWorklaneColorItems()
-        for color in WorklaneColor.allCases {
-            XCTAssertTrue(items.contains(where: {
-                if case .worklaneColor(let stored) = $0.id { return stored == color } else { return false }
-            }), "Missing item for \(color.rawValue)")
+        let colors = items.compactMap { item -> WorklaneColor?? in
+            if case .worklaneColor(let stored) = item.id { return stored } else { return nil }
         }
+        XCTAssertEqual(colors, WorklaneColor.pickerColors.map(Optional.some) + [nil])
+        XCTAssertEqual(items.map(\.familyOrder), Array(0...WorklaneColor.pickerColors.count).map(Optional.some))
         let lastID = items.last?.id
         XCTAssertEqual(lastID, .worklaneColor(nil), "Reset must be the last (highest familyOrder) item")
+    }
+
+    func test_retired_colors_are_not_offered() {
+        let items = CommandPaletteItemBuilder.buildWorklaneColorItems()
+        for color in WorklaneColor.retiredColors {
+            XCTAssertFalse(items.contains(where: { $0.id == .worklaneColor(color) }), "\(color.rawValue) is retired")
+        }
     }
 
     func test_typing_worklane_color_query_scopes_to_family() {

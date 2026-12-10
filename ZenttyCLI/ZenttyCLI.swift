@@ -859,7 +859,8 @@ struct WorklaneColorCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "color",
         abstract: "Set or reset the sidebar color of a worklane.",
-        discussion: "Colors: \(WorklaneColor.allCases.map(\.rawValue).joined(separator: ", ")). Use 'reset' or 'default' to clear."
+        discussion: "Colors: \(WorklaneColor.pickerColors.map(\.rawValue).joined(separator: ", ")). Use 'reset' or 'default' to clear. "
+            + "Retired names (\(WorklaneColor.retiredColors.map(\.rawValue).joined(separator: ", "))) are still accepted."
     )
 
     @Argument(help: "Color name, 'reset', or 'default'. Omit when using --list.")
@@ -873,7 +874,7 @@ struct WorklaneColorCommand: ParsableCommand {
 
     mutating func run() throws {
         if list {
-            for color in WorklaneColor.allCases {
+            for color in WorklaneColor.pickerColors {
                 print(color.rawValue)
             }
             return
@@ -887,7 +888,7 @@ struct WorklaneColorCommand: ParsableCommand {
         } else if WorklaneColor(rawValue: raw) != nil {
             payload = raw
         } else {
-            let supported = WorklaneColor.allCases.map(\.rawValue).joined(separator: ", ")
+            let supported = WorklaneColor.pickerColors.map(\.rawValue).joined(separator: ", ")
             throw ValidationError("Unknown color '\(raw)'. Supported: \(supported), reset, default.")
         }
         var arguments = ["--color", payload]

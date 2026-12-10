@@ -80,8 +80,9 @@ enum SidebarWorklaneRowStyleResolver {
     /// theme's row borders, which is the only thing that kept the boundary
     /// before — just drawn at the group weight instead of a hairline.
     ///
-    /// Alpha is appearance-split (`Alpha.GroupBorder`) because the light hexes
-    /// are deep rather than bright and need more weight to hold an edge.
+    /// Alpha is split by appearance and, on dark, by shade
+    /// (`WorklaneColor.groupBorderAlphas`): light hexes and the darker picker
+    /// rows need more weight to hold an edge.
     static func groupBorder(
         worklaneColor: WorklaneColor?,
         isActive: Bool,
@@ -102,17 +103,12 @@ enum SidebarWorklaneRowStyleResolver {
         }
 
         let isDark = theme.sidebarGlassAppearance == .dark
-        let alpha: CGFloat
-        if isActive {
-            alpha = isDark ? WorklaneColor.Alpha.GroupBorder.activeDark
-                : WorklaneColor.Alpha.GroupBorder.activeLight
-        } else if isHovered && !isPaneRowHovered {
-            alpha = isDark ? WorklaneColor.Alpha.GroupBorder.hoveredDark
-                : WorklaneColor.Alpha.GroupBorder.hoveredLight
-        } else {
-            alpha = isDark ? WorklaneColor.Alpha.GroupBorder.idleDark
-                : WorklaneColor.Alpha.GroupBorder.idleLight
-        }
+        let alpha = stateAlpha(
+            worklaneColor.groupBorderAlphas(isDark: isDark),
+            isActive: isActive,
+            isHovered: isHovered,
+            isPaneRowHovered: isPaneRowHovered
+        )
 
         // The bloom is what makes the stroke read as neon rather than as a
         // plain outline, but it only works against a dark surface — on light it
@@ -142,20 +138,33 @@ enum SidebarWorklaneRowStyleResolver {
             return NSColor.clear.cgColor
         }
 
-        let alpha: CGFloat
-        if isActive {
-            alpha = WorklaneColor.Alpha.active
-        } else if isHovered && !isPaneRowHovered {
-            alpha = WorklaneColor.Alpha.hover
-        } else {
-            alpha = WorklaneColor.Alpha.inactive
-        }
+        let alpha = stateAlpha(
+            worklaneColor.cardTintAlphas(isDark: theme?.sidebarGlassAppearance == .dark),
+            isActive: isActive,
+            isHovered: isHovered,
+            isPaneRowHovered: isPaneRowHovered
+        )
 
         let tint = worklaneColor.tint(alpha: alpha)
         guard let theme else {
             return tint.cgColor
         }
         return resolved(tint, for: theme).cgColor
+    }
+
+    private static func stateAlpha(
+        _ alphas: WorklaneColor.StateAlphas,
+        isActive: Bool,
+        isHovered: Bool,
+        isPaneRowHovered: Bool
+    ) -> CGFloat {
+        if isActive {
+            return alphas.active
+        }
+        if isHovered && !isPaneRowHovered {
+            return alphas.hovered
+        }
+        return alphas.idle
     }
 
     static func backgroundColor(
@@ -277,7 +286,7 @@ enum SidebarWorklaneRowStyleResolver {
             pushedToContrast(opaque(color), on: surface, minimum: minimum)
         }
 
-        let laneHue = worklaneColor.map { resolved($0.tint(alpha: 1), for: theme) }
+        let laneHue = worklaneColor.map { laneLabelHue($0, theme: theme) }
         let quietTitle = opaque(theme.primaryText).mixed(
             towards: opaque(theme.secondaryText),
             amount: PaneCardMetrics.quietTitleMix
@@ -341,6 +350,15 @@ enum SidebarWorklaneRowStyleResolver {
         return tint.composited(over: cardFill).withAlphaComponent(1)
     }
 
+    /// The lane hue as lane text and the chevron use it: pinned to the theme's
+    /// appearance, then lifted toward white by the shade's `labelLift` so a
+    /// mid or deep lane still reads on a dark card.
+    static func laneLabelHue(_ worklaneColor: WorklaneColor, theme: ZenttyTheme) -> NSColor {
+        let hue = resolved(worklaneColor.tint(alpha: 1), for: theme)
+        let lift = worklaneColor.labelLift(isDark: theme.sidebarGlassAppearance == .dark)
+        return lift > 0 ? hue.mixed(towards: .white, amount: lift) : hue
+    }
+
     /// A lane color is dynamic (dark and light hexes); pin it to the
     /// theme's sidebar appearance rather than whatever is drawing now.
     static func resolved(_ color: NSColor, for theme: ZenttyTheme) -> NSColor {
@@ -387,8 +405,9 @@ enum SidebarWorklaneRowStyleResolver {
     /// what is otherwise flat tertiary text, which is what ties the header to
     /// the border around it.
     ///
-    /// The hue is mixed toward the tertiary text rather than used raw — a raw
-    /// lane color reads as a swatch, not a label — and the result is then
+    /// The hue (lifted for darker shades, see `laneLabelHue`) is mixed toward
+    /// the tertiary text rather than used raw — a raw lane color reads as a
+    /// swatch, not a label — and the result is then
     /// pushed to AA against the sidebar surface. A deep light-appearance hex
     /// blended with light-appearance tertiary text lands below 4.5:1 on its
     /// own, so the push is what makes the tie-in safe to ship on light.
@@ -406,7 +425,7 @@ enum SidebarWorklaneRowStyleResolver {
             over: theme.windowBackground
         )
         let tinted = theme.tertiaryText.mixed(
-            towards: worklaneColor.tint(alpha: 1),
+            towards: laneLabelHue(worklaneColor, theme: theme),
             amount: WorklaneColor.headerLabelTintAmount
         )
         return pushedToContrast(tinted, on: sidebarSurface, minimum: 4.5)

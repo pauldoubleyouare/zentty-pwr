@@ -321,7 +321,7 @@ enum CommandPaletteItemBuilder {
 
     static func buildWorklaneColorItems() -> [CommandPaletteItem] {
         var items: [CommandPaletteItem] = []
-        for (index, color) in WorklaneColor.allCases.enumerated() {
+        for (index, color) in WorklaneColor.pickerColors.enumerated() {
             let name = color.localizedName
             items.append(
                 CommandPaletteItem(
@@ -350,7 +350,7 @@ enum CommandPaletteItemBuilder {
                 iconSystemName: "paintpalette",
                 family: .worklaneColor,
                 familySearchText: "reset default clear",
-                familyOrder: WorklaneColor.allCases.count
+                familyOrder: WorklaneColor.pickerColors.count
             )
         )
         return items

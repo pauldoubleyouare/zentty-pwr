@@ -442,12 +442,15 @@ Set, clear, or list sidebar colors for worklanes.
 zentty worklane color [<color|reset|default>] [--id <worklane-id>] [--list]
 ```
 
-Colors:
+Colors, as the picker lays them out (one hue family per column, darker shades going down):
 
 ```text
-red orange amber yellow lime green teal cyan blue indigo purple pink
-crimson scarlet kelly emerald cerulean sapphire royal iris violet orchid magenta rose
+red      orange   yellow   green    cyan      blue     purple   pink
+crimson  scarlet  amber    kelly    cerulean  royal    violet   rose
+garnet   ember    gold     forest   ocean     cobalt   plum     berry
 ```
+
+Retired names (`lime`, `teal`, `indigo`, `emerald`, `sapphire`, `iris`, `orchid`, `magenta`) are still accepted and keep their color, but are no longer listed or offered in the picker.
 
 Examples:
 

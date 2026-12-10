@@ -14,21 +14,25 @@ final class WorklaneColorMenuItemViewTests: AppKitTestCase {
         let view = WorklaneColorMenuItemView(current: nil) { _ in }
         XCTAssertEqual(view.accessibilityRole(), .radioGroup)
         let children = view.accessibilityChildren() ?? []
-        XCTAssertEqual(children.count, WorklaneColor.allCases.count + 1)
+        XCTAssertEqual(children.count, WorklaneColor.pickerColors.count + 1)
     }
 
-    func test_grid_is_six_wide_and_fits_every_color_above_the_reset_row() {
+    func test_grid_is_eight_families_wide_and_three_shades_deep_above_the_reset_row() {
         let view = WorklaneColorMenuItemView(current: nil) { _ in }
         let swatches = swatchViews(in: view)
         let resetRow = try? XCTUnwrap(view.accessibilityChildren()?.compactMap { $0 as? WorklaneColorResetRowView }.first)
 
-        XCTAssertEqual(swatches.count, WorklaneColor.allCases.count)
-        XCTAssertEqual(Set(swatches.map { $0.frame.minX }).count, 6)
-        XCTAssertEqual(
-            Set(swatches.map { $0.frame.minY }).count,
-            (WorklaneColor.allCases.count + 5) / 6
-        )
-        for swatch in swatches {
+        XCTAssertEqual(swatches.map(\.color), WorklaneColor.pickerColors)
+        let columnXs = Set(swatches.map { $0.frame.minX }).sorted()
+        let rowYs = Set(swatches.map { $0.frame.minY }).sorted(by: >)
+        XCTAssertEqual(columnXs.count, 8)
+        XCTAssertEqual(rowYs.count, 3)
+
+        for (index, swatch) in swatches.enumerated() {
+            // Row by row from the top, so each column is one family going
+            // darker downward.
+            XCTAssertEqual(swatch.frame.minX, columnXs[index % 8], "\(swatch.color.rawValue) is in the wrong column")
+            XCTAssertEqual(swatch.frame.minY, rowYs[index / 8], "\(swatch.color.rawValue) is in the wrong row")
             XCTAssertTrue(
                 view.bounds.contains(swatch.frame),
                 "\(swatch.color.rawValue) swatch is clipped by the picker bounds"
@@ -41,20 +45,38 @@ final class WorklaneColorMenuItemViewTests: AppKitTestCase {
         }
     }
 
+    func test_retired_colors_have_no_swatch() {
+        let view = WorklaneColorMenuItemView(current: nil) { _ in }
+        let offered = Set(swatchViews(in: view).map(\.color))
+        for color in WorklaneColor.retiredColors {
+            XCTAssertFalse(offered.contains(color), "\(color.rawValue) is retired but still offered")
+        }
+    }
+
+    func test_retired_current_color_marks_no_swatch_and_focus_starts_on_the_first() throws {
+        let view = WorklaneColorMenuItemView(current: .teal) { _ in }
+        let swatches = swatchViews(in: view)
+        XCTAssertTrue(swatches.allSatisfy { !$0.isCurrent })
+
+        view.keyDown(with: try arrowKey(NSRightArrowFunctionKey, keyCode: 124))
+        XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [WorklaneColor.pickerColors[1]])
+    }
+
     func test_arrow_keys_walk_every_row_then_down_into_reset_and_back_up() throws {
         let view = WorklaneColorMenuItemView(current: nil) { _ in }
         let swatches = swatchViews(in: view)
         let resetRow = try XCTUnwrap(view.accessibilityChildren()?.compactMap { $0 as? WorklaneColorResetRowView }.first)
-        let rows = (WorklaneColor.allCases.count + 5) / 6
+        let columns = WorklaneColor.pickerColumns
+        let rows = WorklaneColor.pickerColors.count / columns
 
         for row in 1..<rows {
             view.keyDown(with: try arrowKey(NSDownArrowFunctionKey, keyCode: 125))
-            XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [swatches[row * 6].color])
+            XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [swatches[row * columns].color])
             XCTAssertFalse(resetRow.isFocused)
         }
 
         view.keyDown(with: try arrowKey(NSRightArrowFunctionKey, keyCode: 124))
-        let lastRowSecond = swatches[(rows - 1) * 6 + 1].color
+        let lastRowSecond = swatches[(rows - 1) * columns + 1].color
         XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [lastRowSecond])
 
         view.keyDown(with: try arrowKey(NSDownArrowFunctionKey, keyCode: 125))
@@ -64,6 +86,23 @@ final class WorklaneColorMenuItemViewTests: AppKitTestCase {
         view.keyDown(with: try arrowKey(NSUpArrowFunctionKey, keyCode: 126))
         XCTAssertFalse(resetRow.isFocused)
         XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [lastRowSecond])
+    }
+
+    func test_arrow_keys_reach_the_last_family_and_walk_its_shades() throws {
+        let view = WorklaneColorMenuItemView(current: .red) { _ in }
+        let swatches = swatchViews(in: view)
+
+        for _ in 0..<(WorklaneColor.pickerColumns + 2) {
+            view.keyDown(with: try arrowKey(NSRightArrowFunctionKey, keyCode: 124))
+        }
+        XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [.pink], "right stops at the last column")
+
+        view.keyDown(with: try arrowKey(NSDownArrowFunctionKey, keyCode: 125))
+        XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [.rose])
+        view.keyDown(with: try arrowKey(NSDownArrowFunctionKey, keyCode: 125))
+        XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [.berry])
+        view.keyDown(with: try arrowKey(NSLeftArrowFunctionKey, keyCode: 123))
+        XCTAssertEqual(swatches.filter(\.isFocused).map(\.color), [.plum])
     }
 
     func test_current_color_marks_matching_swatch() {

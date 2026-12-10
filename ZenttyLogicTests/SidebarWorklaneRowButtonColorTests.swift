@@ -378,6 +378,138 @@ final class SidebarWorklaneRowButtonColorTests: AppKitTestCase {
         XCTAssertGreaterThan(alpha(dark: false), alpha(dark: true))
     }
 
+    // MARK: - Shade-based lane chrome
+
+    func test_group_border_alpha_rises_as_the_shade_darkens_on_dark() {
+        let theme = makeTheme(dark: true, emphasis: .subtle)
+        func alpha(_ color: WorklaneColor, isActive: Bool = false, isHovered: Bool = false) -> CGFloat {
+            SidebarWorklaneRowStyleResolver.groupBorder(
+                worklaneColor: color,
+                isActive: isActive,
+                isHovered: isHovered,
+                isPaneRowHovered: false,
+                activeBorder: .clear,
+                inactiveBorder: .clear,
+                theme: theme
+            ).color.alphaComponent
+        }
+
+        XCTAssertEqual(alpha(.red), 0.55, accuracy: 0.001)
+        XCTAssertEqual(alpha(.red, isHovered: true), 0.75, accuracy: 0.001)
+        XCTAssertEqual(alpha(.crimson), 0.80, accuracy: 0.001)
+        XCTAssertEqual(alpha(.crimson, isHovered: true), 0.90, accuracy: 0.001)
+        XCTAssertEqual(alpha(.garnet), 1.0, accuracy: 0.001)
+        XCTAssertEqual(alpha(.garnet, isHovered: true), 1.0, accuracy: 0.001)
+        for color in [WorklaneColor.red, .crimson, .garnet] {
+            XCTAssertEqual(alpha(color, isActive: true), 1.0, accuracy: 0.001, color.rawValue)
+        }
+        // A retired color keeps the stroke it shipped with.
+        XCTAssertEqual(alpha(.emerald), 0.55, accuracy: 0.001)
+        XCTAssertEqual(alpha(.emerald, isHovered: true), 0.75, accuracy: 0.001)
+    }
+
+    func test_group_border_on_light_does_not_depend_on_the_shade() {
+        let theme = makeTheme(dark: false, emphasis: .subtle)
+        for color in [WorklaneColor.red, .crimson, .garnet, .teal] {
+            let border = SidebarWorklaneRowStyleResolver.groupBorder(
+                worklaneColor: color,
+                isActive: false,
+                isHovered: false,
+                isPaneRowHovered: false,
+                activeBorder: .clear,
+                inactiveBorder: .clear,
+                theme: theme
+            )
+            XCTAssertEqual(border.color.alphaComponent, 0.72, accuracy: 0.001, color.rawValue)
+        }
+    }
+
+    /// A deep hex carries little light against a near-black sidebar, so its
+    /// stroke is drawn heavier. As drawn, every grid lane's idle border must be
+    /// at least as visible as the weakest bright lane's.
+    func test_every_grid_lanes_idle_border_on_dark_is_as_visible_as_a_bright_lanes() throws {
+        let theme = makeTheme(dark: true, emphasis: .subtle)
+        let surface = theme.sidebarBackground.composited(over: theme.windowBackground).withAlphaComponent(1)
+        func idleContrast(_ color: WorklaneColor) -> CGFloat {
+            let border = SidebarWorklaneRowStyleResolver.groupBorder(
+                worklaneColor: color,
+                isActive: false,
+                isHovered: false,
+                isPaneRowHovered: false,
+                activeBorder: .clear,
+                inactiveBorder: .clear,
+                theme: theme
+            )
+            return SidebarWorklaneRowStyleResolver.resolved(border.color, for: theme)
+                .composited(over: surface)
+                .contrastRatio(against: surface)
+        }
+
+        let brightFloor = try XCTUnwrap(
+            WorklaneColor.pickerColors.filter { $0.shade == .bright }.map(idleContrast).min()
+        )
+        for color in WorklaneColor.pickerColors where color.shade != .bright {
+            XCTAssertGreaterThanOrEqual(
+                idleContrast(color),
+                brightFloor,
+                "\(color.rawValue)'s idle border is fainter than every bright lane's"
+            )
+        }
+    }
+
+    func test_card_tint_is_stronger_for_darker_shades_on_dark_only() {
+        func idleTint(_ color: WorklaneColor, dark: Bool) -> CGFloat {
+            SidebarWorklaneRowStyleResolver.tintColor(
+                worklaneColor: color,
+                isActive: false,
+                isHovered: false,
+                isPaneRowHovered: false,
+                theme: makeTheme(dark: dark, emphasis: .subtle)
+            ).alpha
+        }
+
+        XCTAssertEqual(idleTint(.red, dark: true), WorklaneColor.Alpha.inactive, accuracy: 0.001)
+        XCTAssertEqual(idleTint(.crimson, dark: true), 0.10, accuracy: 0.001)
+        XCTAssertEqual(idleTint(.garnet, dark: true), 0.10, accuracy: 0.001)
+        XCTAssertEqual(idleTint(.garnet, dark: false), WorklaneColor.Alpha.inactive, accuracy: 0.001)
+        XCTAssertEqual(idleTint(.sapphire, dark: true), WorklaneColor.Alpha.inactive, accuracy: 0.001)
+    }
+
+    func test_darker_shades_lift_the_lane_label_hue_toward_white_on_dark_only() {
+        let dark = makeTheme(dark: true, emphasis: .subtle)
+        let light = makeTheme(dark: false, emphasis: .subtle)
+        func raw(_ color: WorklaneColor, _ theme: ZenttyTheme) -> NSColor {
+            SidebarWorklaneRowStyleResolver.resolved(color.tint(alpha: 1), for: theme)
+        }
+
+        assertColorsEqual(SidebarWorklaneRowStyleResolver.laneLabelHue(.red, theme: dark), raw(.red, dark))
+        assertColorsEqual(
+            SidebarWorklaneRowStyleResolver.laneLabelHue(.crimson, theme: dark),
+            raw(.crimson, dark).mixed(towards: .white, amount: 0.25)
+        )
+        assertColorsEqual(
+            SidebarWorklaneRowStyleResolver.laneLabelHue(.garnet, theme: dark),
+            raw(.garnet, dark).mixed(towards: .white, amount: 0.40)
+        )
+        assertColorsEqual(SidebarWorklaneRowStyleResolver.laneLabelHue(.garnet, theme: light), raw(.garnet, light))
+        assertColorsEqual(SidebarWorklaneRowStyleResolver.laneLabelHue(.iris, theme: dark), raw(.iris, dark))
+
+        for color in WorklaneColor.pickerColors where color.shade == .deep {
+            let title = SidebarWorklaneRowStyleResolver.paneCardPalette(
+                worklaneColor: color,
+                isActive: false,
+                isHovered: false,
+                isPaneRowHovered: false,
+                theme: dark
+            ).laneTitle
+            XCTAssertGreaterThan(
+                title.perceivedLuminance,
+                raw(color, dark).perceivedLuminance,
+                "\(color.rawValue)'s lane title must be lighter than its raw deep hue"
+            )
+        }
+    }
+
     func test_active_lane_glows_on_dark_and_never_on_light() throws {
         func glow(dark: Bool, isActive: Bool) -> NSColor? {
             SidebarWorklaneRowStyleResolver.groupBorder(

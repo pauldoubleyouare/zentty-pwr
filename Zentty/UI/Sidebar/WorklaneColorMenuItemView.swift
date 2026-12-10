@@ -7,9 +7,10 @@ final class WorklaneColorMenuItemView: NSView {
         static let swatchSpacing: CGFloat = 10
         static let gridHorizontalInset: CGFloat = 14
         static let gridVerticalInset: CGFloat = 12
-        static let columns = 6
+        /// One column per hue family, one row per shade.
+        static let columns = WorklaneColor.pickerColumns
         /// Derived, so adding a color grows the grid instead of clipping it.
-        static let rows = (WorklaneColor.allCases.count + columns - 1) / columns
+        static let rows = (WorklaneColor.pickerColors.count + columns - 1) / columns
         static let separatorHeight: CGFloat = 1
         static let resetRowHeight: CGFloat = 28
         static let resetHorizontalInset: CGFloat = 12
@@ -49,6 +50,8 @@ final class WorklaneColorMenuItemView: NSView {
         setAccessibilityRole(.radioGroup)
         setAccessibilityLabel(NSLocalizedString("Worklane color", comment: "Accessibility label for color picker"))
 
+        // A retired current color has no swatch: nothing is marked current and
+        // keyboard focus starts on the first swatch.
         focusedIndex = swatches.firstIndex { $0.color == current } ?? 0
     }
 
@@ -78,7 +81,7 @@ final class WorklaneColorMenuItemView: NSView {
         let startX = rect.minX + Metric.gridHorizontalInset
         let startY = rect.maxY - Metric.gridVerticalInset - Metric.swatchDiameter
 
-        for (index, color) in WorklaneColor.allCases.enumerated() {
+        for (index, color) in WorklaneColor.pickerColors.enumerated() {
             let row = index / Metric.columns
             let column = index % Metric.columns
             let x = startX + CGFloat(column) * (Metric.swatchDiameter + Metric.swatchSpacing)
