@@ -83,16 +83,34 @@ extension WorklaneStore {
     }
 
     /// A mark only describes an idle agent: once the agent works again, stops,
-    /// or exits, the mark is spent.
+    /// or exits, the mark is spent. A restored mark waits out the resumed
+    /// agent's relaunch (no agent yet, starting, a needs-input before any
+    /// turn) and is spent only by a new turn.
     func dropSpentCheckBackReminder(for paneID: PaneID, in worklane: inout WorklaneState) {
         guard let auxiliaryState = worklane.auxiliaryStateByPaneID[paneID],
-              auxiliaryState.raw.checkBackReminder != nil,
-              auxiliaryState.presentation.runtimePhase != .idle
-                || auxiliaryState.presentation.recognizedTool == nil
+              let reminder = auxiliaryState.raw.checkBackReminder
         else {
             return
         }
+        let presentation = auxiliaryState.presentation
+        let isSpent = reminder.isRestored
+            ? presentation.runtimePhase == .running || presentation.runtimePhase == .unresolvedStop
+            : presentation.runtimePhase != .idle || presentation.recognizedTool == nil
+        guard isSpent else {
+            return
+        }
         worklane.auxiliaryStateByPaneID[paneID]?.raw.checkBackReminder = nil
+    }
+
+    /// Opening a pane reads a reply restored from the last session the way
+    /// it clears "Agent ready", including a click on the pane that was
+    /// already on screen at launch.
+    func clearRestoredCheckBackReminder(for paneID: PaneID, in worklane: inout WorklaneState) {
+        guard worklane.auxiliaryStateByPaneID[paneID]?.raw.checkBackReminder?.isRestored == true else {
+            return
+        }
+        worklane.auxiliaryStateByPaneID[paneID]?.raw.checkBackReminder = nil
+        recomputePresentation(for: paneID, in: &worklane)
     }
 
     private func commitCheckBackChange(

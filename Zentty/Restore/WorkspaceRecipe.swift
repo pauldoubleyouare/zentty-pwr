@@ -197,6 +197,10 @@ struct WorkspaceRecipe: Codable, Equatable, Sendable {
         var activityText: String? = nil
         var activityRole: String? = nil
         var activityAt: Double? = nil
+        /// The sidebar showed an unread reply (the green mark) when saved.
+        /// Optional and additive: nil (older recipes, or read) imports as
+        /// read, so no schema bump.
+        var unread: Bool? = nil
     }
 }
 
@@ -291,7 +295,8 @@ enum WorkspaceRecipeExporter {
             lastRunCommand: lastRunCommand,
             activityText: activity?.text,
             activityRole: activity?.role?.rawValue,
-            activityAt: activity?.updatedAt.timeIntervalSince1970
+            activityAt: activity?.updatedAt.timeIntervalSince1970,
+            unread: auxiliary?.presentation.hasUnreadReply == true ? true : nil
         )
     }
 
@@ -666,6 +671,9 @@ enum WorkspaceRecipeImporter {
         if let restoreDraft, resumeCommand != nil {
             auxiliary.raw.restoredAgentRestoreDraft = restoreDraft
             auxiliary.raw.restoredAgentAutoResumePending = true
+        }
+        if recipe.unread == true {
+            auxiliary.raw.checkBackReminder = .restoredUnread
         }
         auxiliaryStateByPaneID[paneID] = auxiliary
         return result.pane

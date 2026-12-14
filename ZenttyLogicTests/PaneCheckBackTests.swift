@@ -290,3 +290,265 @@ private final class RecordingNotificationCenter: WorklaneAttentionUserNotificati
         requestCount += 1
     }
 }
+
+/// Unread survives a quit and relaunch: the green mark is saved in the
+/// restore snapshot and comes back as a restored "Check back" mark that
+/// outlives the resumed agent's startup.
+@MainActor
+final class PaneRestoredUnreadTests: XCTestCase {
+    private let windowID = WindowID("window-main")
+    private let worklaneID = WorklaneID("wl-restored")
+    private var directory = ""
+
+    override func setUpWithError() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ZenttyTests.RestoredUnread.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        directory = url.path
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    // MARK: - Snapshot
+
+    func test_unread_pane_round_trips_through_snapshot_and_read_pane_exports_no_key() throws {
+        let store = WorklaneStore(readyStatusDebounceInterval: 0)
+        let unreadPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
+        store.send(.splitHorizontally)
+        let readPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
+        apply(.running, to: unreadPaneID, in: store)
+        apply(.idle, to: unreadPaneID, in: store)
+        XCTAssertEqual(try mark(unreadPaneID, in: store), .responded)
+        XCTAssertEqual(try mark(readPaneID, in: store), .idle)
+
+        let window = WorkspaceRecipeExporter.makeWindow(
+            windowID: windowID,
+            worklanes: store.worklanes,
+            activeWorklaneID: store.activeWorklaneID
+        )
+        let exportedPanes = window.worklanes.flatMap(\.allPanes)
+        XCTAssertEqual(exportedPanes.first { $0.id == unreadPaneID.rawValue }?.unread, true)
+        XCTAssertNil(exportedPanes.first { $0.id == readPaneID.rawValue }?.unread)
+
+        let data = try JSONEncoder().encode(WorkspaceRecipe(windows: [window]))
+        let json = String(decoding: data, as: UTF8.self)
+        XCTAssertEqual(json.components(separatedBy: "\"unread\"").count - 1, 1, "Only the unread pane writes the key")
+        let decoded = WorkspaceRecipeMigration.migrate(try JSONDecoder().decode(WorkspaceRecipe.self, from: data))
+        XCTAssertEqual(decoded.windows, [window])
+
+        let restored = WorkspaceRecipeImporter.makeWorklanes(
+            from: decoded.windows[0],
+            windowID: windowID,
+            layoutContext: .fallback,
+            processEnvironment: ["HOME": directory]
+        )
+        let auxiliary = try XCTUnwrap(restored.worklanes.first).auxiliaryStateByPaneID
+        XCTAssertEqual(auxiliary[unreadPaneID]?.raw.checkBackReminder, .restoredUnread)
+        XCTAssertNil(auxiliary[readPaneID]?.raw.checkBackReminder)
+    }
+
+    func test_snapshot_without_unread_key_restores_panes_as_read() throws {
+        let legacyJSON = """
+        {"id": "a", "titleSeed": null, "workingDirectory": "\(directory)"}
+        """
+        let legacyPane = try JSONDecoder().decode(WorkspaceRecipe.Pane.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacyPane.unread)
+
+        let store = try makeRestoredStore(panes: [legacyPane, pane("b")], focused: "b")
+
+        XCTAssertNil(reminder("a", in: store))
+        XCTAssertEqual(try mark(PaneID("a"), in: store), .idle)
+    }
+
+    // MARK: - Relaunch
+
+    func test_restored_unread_pane_stays_green_through_resumed_agent_startup() throws {
+        let store = try makeRestoredStore(panes: [pane("a", unread: true), pane("b")], focused: "b")
+        let paneID = PaneID("a")
+        XCTAssertEqual(try mark(paneID, in: store), .responded, "Green before the agent relaunches")
+        XCTAssertEqual(reminder("a", in: store), PaneCheckBackReminder(hasLeftPane: true, isRestored: true))
+
+        apply(.starting, to: paneID, in: store)
+        XCTAssertEqual(try mark(paneID, in: store), .responded, "Starting is not a new turn")
+
+        apply(.idle, to: paneID, in: store)
+        XCTAssertEqual(try mark(paneID, in: store), .responded, "Idle at the resumed prompt")
+        XCTAssertEqual(store.unreadToggle(for: paneID), .markRead)
+    }
+
+    func test_restored_unread_survives_startup_needs_input_and_clears_on_new_turn() throws {
+        let store = try makeRestoredStore(panes: [pane("a", unread: true), pane("b")], focused: "b")
+        let paneID = PaneID("a")
+        apply(.starting, to: paneID, in: store)
+
+        apply(.needsInput, to: paneID, in: store, interactionKind: .genericInput)
+        XCTAssertEqual(try mark(paneID, in: store), .needsYou, "A needs-input is never hidden")
+        XCTAssertNotNil(reminder("a", in: store))
+
+        apply(.idle, to: paneID, in: store)
+        XCTAssertEqual(try mark(paneID, in: store), .responded)
+
+        apply(.running, to: paneID, in: store)
+        XCTAssertNil(reminder("a", in: store), "A new turn reads the old reply")
+        XCTAssertEqual(try mark(paneID, in: store), .working)
+    }
+
+    func test_restored_unread_clears_when_pane_is_focused() throws {
+        let store = try makeRestoredStore(panes: [pane("a", unread: true), pane("b")], focused: "b")
+        apply(.starting, to: PaneID("a"), in: store)
+
+        store.focusPane(id: PaneID("a"))
+
+        XCTAssertNil(reminder("a", in: store))
+        XCTAssertEqual(try mark(PaneID("a"), in: store), .idle)
+    }
+
+    func test_restored_unread_on_screen_pane_clears_on_click() throws {
+        let store = try makeRestoredStore(panes: [pane("a", unread: true), pane("b")], focused: "a")
+        XCTAssertEqual(try mark(PaneID("a"), in: store), .responded, "The pane on screen at launch comes back green too")
+
+        store.focusPane(id: PaneID("a"))
+
+        XCTAssertNil(reminder("a", in: store))
+        XCTAssertEqual(try mark(PaneID("a"), in: store), .idle)
+    }
+
+    func test_restored_unread_on_screen_pane_clears_when_focus_returns() throws {
+        let store = try makeRestoredStore(panes: [pane("a", unread: true), pane("b")], focused: "a")
+
+        store.focusPane(id: PaneID("b"))
+        XCTAssertEqual(try mark(PaneID("a"), in: store), .responded, "Leaving it is not opening it")
+
+        store.focusPane(id: PaneID("a"))
+        XCTAssertNil(reminder("a", in: store))
+    }
+
+    func test_read_pane_stays_read_through_restore_and_startup() throws {
+        let store = try makeRestoredStore(panes: [pane("a", unread: true), pane("b")], focused: "a")
+        let paneID = PaneID("b")
+        XCTAssertNil(reminder("b", in: store))
+        XCTAssertEqual(try mark(paneID, in: store), .idle)
+
+        apply(.starting, to: paneID, in: store)
+        apply(.idle, to: paneID, in: store)
+
+        XCTAssertNil(reminder("b", in: store))
+        XCTAssertEqual(try mark(paneID, in: store), .idle)
+    }
+
+    func test_collapsed_worklane_counts_restored_unread_panes() throws {
+        let store = try makeRestoredStore(
+            panes: [pane("a", unread: true), pane("b", unread: true), pane("c")],
+            focused: "c",
+            collapsed: true
+        )
+        apply(.starting, to: PaneID("a"), in: store)
+        apply(.idle, to: PaneID("a"), in: store)
+
+        let worklane = try XCTUnwrap(store.worklanes.first { $0.id == worklaneID })
+        let summary = WorklaneSidebarSummaryBuilder.summary(for: worklane, isActive: false)
+
+        XCTAssertEqual(summary.collapsedUnreadBadgeCount, 2)
+        XCTAssertNil(summary.collapsedAttentionBadgeCount)
+        XCTAssertEqual(summary.collapsedSummaryText, "2 unread")
+    }
+
+    // MARK: - Helpers
+
+    private func pane(_ id: String, unread: Bool? = nil) -> WorkspaceRecipe.Pane {
+        WorkspaceRecipe.Pane(id: id, titleSeed: nil, workingDirectory: directory, unread: unread)
+    }
+
+    /// One column per pane, saved to JSON and imported like a relaunch.
+    private func makeRestoredStore(
+        panes: [WorkspaceRecipe.Pane],
+        focused focusedPaneID: String,
+        collapsed: Bool = false
+    ) throws -> WorklaneStore {
+        let worklane = WorkspaceRecipe.Worklane(
+            id: worklaneID.rawValue,
+            title: "restored",
+            nextPaneNumber: panes.count + 1,
+            focusedColumnID: "column-\(focusedPaneID)",
+            columns: panes.map { pane in
+                WorkspaceRecipe.Column(
+                    id: "column-\(pane.id)",
+                    width: 640,
+                    focusedPaneID: pane.id,
+                    lastFocusedPaneID: pane.id,
+                    paneHeights: [600],
+                    panes: [pane]
+                )
+            },
+            color: nil,
+            bookmarkOriginID: nil,
+            sidebarCollapsed: collapsed ? true : nil
+        )
+        let recipe = WorkspaceRecipe(
+            windows: [
+                WorkspaceRecipe.Window(
+                    id: windowID.rawValue,
+                    worklanes: [worklane],
+                    activeWorklaneID: worklaneID.rawValue
+                ),
+            ]
+        )
+        let decoded = WorkspaceRecipeMigration.migrate(
+            try JSONDecoder().decode(WorkspaceRecipe.self, from: try JSONEncoder().encode(recipe))
+        )
+        let state = WorkspaceRecipeImporter.makeWorklanes(
+            from: decoded.windows[0],
+            windowID: windowID,
+            layoutContext: .fallback,
+            processEnvironment: ["HOME": directory]
+        )
+        let store = WorklaneStore(
+            windowID: windowID,
+            worklanes: state.worklanes,
+            layoutContext: .fallback,
+            activeWorklaneID: state.activeWorklaneID,
+            readyStatusDebounceInterval: 0
+        )
+        XCTAssertEqual(store.activeWorklane?.focusedPaneID, PaneID(focusedPaneID))
+        return store
+    }
+
+    private func apply(
+        _ state: PaneAgentState,
+        to paneID: PaneID,
+        in store: WorklaneStore,
+        interactionKind: PaneAgentInteractionKind? = nil
+    ) {
+        let worklaneID = store.worklanes.first { $0.paneStripState.panes.contains { $0.id == paneID } }?.id
+            ?? store.activeWorklaneID
+        store.applyAgentStatusPayload(
+            AgentStatusPayload(
+                worklaneID: worklaneID,
+                paneID: paneID,
+                state: state,
+                origin: state == .idle ? .explicitAPI : .explicitHook,
+                toolName: "Claude Code",
+                text: nil,
+                interactionKind: interactionKind,
+                sessionID: "session-\(paneID.rawValue)",
+                artifactKind: nil,
+                artifactLabel: nil,
+                artifactURL: nil
+            )
+        )
+    }
+
+    private func mark(_ paneID: PaneID, in store: WorklaneStore) throws -> SidebarPaneStatusMark {
+        let worklane = try XCTUnwrap(store.worklanes.first { $0.paneStripState.panes.contains { $0.id == paneID } })
+        let row = try XCTUnwrap(
+            WorklaneSidebarSummaryBuilder.summary(for: worklane, isActive: worklane.id == store.activeWorklaneID)
+                .paneRows.first { $0.paneID == paneID }
+        )
+        return SidebarPaneStatusMark(paneRow: row)
+    }
+
+    private func reminder(_ paneID: String, in store: WorklaneStore) -> PaneCheckBackReminder? {
+        store.worklanes.lazy.compactMap { $0.auxiliaryStateByPaneID[PaneID(paneID)]?.raw.checkBackReminder }.first
+    }
+}

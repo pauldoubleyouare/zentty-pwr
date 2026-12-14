@@ -618,6 +618,9 @@ final class WorklaneStore {
         self.activeWorklaneID = resolvedActiveWorklaneID
         self.teamAnchorByWorklaneID = seededAnchors
         normalizeAllPanePresentationState()
+        // Unread marks restored from the last session: opening any pane but
+        // the one on screen now reads its reply.
+        reconcileCheckBackVisits()
         refreshLastFocusedLocalWorkingDirectory()
         refreshAllPaneGitContexts()
         seedAutoPopNeedsInput()
@@ -2350,9 +2353,10 @@ final class WorklaneStore {
         let previousWorklane = worklane
         let previousPaneRef = currentPaneReference
         let wasFocusedPaneID = worklane.focusedPaneID
-        let hadReadyStatus = worklane.auxiliaryStateByPaneID[id]?.raw.showsReadyStatus == true
+        let hasUnreadToClear = worklane.auxiliaryStateByPaneID[id]?.raw.showsReadyStatus == true
             || worklane.auxiliaryStateByPaneID[id]?.raw.wantsReadyStatus == true
-        if wasFocusedPaneID == id, !hadReadyStatus {
+            || worklane.auxiliaryStateByPaneID[id]?.raw.checkBackReminder?.isRestored == true
+        if wasFocusedPaneID == id, !hasUnreadToClear {
             return
         }
 
@@ -2362,6 +2366,7 @@ final class WorklaneStore {
             worklane.focusedFloatID = nil
         }
         clearReadyStatusIfNeeded(for: id, in: &worklane)
+        clearRestoredCheckBackReminder(for: id, in: &worklane)
         activeWorklane = worklane
         refreshLastFocusedLocalWorkingDirectory()
         if wasFocusedPaneID == id {
@@ -2398,6 +2403,7 @@ final class WorklaneStore {
             }
         }
         clearReadyStatusIfNeeded(for: paneID, in: &worklanes[index])
+        clearRestoredCheckBackReminder(for: paneID, in: &worklanes[index])
         activeWorklaneID = worklaneID
         recordFocusTransition(from: previousPaneRef)
         refreshLastFocusedLocalWorkingDirectory()

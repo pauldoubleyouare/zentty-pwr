@@ -381,7 +381,11 @@ struct PaneRawState: Equatable, Sendable {
         agentReducerState = .init()
         wantsReadyStatus = false
         showsReadyStatus = false
-        checkBackReminder = nil
+        // A reply restored from the last session stays unread even if the
+        // resumed agent's session is replaced or exits before Paul looks.
+        if checkBackReminder?.isRestored != true {
+            checkBackReminder = nil
+        }
         terminalProgress = nil
         codexCurrentRunHasObservedActivity = false
         codexTitleIdleSuppressionUntil = nil
@@ -629,9 +633,17 @@ enum PanePresentationNormalizer {
                 ? TerminalMetadataChangeClassifier.codexTaskProgress(for: raw.metadata?.title)
                 : nil) ?? raw.agentStatus?.taskProgress ?? programStatus?.taskProgress
         // Mutually exclusive with `isReady` below, so a mark always shows.
-        let isCheckBack = raw.checkBackReminder != nil
-            && runtimePhase == .idle
-            && recognizedTool != nil
+        // A restored mark also shows before the resumed agent is back and
+        // while it starts; a needs-input still outranks it.
+        let checkBackPhaseAllowsMark: Bool = switch raw.checkBackReminder {
+        case nil:
+            false
+        case let reminder? where reminder.isRestored:
+            runtimePhase == .idle || runtimePhase == .starting
+        case _?:
+            runtimePhase == .idle && recognizedTool != nil
+        }
+        let isCheckBack = checkBackPhaseAllowsMark
             && !(showsReadyStatus && incompleteTaskProgress(taskProgress) == nil)
         let statusText = programStatus?.presentedStatusText ?? visibleStatusText(
             for: runtimePhase,
