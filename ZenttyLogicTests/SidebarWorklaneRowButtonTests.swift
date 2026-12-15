@@ -3382,7 +3382,7 @@ final class SidebarWorklaneRowButtonTests: AppKitTestCase {
 
     private func makeBranchWrapSummary(secondPaneStatusText: String? = nil) -> WorklaneSidebarSummary {
         makeSummary(
-            topLabel: "ESTATE ATLAS",
+            topLabel: "SIDE PROJECT",
             primaryText: "Spatial Trace Layered Floor Plan",
             paneRows: [
                 WorklaneSidebarPaneRow(

@@ -199,7 +199,7 @@ final class PaneAddTests: XCTestCase {
                 ),
                 WorklaneState(
                     id: jobsWorklaneID,
-                    title: "8CG JOBS",
+                    title: "HOUSE JOBS",
                     paneStripState: PaneStripState(
                         panes: [
                             pane(jobsFirst, directory: "/tmp/jobs-first"),

@@ -133,20 +133,20 @@ final class SidebarRestyleVisualReviewTests: AppKitTestCase {
     // MARK: - Sample data
 
     private static let lanes: [Lane] = [
-        Lane(title: "Hillandale Sale", color: .cyan, isCollapsed: false, panes: [
-            Pane(title: "92120 Real Estate Market", status: .reply,
+        Lane(title: "Home Sale", color: .cyan, isCollapsed: false, panes: [
+            Pane(title: "Local Real Estate Market", status: .reply,
                  activity: "Comps for the last 90 days are summarized", minutesAgo: 18),
             Pane(title: "Tile Roof Solar Panel Mounting", status: .idle,
                  activity: "ask the installer about flashing on tile", isUserPrompt: true, minutesAgo: 180),
         ]),
-        Lane(title: "8cg Jobs", color: .yellow, isCollapsed: true, panes: [
+        Lane(title: "House Jobs", color: .yellow, isCollapsed: true, panes: [
             Pane(title: "Solar", status: .working, activity: "Comparing the two inverter quotes", minutesAgo: 1),
             Pane(title: "Electrical", status: .needs,
                  activity: "Book the panel inspection: Tuesday or Thursday?", minutesAgo: 9),
             Pane(title: "Floors + Tile Care", status: .reply, activity: "Sealer schedule set", minutesAgo: 120),
             Pane(title: "BBQ Cleaning", status: .idle, minutesAgo: 2 * 1440),
         ]),
-        Lane(title: "8cg House", color: .emerald, isCollapsed: false, isActive: true, panes: [
+        Lane(title: "House", color: .emerald, isCollapsed: false, isActive: true, panes: [
             Pane(title: "Zenti Pane Color Options", status: .working,
                  activity: "Merging collapse, activity rows and 24 colors", minutesAgo: 0, isFocused: true),
             Pane(title: "Amazon Returns and Items", status: .needs,
@@ -159,18 +159,18 @@ final class SidebarRestyleVisualReviewTests: AppKitTestCase {
                  activity: "Roaming settings applied on every access point", minutesAgo: 300),
             Pane(title: "Electronics", status: .idle, minutesAgo: 2 * 1440),
         ]),
-        Lane(title: "8cg Projects", color: .blue, isCollapsed: true, panes: [
+        Lane(title: "Projects", color: .blue, isCollapsed: true, panes: [
             Pane(title: "Shed Rails + Shelves", status: .working, minutesAgo: 4),
             Pane(title: "Paint", status: .idle, minutesAgo: 360),
             Pane(title: "Tools", status: .idle, minutesAgo: 1440),
         ]),
-        Lane(title: "8cg Land", color: .green, isCollapsed: true, panes: [
+        Lane(title: "Yard", color: .green, isCollapsed: true, panes: [
             Pane(title: "Soil, Compost, and Mulch", status: .needs, minutesAgo: 7),
             Pane(title: "Garden + Plants", status: .working, minutesAgo: 11),
             Pane(title: "Irrigation + Hose", status: .needs, minutesAgo: 22),
             Pane(title: "Pool + Pond", status: .idle, minutesAgo: 2 * 1440),
         ]),
-        Lane(title: "8cg Garage", color: .scarlet, isCollapsed: true, panes: [
+        Lane(title: "Garage", color: .scarlet, isCollapsed: true, panes: [
             Pane(title: "Garage Floor Coating", status: .needs, minutesAgo: 60),
             Pane(title: "Garage Workshop", status: .idle, minutesAgo: 2 * 1440),
         ]),
