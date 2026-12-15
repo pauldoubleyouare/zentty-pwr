@@ -30,6 +30,22 @@ extension WorklaneStore {
         return changed
     }
 
+    /// A click on a collapsed sidebar card: the card expands and the worklane
+    /// opens on `landingPaneID` (the pane behind the card's red or green
+    /// count), else on its last-focused pane. Expands explicitly, so it works
+    /// with `collapse_inactive_worklanes` off.
+    func openCollapsedWorklane(id: WorklaneID, landingPaneID: PaneID?) {
+        guard worklanes.contains(where: { $0.id == id }) else { return }
+        batchUpdate {
+            setSidebarCollapsed(false, on: id)
+            if let landingPaneID {
+                selectWorklaneAndFocusPane(worklaneID: id, paneID: landingPaneID)
+            } else {
+                selectWorklane(id: id)
+            }
+        }
+    }
+
     /// `sidebar.collapse_inactive_worklanes`: the worklane you leave collapses
     /// and the one you enter expands. Other worklanes keep whatever state they
     /// have, so a lane expanded by hand stays open until you visit and leave

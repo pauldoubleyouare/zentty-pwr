@@ -53,6 +53,10 @@ struct WorklaneState: Equatable, Sendable {
     /// Sidebar-only: the worklane card shows its header plus one summary
     /// line instead of a row per pane. Persisted in the restore recipe.
     var isSidebarCollapsed = false
+    /// Pinned to the top of the sidebar: pinned worklanes come before every
+    /// other one, keep their relative order and skip the activity sort.
+    /// Persisted in the restore recipe.
+    var isPinned = false
 
     init(
         id: WorklaneID,
@@ -450,6 +454,15 @@ final class WorklaneStore {
     /// `sidebar.collapse_inactive_worklanes`: whether switching worklanes
     /// collapses the one you leave and expands the one you enter.
     let collapseInactiveWorklanesProvider: @MainActor () -> Bool
+    /// `sidebar.sort_worklanes_by_activity`: whether unpinned worklanes are
+    /// ordered newest activity first.
+    let sortWorklanesByActivityProvider: @MainActor () -> Bool
+    /// True while the worklane order must hold still (pointer over the
+    /// sidebar, a sidebar drag, an open peek). Set by the view layer; nil
+    /// (tests, previews) never holds. See `reconcileWorklaneOrder()`.
+    var worklaneOrderHoldProvider: (@MainActor () -> Bool)?
+    /// The coalesced reorder queued by `notify`, if any.
+    var pendingWorklaneOrderReconcile: Task<Void, Never>?
     /// Reaches the Claude hook bridge's on-disk session store so in-app
     /// resumes (spinner title after a prompt) can drop the pending prompt the
     /// bridge remembered. `nil` (tests, previews) leaves the store alone.
@@ -574,6 +587,7 @@ final class WorklaneStore {
         newPaneCommandProvider: @escaping @MainActor () -> String? = { nil },
         autoPopNeedsInputProvider: @escaping @MainActor () -> Bool = { true },
         collapseInactiveWorklanesProvider: @escaping @MainActor () -> Bool = { false },
+        sortWorklanesByActivityProvider: @escaping @MainActor () -> Bool = { false },
         claudeHookSessionStoreProvider: @escaping @MainActor () -> ClaudeHookSessionStore? = { nil }
     ) {
         self.windowID = windowID
@@ -596,6 +610,7 @@ final class WorklaneStore {
         self.newPaneCommandProvider = newPaneCommandProvider
         self.autoPopNeedsInputProvider = autoPopNeedsInputProvider
         self.collapseInactiveWorklanesProvider = collapseInactiveWorklanesProvider
+        self.sortWorklanesByActivityProvider = sortWorklanesByActivityProvider
         self.claudeHookSessionStoreProvider = claudeHookSessionStoreProvider
         self.runtimeIdentity = runtimeIdentity
         self.serverRegistry = serverRegistry
@@ -2859,6 +2874,10 @@ final class WorklaneStore {
     func notify(_ change: WorklaneChange) {
         if change.mayMoveFocus {
             reconcileCheckBackVisits()
+        }
+        if Self.mayChangeWorklaneOrder(change) {
+            // Deferred: callers may still hold a worklane index past notify.
+            scheduleWorklaneOrderReconcile()
         }
         guard suppressionDepth == 0 else {
             return

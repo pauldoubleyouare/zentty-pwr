@@ -170,6 +170,10 @@ struct WorkspaceRecipe: Codable, Equatable, Sendable {
         /// additive: nil (older recipes, or expanded) imports as expanded,
         /// so no schema bump.
         var sidebarCollapsed: Bool? = nil
+        /// Pinned to the top of the sidebar. Optional and additive like
+        /// `sidebarCollapsed`: nil (older recipes, or unpinned) imports as
+        /// unpinned, so no schema bump.
+        var pinned: Bool? = nil
     }
 
     struct Column: Codable, Equatable, Sendable {
@@ -234,7 +238,8 @@ enum WorkspaceRecipeExporter {
             floatingPanes: floats.floatingPanes,
             floatsHidden: floats.floatsHidden,
             focusedFloatID: floats.focusedFloatID,
-            sidebarCollapsed: worklane.isSidebarCollapsed ? true : nil
+            sidebarCollapsed: worklane.isSidebarCollapsed ? true : nil,
+            pinned: worklane.isPinned ? true : nil
         )
     }
 
@@ -566,6 +571,7 @@ enum WorkspaceRecipeImporter {
             )
         )
         worklane.isSidebarCollapsed = recipe.sidebarCollapsed == true
+        worklane.isPinned = recipe.pinned == true
         return worklane
     }
 

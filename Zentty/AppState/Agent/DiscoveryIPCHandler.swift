@@ -115,7 +115,8 @@ enum DiscoveryIPCHandler {
                     isFocused: workspaceState.activeWorklaneID == worklane.id,
                     paneCount: worklane.allPanes.count,
                     columnCount: worklane.paneStripState.columns.count,
-                    focusedPaneID: worklane.focusedPaneID?.rawValue
+                    focusedPaneID: worklane.focusedPaneID?.rawValue,
+                    isPinned: worklane.isPinned
                 )
             }
         }

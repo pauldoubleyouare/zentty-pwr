@@ -192,6 +192,45 @@ final class WorklaneStoreCollapseOnSwitchTests: XCTestCase {
         XCTAssertEqual(try landingPane(in: store, lane.id), lane.agentPaneID)
     }
 
+    // MARK: - Click on a collapsed card (any flag)
+
+    func test_card_click_expands_and_lands_on_the_pane_that_needs_you_with_the_flag_off() throws {
+        let lane = try makeAgentLane(withNeedsInput: true, accordion: false)
+        lane.store.setSidebarCollapsed(true, on: lane.id)
+        let landing = try landingPane(in: lane.store, lane.id)
+        XCTAssertEqual(landing, lane.inputPaneID)
+
+        lane.store.openCollapsedWorklane(id: lane.id, landingPaneID: landing)
+
+        XCTAssertFalse(collapsed(lane.store, lane.id), "Expands explicitly, accordion or not")
+        XCTAssertEqual(lane.store.worklanes.first { $0.id == lane.id }?.focusedPaneID, lane.inputPaneID)
+    }
+
+    func test_card_click_with_nothing_waiting_opens_the_last_focused_pane() {
+        let store = makeStore(enabled: false)
+        store.setSidebarCollapsed(true, on: laneB)
+        let received = record(store)
+
+        store.openCollapsedWorklane(id: laneB, landingPaneID: nil)
+
+        XCTAssertEqual(store.activeWorklaneID, laneB)
+        XCTAssertFalse(collapsed(store, laneB))
+        XCTAssertFalse(collapsed(store, laneA), "Flag off: the lane you leave keeps its state")
+        XCTAssertEqual(store.activeWorklane?.focusedPaneID, PaneID("pn_b"))
+        XCTAssertTrue(received.changes.contains(.worklaneListChanged), "The expand redraws the card")
+    }
+
+    func test_card_click_with_the_flag_on_still_collapses_the_lane_you_leave() {
+        let store = makeStore(enabled: true)
+        store.setSidebarCollapsed(true, on: laneC)
+
+        store.openCollapsedWorklane(id: laneC, landingPaneID: nil)
+
+        XCTAssertEqual(store.activeWorklaneID, laneC)
+        XCTAssertFalse(collapsed(store, laneC))
+        XCTAssertTrue(collapsed(store, laneA))
+    }
+
     // MARK: - Config
 
     func test_config_defaults_off_and_round_trips() {
@@ -242,13 +281,14 @@ final class WorklaneStoreCollapseOnSwitchTests: XCTestCase {
             .collapsedCardLandingPaneID
     }
 
-    /// The active lane of a fresh store (accordion on) with three panes: an
+    /// The active lane of a fresh store (accordion on by default) with three panes: an
     /// agent marked Check back, optionally an agent asking for input, and the
     /// focused shell.
     private func makeAgentLane(
-        withNeedsInput: Bool
+        withNeedsInput: Bool,
+        accordion: Bool = true
     ) throws -> (store: WorklaneStore, id: WorklaneID, agentPaneID: PaneID, inputPaneID: PaneID?) {
-        let store = WorklaneStore(readyStatusDebounceInterval: 0, collapseInactiveWorklanesProvider: { true })
+        let store = WorklaneStore(readyStatusDebounceInterval: 0, collapseInactiveWorklanesProvider: { accordion })
         let laneID = store.activeWorklaneID
         let agentPaneID = try XCTUnwrap(store.activeWorklane?.paneStripState.focusedPaneID)
         var inputPaneID: PaneID?

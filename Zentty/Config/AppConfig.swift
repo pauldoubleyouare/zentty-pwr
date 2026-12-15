@@ -89,6 +89,9 @@ struct AppConfig: Equatable, Sendable {
         /// expands the one you enter, and a click on a collapsed card lands
         /// on the pane that needs you. Off by default.
         var collapseInactiveWorklanes: Bool = false
+        /// Unpinned worklanes ordered newest activity first (a prompt or a
+        /// reply in any pane), never by focus. Off by default.
+        var sortWorklanesByActivity: Bool = false
     }
 
     struct OpenWith: Equatable, Sendable {

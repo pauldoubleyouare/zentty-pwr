@@ -89,7 +89,7 @@ Every pane object carries these keys, always present and `null` when unknown:
 | `isFocused` | Whether the pane holds focus |
 | `controlToken` | Populated only with `--include-control-token` |
 
-Worklane objects carry `id`, `windowID`, `order`, `title` (full, never truncated, `null` when unset), `isFocused`, `paneCount`, `columnCount`, and `focusedPaneID`.
+Worklane objects carry `id`, `windowID`, `order`, `title` (full, never truncated, `null` when unset), `isFocused`, `paneCount`, `columnCount`, `focusedPaneID`, and `isPinned`.
 
 Resolve a pane ID to its current title:
 
@@ -459,6 +459,15 @@ zentty worklane color blue
 zentty worklane color reset
 zentty worklane color --id wl_123 purple
 zentty worklane color --list
+```
+
+### Pin
+
+Pin a worklane to the top of the sidebar, or unpin it. Pinned worklanes sit above the others in their own order; see [Sort worklanes by activity](configuration.md#pin-to-top).
+
+```bash
+zentty worklane pin [--id <worklane-id>]
+zentty worklane unpin [--id <worklane-id>]
 ```
 
 ## Window Commands

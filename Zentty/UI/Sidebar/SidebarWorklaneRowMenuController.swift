@@ -9,6 +9,7 @@ final class SidebarWorklaneRowMenuController: NSObject {
     var onBookmarkAction: ((WorklaneID, SidebarBookmarkRowAction) -> Void)?
     var onAgentHistoryRequested: ((WorklaneID) -> Void)?
     var onToggleCollapsedRequested: ((WorklaneID) -> Void)?
+    var onTogglePinRequested: ((WorklaneID) -> Void)?
     var bookmarkNameLookup: ((UUID) -> String?)?
 
     private var currentWorklaneID: WorklaneID?
@@ -35,7 +36,8 @@ final class SidebarWorklaneRowMenuController: NSObject {
                 worklaneColor: summary?.color,
                 bookmarkOriginID: originID,
                 bookmarkName: originID.flatMap { bookmarkNameLookup?($0) },
-                isOnlyWorklane: false
+                isOnlyWorklane: false,
+                isWorklanePinned: onTogglePinRequested == nil ? nil : (summary?.isPinned ?? false)
             ),
             actions: SidebarWorklaneContextMenuActions(
                 target: self,
@@ -57,7 +59,8 @@ final class SidebarWorklaneRowMenuController: NSObject {
                 },
                 agentHistoryAction: onAgentHistoryRequested == nil
                     ? nil
-                    : #selector(handleAgentHistory)
+                    : #selector(handleAgentHistory),
+                togglePinAction: #selector(handleTogglePin)
             )
         )
         activeContextPicker = result.activePicker
@@ -88,6 +91,12 @@ final class SidebarWorklaneRowMenuController: NSObject {
     private func handleToggleCollapsed() {
         guard let worklaneID = currentWorklaneID else { return }
         onToggleCollapsedRequested?(worklaneID)
+    }
+
+    @objc
+    private func handleTogglePin() {
+        guard let worklaneID = currentWorklaneID else { return }
+        onTogglePinRequested?(worklaneID)
     }
 
     @objc

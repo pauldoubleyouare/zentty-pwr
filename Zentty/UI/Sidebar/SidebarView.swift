@@ -210,7 +210,14 @@ final class SidebarView: NSView {
     var onToggleUnreadRequested: ((PaneID) -> Void)?
     var onWorklaneColorChanged: ((WorklaneID, WorklaneColor?) -> Void)?
     var onWorklaneCollapseToggled: ((WorklaneID) -> Void)?
+    var onWorklanePinToggled: ((WorklaneID) -> Void)?
     var onWorklaneReorderCommitted: ((WorklaneID, Int) -> Bool)?
+    /// The slots a worklane may be moved to (`WorklaneStore.worklaneMoveRange`);
+    /// nil allows any slot.
+    var worklaneMoveRangeProvider: ((WorklaneID) -> ClosedRange<Int>?)?
+    /// The pointer left the sidebar or a drag ended outside it: the worklane
+    /// order held under the pointer (`holdsWorklaneOrder`) may move again.
+    var onWorklaneOrderHoldReleased: (() -> Void)?
     /// A pane row was dragged to a new slot. The outcome is the same value the
     /// canvas pane drag produces, so both affordances land on one mutation.
     var onPaneDragOutcome: ((PaneDragOutcome) -> Void)?
@@ -287,6 +294,8 @@ final class SidebarView: NSView {
     /// sidebar. Rows sort by latest activity; while the pointer is over the
     /// list they hold still so a row never moves under a click.
     private var frozenPaneOrderByWorklaneID: [WorklaneID: [PaneID]]?
+    /// Between the sidebar's mouseEntered and mouseExited.
+    private var isPointerInside = false
     private var dragPreviewDraggedWorklaneID: WorklaneID?
     private var reorderSpacerView: SidebarReorderSpacerView?
     private var reorderSpacerHeight: CGFloat = ShellMetrics.sidebarCompactRowHeight
@@ -554,7 +563,26 @@ final class SidebarView: NSView {
         self.trackingArea = trackingArea
     }
 
+    /// True while worklanes must not move under the user: during a row drag,
+    /// or while the pointer is over the sidebar. The pointer is re-checked so
+    /// a missed mouseExited (the sidebar hid under it) can't hold forever.
+    var holdsWorklaneOrder: Bool {
+        if isRowDragActive {
+            return true
+        }
+        guard isPointerInside, let window, window.isVisible, !isHiddenOrHasHiddenAncestor else {
+            return false
+        }
+        return visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+
+    private func releaseWorklaneOrderHoldIfNeeded() {
+        guard !holdsWorklaneOrder else { return }
+        onWorklaneOrderHoldReleased?()
+    }
+
     override func mouseEntered(with event: NSEvent) {
+        isPointerInside = true
         frozenPaneOrderByWorklaneID = Dictionary(
             worklaneSummaries.map { ($0.worklaneID, $0.paneRows.map(\.paneID)) },
             uniquingKeysWith: { first, _ in first }
@@ -563,11 +591,15 @@ final class SidebarView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
+        isPointerInside = false
         frozenPaneOrderByWorklaneID = nil
         if dragPreviewOrder == nil, !canonicalWorklaneSummaries.isEmpty {
             render(summaries: canonicalWorklaneSummaries, theme: currentTheme)
         }
         onPointerExited?()
+        if !isRowDragActive {
+            onWorklaneOrderHoldReleased?()
+        }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -776,6 +808,9 @@ final class SidebarView: NSView {
         }
         button.onToggleCollapsedRequested = { [weak self] id in
             self?.onWorklaneCollapseToggled?(id)
+        }
+        button.onTogglePinRequested = { [weak self] id in
+            self?.onWorklanePinToggled?(id)
         }
         button.onWorklaneDragRequested = { [weak self] button, event in
             self?.beginWorklaneDrag(button: button, event: event) ?? false
@@ -990,6 +1025,11 @@ final class SidebarView: NSView {
             .firstIndex(where: { $0.paneID == paneID })
     }
 
+    /// Whether this worklane renders as a collapsed card right now.
+    func showsCollapsedCard(for worklaneID: WorklaneID) -> Bool {
+        worklaneSummaries.first(where: { $0.worklaneID == worklaneID })?.showsCollapsedCard ?? false
+    }
+
     /// The pane a click on this worklane's collapsed card should land on, as
     /// rendered; nil when the card is expanded or nothing waits on Paul.
     func collapsedCardLandingPaneID(for worklaneID: WorklaneID) -> PaneID? {
@@ -1079,10 +1119,18 @@ final class SidebarView: NSView {
             return .none
         }
 
+        let range = worklaneMoveRange(for: worklaneID)
         return SidebarWorklaneMoveAvailability(
-            canMoveUp: index > 0,
-            canMoveDown: index < canonicalWorklaneSummaries.count - 1
+            canMoveUp: index > range.lowerBound,
+            canMoveDown: index < range.upperBound
         )
+    }
+
+    /// Pinned lanes move within the pinned group, the rest below it; with the
+    /// activity sort on, an unpinned lane stays where the sort puts it.
+    func worklaneMoveRange(for worklaneID: WorklaneID) -> ClosedRange<Int> {
+        let fullRange = 0...max(canonicalWorklaneSummaries.count - 1, 0)
+        return worklaneMoveRangeProvider?(worklaneID)?.clamped(to: fullRange) ?? fullRange
     }
 
     func prepareDraggedWorklaneButton(_ button: SidebarWorklaneRowButton) {
@@ -1178,7 +1226,10 @@ final class SidebarView: NSView {
         }
 
         isRowDragActive = true
-        defer { isRowDragActive = false }
+        defer {
+            isRowDragActive = false
+            releaseWorklaneOrderHoldIfNeeded()
+        }
         return dragCoordinator.beginDrag(button: button, event: event)
     }
 
@@ -1192,7 +1243,10 @@ final class SidebarView: NSView {
         }
 
         isRowDragActive = true
-        defer { isRowDragActive = false }
+        defer {
+            isRowDragActive = false
+            releaseWorklaneOrderHoldIfNeeded()
+        }
         return paneRowDragCoordinator.beginDrag(
             paneRow: paneRow,
             sourceWorklaneID: sourceWorklaneID,

@@ -23,6 +23,8 @@ final class SidebarWorklaneRowButton: NSButton {
     private let attentionBadge = SidebarWorklaneAttentionBadge(kind: .needsYou)
     private let unreadBadge = SidebarWorklaneAttentionBadge(kind: .unreadReply)
     private let paneCountLabel = SidebarStaticLabel()
+    /// `pin.fill` after the title on a pinned lane.
+    private let pinGlyphView = NSImageView()
     private let collapsedSummaryLabel = SidebarStaticLabel()
     private let collapsedSummaryContainer = NSView()
     private let primaryTextContainer = SidebarPrimaryTextContainerView()
@@ -119,6 +121,8 @@ final class SidebarWorklaneRowButton: NSButton {
     var onAgentHistoryRequested: ((WorklaneID) -> Void)?
     /// Chevron, badge or context-menu toggle of the card's collapsed state.
     var onToggleCollapsedRequested: ((WorklaneID) -> Void)?
+    /// Context-menu Pin to Top / Unpin, from the header or a pane row.
+    var onTogglePinRequested: ((WorklaneID) -> Void)?
     var bookmarkNameLookup: ((UUID) -> String?)?
     var rightPaneCommandPresentationProvider: (() -> PaneRightCommandPresentation)?
     var moveToWorklaneCatalogProvider: ((PaneID) -> WorklaneDestinationCatalog?)?
@@ -355,6 +359,7 @@ final class SidebarWorklaneRowButton: NSButton {
         menuController.onBookmarkAction = onBookmarkAction
         menuController.onAgentHistoryRequested = onAgentHistoryRequested
         menuController.onToggleCollapsedRequested = onToggleCollapsedRequested
+        menuController.onTogglePinRequested = onTogglePinRequested
         menuController.bookmarkNameLookup = bookmarkNameLookup
     }
 
@@ -708,6 +713,7 @@ final class SidebarWorklaneRowButton: NSButton {
         collapseControl.configure(isCollapsed: summary.showsCollapsedCard)
         attentionBadge.configure(count: summary.collapsedAttentionBadgeCount)
         unreadBadge.configure(count: summary.collapsedUnreadBadgeCount)
+        pinGlyphView.isHidden = !summary.isPinned
         paneCountLabel.stringValue = hasPaneRows ? "\(summary.displayPaneRows.count)" : ""
         paneCountLabel.isHidden = !hasPaneRows
         paneCountLabel.setAccessibilityLabel(
@@ -962,6 +968,11 @@ final class SidebarWorklaneRowButton: NSButton {
                     guard let self, let worklaneID = self.worklaneID else { return }
                     self.onWorklaneMoveRequested?(worklaneID, direction)
                 },
+                isWorklanePinned: currentSummary?.isPinned,
+                onToggleWorklanePinRequested: { [weak self] in
+                    guard let self, let worklaneID = self.worklaneID else { return }
+                    self.onTogglePinRequested?(worklaneID)
+                },
                 rightPaneCommandPresentationProvider: rightPaneCommandPresentationProvider,
                 moveToWorklaneCatalogProvider: moveToWorklaneCatalogProvider,
                 onServerPortSelected: { [weak self] serverID in
@@ -1030,6 +1041,7 @@ final class SidebarWorklaneRowButton: NSButton {
         )
         collapsedSummaryLabel.textColor = hasPaneRows ? paneCardPalette.collapsedSummary : secondaryTextColor
         collapseControl.applyColors(chevron: paneCardPalette.chevron)
+        pinGlyphView.contentTintColor = paneCardPalette.chevron
         unreadBadge.applyFill(paneCardPalette.respondedMark)
 
         if summary.displayPaneRows.isEmpty {
@@ -1295,6 +1307,8 @@ final class SidebarWorklaneRowButton: NSButton {
         headerTitleStack.translatesAutoresizingMaskIntoConstraints = false
         headerTitleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         headerTitleStack.addArrangedSubview(topLabel)
+        configurePinGlyph()
+        headerTitleStack.addArrangedSubview(pinGlyphView)
         for badge in [attentionBadge, unreadBadge] {
             headerTitleStack.addArrangedSubview(badge)
             badge.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1357,6 +1371,27 @@ final class SidebarWorklaneRowButton: NSButton {
             paneCountLabel.widthAnchor.constraint(
                 greaterThanOrEqualToConstant: ShellMetrics.sidebarHeaderPaneCountMinimumWidth
             ),
+        ])
+    }
+
+    /// Sized and tinted like the header chevron; hidden unless pinned.
+    private func configurePinGlyph() {
+        pinGlyphView.translatesAutoresizingMaskIntoConstraints = false
+        pinGlyphView.imageScaling = .scaleProportionallyDown
+        pinGlyphView.imageAlignment = .alignCenter
+        pinGlyphView.image = NSImage(
+            systemSymbolName: "pin.fill",
+            accessibilityDescription: "Pinned"
+        )?.withSymbolConfiguration(
+            .init(pointSize: SidebarWorklaneCollapseControl.Metrics.chevronPointSize, weight: .bold)
+        )
+        pinGlyphView.toolTip = "Pinned to top"
+        pinGlyphView.isHidden = true
+        pinGlyphView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        pinGlyphView.setContentHuggingPriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            pinGlyphView.widthAnchor.constraint(equalToConstant: ShellMetrics.sidebarHeaderChevronSize),
+            pinGlyphView.heightAnchor.constraint(equalToConstant: ShellMetrics.sidebarHeaderChevronSize),
         ])
     }
 

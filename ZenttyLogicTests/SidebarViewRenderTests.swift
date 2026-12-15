@@ -833,6 +833,7 @@ final class SidebarViewRenderTests: AppKitTestCase {
             [
                 "Rename Worklane…",
                 "Close Worklane",
+                "Pin to Top",
                 "Move Worklane Down",
                 "Worklane Color",
                 "Bookmark Worklane…",
@@ -844,6 +845,7 @@ final class SidebarViewRenderTests: AppKitTestCase {
             [
                 "Rename Worklane…",
                 "Close Worklane",
+                "Pin to Top",
                 "Move Worklane Up",
                 "Move Worklane Down",
                 "Worklane Color",
@@ -856,6 +858,7 @@ final class SidebarViewRenderTests: AppKitTestCase {
             [
                 "Rename Worklane…",
                 "Close Worklane",
+                "Pin to Top",
                 "Move Worklane Up",
                 "Worklane Color",
                 "Bookmark Worklane…",

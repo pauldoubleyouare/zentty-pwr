@@ -26,6 +26,9 @@ final class SidebarDragCoordinator {
             return false
         }
 
+        // Pinned lanes drop within the pinned group, the rest below it; an
+        // unpinned lane under the activity sort can't move (its slot is the sort's).
+        let allowedRange = sidebarView.worklaneMoveRange(for: draggedID)
         let pointInButton = button.convert(event.locationInWindow, from: nil)
         let verticalOffset = pointInButton.y
         var latestPreviewOrder = initialOrder
@@ -41,6 +44,7 @@ final class SidebarDragCoordinator {
             windowLocation: event.locationInWindow,
             draggedID: draggedID,
             initialOrder: initialOrder,
+            allowedRange: allowedRange,
             latestPreviewOrder: &latestPreviewOrder,
             lastFeedbackPreviewOrder: &lastFeedbackPreviewOrder,
             button: button,
@@ -59,6 +63,7 @@ final class SidebarDragCoordinator {
                     windowLocation: nextEvent.locationInWindow,
                     draggedID: draggedID,
                     initialOrder: initialOrder,
+                    allowedRange: allowedRange,
                     latestPreviewOrder: &latestPreviewOrder,
                     lastFeedbackPreviewOrder: &lastFeedbackPreviewOrder,
                     button: button,
@@ -82,6 +87,7 @@ final class SidebarDragCoordinator {
         windowLocation: NSPoint,
         draggedID: WorklaneID,
         initialOrder: [WorklaneID],
+        allowedRange: ClosedRange<Int>,
         latestPreviewOrder: inout [WorklaneID],
         lastFeedbackPreviewOrder: inout [WorklaneID]?,
         button: SidebarWorklaneRowButton,
@@ -98,10 +104,16 @@ final class SidebarDragCoordinator {
         )
 
         let cursorInReorderSpace = sidebarView.reorderPoint(fromWindowLocation: windowLocation)
-        let insertionIndex = SidebarWorklaneReorderModel.insertionIndex(
-            cursorY: cursorInReorderSpace.y,
-            rowFrames: sidebarView.worklaneRowFramesForReordering(),
-            draggedID: draggedID
+        let insertionIndex = min(
+            max(
+                SidebarWorklaneReorderModel.insertionIndex(
+                    cursorY: cursorInReorderSpace.y,
+                    rowFrames: sidebarView.worklaneRowFramesForReordering(),
+                    draggedID: draggedID
+                ),
+                allowedRange.lowerBound
+            ),
+            allowedRange.upperBound
         )
         guard let previewOrder = SidebarWorklaneReorderModel.previewOrder(
             currentOrder: initialOrder,

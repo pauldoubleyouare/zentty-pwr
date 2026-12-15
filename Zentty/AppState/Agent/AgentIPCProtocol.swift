@@ -387,6 +387,9 @@ struct DiscoveredWorklane: Codable, Equatable {
     let paneCount: Int
     let columnCount: Int
     let focusedPaneID: String?
+    /// Pinned to the top of the sidebar. Optional so an older app's reply
+    /// still decodes (as unpinned).
+    var isPinned: Bool? = nil
 }
 
 struct DiscoveredPane: Codable, Equatable {
@@ -503,6 +506,8 @@ struct WorklaneJSONEntry: Encodable, Equatable {
     let paneCount: Int
     let columnCount: Int
     let focusedPaneID: String?
+    /// Pinned to the top of the sidebar (right-click → Pin to Top).
+    let isPinned: Bool
 
     init(worklane: DiscoveredWorklane) {
         id = worklane.id
@@ -513,6 +518,7 @@ struct WorklaneJSONEntry: Encodable, Equatable {
         paneCount = worklane.paneCount
         columnCount = worklane.columnCount
         focusedPaneID = worklane.focusedPaneID
+        isPinned = worklane.isPinned ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -524,6 +530,7 @@ struct WorklaneJSONEntry: Encodable, Equatable {
         case paneCount
         case columnCount
         case focusedPaneID
+        case isPinned
     }
 
     // Hand-written for the same reason as `PaneJSONEntry.encode(to:)`.
@@ -537,6 +544,7 @@ struct WorklaneJSONEntry: Encodable, Equatable {
         try container.encode(paneCount, forKey: .paneCount)
         try container.encode(columnCount, forKey: .columnCount)
         try container.encode(focusedPaneID, forKey: .focusedPaneID)
+        try container.encode(isPinned, forKey: .isPinned)
     }
 }
 

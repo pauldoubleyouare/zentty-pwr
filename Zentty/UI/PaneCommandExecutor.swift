@@ -462,6 +462,11 @@ final class PaneCommandExecutor {
     }
 
     @discardableResult
+    func setWorklanePinned(_ pinned: Bool, on id: WorklaneID) -> Bool {
+        worklaneStore.setPinned(pinned, on: id)
+    }
+
+    @discardableResult
     func setPaneCustomTitle(_ title: String?, on paneID: PaneID) -> Bool {
         worklaneStore.setPaneCustomTitle(title, on: paneID)
     }

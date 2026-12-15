@@ -145,7 +145,13 @@ struct WorklaneCommandGroup: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "worklane",
         abstract: "Read worklane resources.",
-        subcommands: [WorklaneListCommand.self, WorklaneColorCommand.self, WorklaneRenameCommand.self]
+        subcommands: [
+            WorklaneListCommand.self,
+            WorklaneColorCommand.self,
+            WorklaneRenameCommand.self,
+            WorklanePinCommand.self,
+            WorklaneUnpinCommand.self,
+        ]
     )
 }
 

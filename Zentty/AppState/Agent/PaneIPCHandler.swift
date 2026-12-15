@@ -122,6 +122,7 @@ enum PaneIPCSubcommand: String {
     case layout
     case notify
     case worklaneColor = "worklane-color"
+    case worklanePin = "worklane-pin"
     case worklaneRename = "worklane-rename"
     case paneRename = "pane-rename"
     case paneFork = "pane-fork"
@@ -160,7 +161,7 @@ enum PaneIPCSubcommand: String {
         case .split, .grid, .focus, .close, .resize, .layout, .paneFork:
             return true
         case .overlayOpen, .overlayList, .overlayShow, .overlayClose, .list, .notify,
-             .worklaneColor, .worklaneRename, .paneRename, .paneAdd, .theme, .send, .sendKey, .read,
+             .worklaneColor, .worklanePin, .worklaneRename, .paneRename, .paneAdd, .theme, .send, .sendKey, .read,
              .paneFloat, .paneDock, .panePip, .paneMinimize, .paneRestore,
              .floatNew, .floatList, .floatHide, .floatShow:
             return false
@@ -177,7 +178,7 @@ enum PaneIPCSubcommand: String {
              .floatNew, .floatList, .floatHide, .floatShow:
             return true
         case .split, .grid, .list, .focus, .close, .resize, .layout,
-             .worklaneColor, .worklaneRename, .paneRename, .theme:
+             .worklaneColor, .worklanePin, .worklaneRename, .paneRename, .theme:
             return false
         }
     }
@@ -578,6 +579,13 @@ enum PaneIPCHandler {
                 windowController: windowController,
                 appDelegate: appDelegate
             )
+        case .worklanePin:
+            return try handleWorklanePin(
+                arguments: request.arguments,
+                target: target,
+                windowController: windowController,
+                appDelegate: appDelegate
+            )
         case .worklaneRename:
             return try handleWorklaneRename(
                 arguments: request.arguments,
@@ -810,6 +818,30 @@ enum PaneIPCHandler {
             appDelegate: appDelegate
         )
         _ = resolved.windowController.setWorklaneColor(resolvedColor, on: resolved.worklaneID)
+        return AgentIPCResponseResult()
+    }
+
+    /// `zentty worklane pin|unpin`: `--pinned true|false`, optional `--id`.
+    @MainActor
+    private static func handleWorklanePin(
+        arguments: [String],
+        target: AgentIPCTarget,
+        windowController: MainWindowController,
+        appDelegate: AppDelegate
+    ) throws -> AgentIPCResponseResult {
+        guard let flagIndex = arguments.firstIndex(of: "--pinned"),
+              flagIndex + 1 < arguments.count,
+              let pinned = Bool(arguments[flagIndex + 1]) else {
+            return AgentIPCResponseResult()
+        }
+
+        let resolved = try resolveWorklaneCommandTarget(
+            overrideID: overrideWorklaneID(in: arguments),
+            target: target,
+            callerWindowController: windowController,
+            appDelegate: appDelegate
+        )
+        _ = resolved.windowController.setWorklanePinned(pinned, on: resolved.worklaneID)
         return AgentIPCResponseResult()
     }
 

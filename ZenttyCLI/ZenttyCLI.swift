@@ -899,6 +899,45 @@ struct WorklaneColorCommand: ParsableCommand {
     }
 }
 
+private enum WorklanePinIPC {
+    static func send(pinned: Bool, id: String?) throws {
+        var arguments = ["--pinned", String(pinned)]
+        if let id {
+            arguments.append(contentsOf: ["--id", id])
+        }
+        _ = try PaneIPC.send(subcommand: "worklane-pin", arguments: arguments)
+    }
+}
+
+struct WorklanePinCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "pin",
+        abstract: "Pin a worklane to the top of the sidebar.",
+        discussion: "Pinned worklanes sit above the others in their own order, and sort_worklanes_by_activity leaves them alone."
+    )
+
+    @Option(help: "Target a specific worklane (defaults to the calling pane's worklane).")
+    var id: String?
+
+    mutating func run() throws {
+        try WorklanePinIPC.send(pinned: true, id: id)
+    }
+}
+
+struct WorklaneUnpinCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "unpin",
+        abstract: "Unpin a worklane from the top of the sidebar."
+    )
+
+    @Option(help: "Target a specific worklane (defaults to the calling pane's worklane).")
+    var id: String?
+
+    mutating func run() throws {
+        try WorklanePinIPC.send(pinned: false, id: id)
+    }
+}
+
 struct WorklaneRenameCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "rename",

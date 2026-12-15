@@ -38,6 +38,8 @@ final class SidebarPaneRowRenderer {
         var isOnlyWorklane = false
         var worklaneMoveAvailability: SidebarWorklaneMoveAvailability = .none
         var onMoveWorklaneRequested: ((SidebarWorklaneMoveDirection) -> Void)?
+        var isWorklanePinned: Bool? = nil
+        var onToggleWorklanePinRequested: (() -> Void)?
         var rightPaneCommandPresentationProvider: (() -> PaneRightCommandPresentation)?
         var moveToWorklaneCatalogProvider: ((PaneID) -> WorklaneDestinationCatalog?)?
         var onServerPortSelected: ((String) -> Void)?
@@ -191,6 +193,8 @@ final class SidebarPaneRowRenderer {
             button.onHoverChanged = callbacks.onHoverChanged
             button.worklaneMoveAvailability = callbacks.worklaneMoveAvailability
             button.onMoveWorklane = callbacks.onMoveWorklaneRequested
+            button.isWorklanePinned = callbacks.isWorklanePinned
+            button.onToggleWorklanePin = callbacks.onToggleWorklanePinRequested
             button.rightPaneCommandPresentationProvider = callbacks.rightPaneCommandPresentationProvider
             button.moveToWorklaneCatalogProvider = callbacks.moveToWorklaneCatalogProvider
             button.restoredRerunnableCommandProvider = callbacks.restoredRerunnableCommandProvider

@@ -250,6 +250,22 @@ final class DiscoveryJSONEntryTests: XCTestCase {
         XCTAssertEqual(object["title"] as? String, Self.longTitle)
     }
 
+    func test_worklane_json_entry_reports_pinned_and_older_replies_read_unpinned() throws {
+        var pinned = DiscoveredWorklane(
+            id: "wl_4c2e", windowID: "wd_main", order: 1, title: nil, isFocused: false,
+            paneCount: 1, columnCount: 1, focusedPaneID: nil
+        )
+        pinned.isPinned = true
+        XCTAssertEqual(try encodedObject(WorklaneJSONEntry(worklane: pinned))["isPinned"] as? Bool, true)
+
+        let olderReply = Data("""
+            {"id":"wl_1","windowID":"wd_main","order":1,"isFocused":false,"paneCount":1,"columnCount":1}
+            """.utf8)
+        let decoded = try JSONDecoder().decode(DiscoveredWorklane.self, from: olderReply)
+        XCTAssertNil(decoded.isPinned)
+        XCTAssertEqual(try encodedObject(WorklaneJSONEntry(worklane: decoded))["isPinned"] as? Bool, false)
+    }
+
     func test_worklane_json_entry_emits_null_rather_than_dropping_absent_keys() throws {
         let object = try encodedObject(
             WorklaneJSONEntry(
@@ -268,7 +284,7 @@ final class DiscoveryJSONEntryTests: XCTestCase {
 
         let expectedKeys: Set<String> = [
             "id", "windowID", "order", "title",
-            "isFocused", "paneCount", "columnCount", "focusedPaneID",
+            "isFocused", "paneCount", "columnCount", "focusedPaneID", "isPinned",
         ]
         XCTAssertEqual(Set(object.keys), expectedKeys)
         XCTAssertTrue(object["title"] is NSNull)

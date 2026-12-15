@@ -243,6 +243,7 @@ struct SidebarWorklaneRowLayout: Equatable {
         if summary.displayPaneRows.isEmpty == false {
             return summary.displayPaneRows.count > 1
                 || hasVisibleText(summary.topLabel)
+                || summary.isPinned
                 || summary.displayPaneRows.contains(where: { hasVisibleText($0.detailText) || hasVisibleText($0.statusText) })
                 || summary.displayPaneRows.contains(where: {
                     paneRowPresentationMode(for: $0, availableWidth: availableWidth) == .adaptive
@@ -313,7 +314,8 @@ struct SidebarWorklaneRowLayout: Equatable {
         if summary.displayPaneRows.isEmpty == false {
             var rows: [WorklaneRowTextRow] = []
 
-            if hasVisibleText(summary.topLabel) {
+            // A pinned lane keeps its header, untitled or not: it carries the pin.
+            if hasVisibleText(summary.topLabel) || summary.isPinned {
                 rows.append(.topLabel)
             }
 

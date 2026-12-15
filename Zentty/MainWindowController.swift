@@ -1584,6 +1584,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     @discardableResult
+    func setWorklanePinned(_ pinned: Bool, on id: WorklaneID) -> Bool {
+        rootViewController.paneCommands.setWorklanePinned(pinned, on: id)
+    }
+
+    @discardableResult
     func setPaneCustomTitle(_ title: String?, on paneID: PaneID) -> Bool {
         rootViewController.paneCommands.setPaneCustomTitle(title, on: paneID)
     }

@@ -70,6 +70,8 @@ struct SidebarWorklaneContextMenuContext {
     var paneID: PaneID?
     var restoredRerunnableCommand: String? = nil
     var unreadToggle: PaneUnreadToggle? = nil
+    /// The worklane's pin state, for Pin to Top / Unpin; nil hides the item.
+    var isWorklanePinned: Bool? = nil
 }
 
 struct SidebarWorklaneContextMenuActions {
@@ -92,6 +94,8 @@ struct SidebarWorklaneContextMenuActions {
     var colorChanged: (WorklaneColor?) -> Void
     /// Worklane-origin only; nil hides "Agent History for This Project".
     var agentHistoryAction: Selector? = nil
+    /// Pin to Top / Unpin; nil hides the item.
+    var togglePinAction: Selector? = nil
 }
 
 @MainActor
@@ -260,6 +264,17 @@ enum SidebarWorklaneContextMenu {
         }
 
         SidebarContextMenu.addSeparatorIfNeeded(to: menu)
+        if let isPinned = context.isWorklanePinned,
+           let togglePinAction = actions.togglePinAction {
+            menu.addItem(
+                SidebarContextMenu.item(
+                    title: isPinned ? "Unpin" : "Pin to Top",
+                    action: togglePinAction,
+                    target: actions.target,
+                    symbolName: isPinned ? "pin.slash" : "pin"
+                )
+            )
+        }
         SidebarContextMenu.addMoveItems(
             to: menu,
             availability: context.moveAvailability,
@@ -595,6 +610,8 @@ final class SidebarPaneRowButton: NSButton {
     var onTaskProgressClicked: ((PaneID) -> Void)?
     var onMoveWorklane: ((SidebarWorklaneMoveDirection) -> Void)?
     var worklaneMoveAvailability: SidebarWorklaneMoveAvailability = .none
+    var isWorklanePinned: Bool?
+    var onToggleWorklanePin: (() -> Void)?
     var rightPaneCommandPresentationProvider: (() -> PaneRightCommandPresentation)?
     var moveToWorklaneCatalogProvider: ((PaneID) -> WorklaneDestinationCatalog?)?
     var restoredRerunnableCommandProvider: ((PaneID) -> String?)?
@@ -1044,7 +1061,8 @@ final class SidebarPaneRowButton: NSButton {
                 moveToWorklaneCatalog: moveToWorklaneCatalogProvider?(paneID),
                 paneID: paneID,
                 restoredRerunnableCommand: restoredRerunnableCommandProvider?(paneID),
-                unreadToggle: unreadToggleProvider?(paneID)
+                unreadToggle: unreadToggleProvider?(paneID),
+                isWorklanePinned: onToggleWorklanePin == nil ? nil : isWorklanePinned
             ),
             actions: SidebarWorklaneContextMenuActions(
                 target: self,
@@ -1066,7 +1084,8 @@ final class SidebarPaneRowButton: NSButton {
                 colorChanged: { [weak self] color in
                     guard let self else { return }
                     self.onPickWorklaneColor?(self.paneID, color)
-                }
+                },
+                togglePinAction: #selector(handleToggleWorklanePin)
             )
         )
         activeContextPicker = result.activePicker
@@ -1087,6 +1106,10 @@ final class SidebarPaneRowButton: NSButton {
 
     @objc private func handleClosePane() {
         onClosePane?(paneID)
+    }
+
+    @objc private func handleToggleWorklanePin() {
+        onToggleWorklanePin?()
     }
 
     @objc private func handleMoveWorklaneUp() {

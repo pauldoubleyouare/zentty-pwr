@@ -44,6 +44,44 @@ final class WorkspaceRecipeSidebarCollapseTests: XCTestCase {
         XCTAssertNil(worklane.sidebarCollapsed)
     }
 
+    // MARK: - Pinned
+
+    func test_pinned_worklane_round_trips_in_order_and_unpinned_exports_no_key() throws {
+        let directory = try makeDirectory()
+        var pinned = makeWorklane(id: "pinned", directory: directory)
+        pinned.isPinned = true
+        let plain = makeWorklane(id: "plain", directory: directory)
+
+        let restored = try roundTrip([pinned, plain], directory: directory).worklanes
+
+        XCTAssertEqual(restored.map(\.id.rawValue), ["pinned", "plain"])
+        XCTAssertEqual(restored.map(\.isPinned), [true, false])
+        let window = WorkspaceRecipeExporter.makeWindow(
+            windowID: WindowID("window-main"),
+            worklanes: [plain],
+            activeWorklaneID: plain.id
+        )
+        XCTAssertNil(window.worklanes.first?.pinned)
+        let json = String(decoding: try JSONEncoder().encode(window), as: UTF8.self)
+        XCTAssertFalse(json.contains("pinned"))
+    }
+
+    func test_legacy_worklane_json_without_pinned_decodes_unpinned() throws {
+        let json = """
+        {
+            "id": "wl_abc",
+            "nextPaneNumber": 2,
+            "columns": [],
+            "sidebarCollapsed": true
+        }
+        """.data(using: .utf8)!
+
+        let worklane = try JSONDecoder().decode(WorkspaceRecipe.Worklane.self, from: json)
+
+        XCTAssertNil(worklane.pinned)
+        XCTAssertEqual(worklane.sidebarCollapsed, true)
+    }
+
     // MARK: - Helpers
 
     private func makeDirectory() throws -> URL {

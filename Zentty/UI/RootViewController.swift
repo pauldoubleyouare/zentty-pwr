@@ -359,6 +359,9 @@ final class RootViewController: NSViewController {
             collapseInactiveWorklanesProvider: { [weak configStore] in
                 configStore?.current.sidebar.collapseInactiveWorklanes ?? false
             },
+            sortWorklanesByActivityProvider: { [weak configStore] in
+                configStore?.current.sidebar.sortWorklanesByActivity ?? false
+            },
             claudeHookSessionStoreProvider: { ClaudeHookSessionStore() }
         )
         self.peekController = WorklanePeekController(
@@ -1332,6 +1335,21 @@ final class RootViewController: NSViewController {
         }
         sidebarView.onWorklaneReorderCommitted = { [weak self] worklaneID, targetIndex in
             self?.worklaneStore.moveWorklane(id: worklaneID, toIndex: targetIndex) ?? false
+        }
+        sidebarView.onWorklanePinToggled = { [weak self] worklaneID in
+            self?.worklaneStore.togglePinned(on: worklaneID)
+        }
+        sidebarView.worklaneMoveRangeProvider = { [weak self] worklaneID in
+            self?.worklaneStore.worklaneMoveRange(for: worklaneID)
+        }
+        // Lanes hold still under the pointer, during a sidebar drag and while
+        // a peek is up; the queued order lands when the hold releases.
+        worklaneStore.worklaneOrderHoldProvider = { [weak self] in
+            guard let self else { return false }
+            return self.sidebarView.holdsWorklaneOrder || self.peekController.phase != .idle
+        }
+        sidebarView.onWorklaneOrderHoldReleased = { [weak self] in
+            self?.worklaneStore.reconcileWorklaneOrder()
         }
         sidebarView.onNewWorklaneRequested = { [weak self] in
             self?.handle(.newWorklane)
@@ -3227,6 +3245,8 @@ final class RootViewController: NSViewController {
         windowChromeView.apply(panes: config.panes)
         appCanvasView.floatLayerView.pipWidth = FloatLayout.pipWidth(for: config.floats.pipSize)
         worklaneStore.clearProgramStatusesIfDisabled()
+        // `sort_worklanes_by_activity` applies live.
+        worklaneStore.reconcileWorklaneOrder()
         preloadProjectIcons()
         // Sidebar visibility and width are per-window state. The config store only
         // holds the most recently changed value so that new windows can seed from
@@ -3452,15 +3472,18 @@ extension RootViewController: AppActionRouterEnvironment {
         worklaneStore.selectWorklane(id: worklaneID)
     }
 
-    /// A click on a worklane card. With `collapse_inactive_worklanes` on, a
-    /// collapsed card lands on the pane that needs you, else the newest unread
-    /// reply (`WorklaneSidebarSummary.collapsedCardLandingPaneID`). Anything
-    /// else opens the worklane on its last-focused pane, as ⌘1–9 do.
+    /// A click on a worklane card. A collapsed card (clicked anywhere but its
+    /// chevron and count pills) expands and lands on the pane that needs you,
+    /// else the newest unread reply
+    /// (`WorklaneSidebarSummary.collapsedCardLandingPaneID`), else the
+    /// last-focused pane, whatever `collapse_inactive_worklanes` says. An
+    /// expanded card opens the worklane on its last-focused pane, as ⌘1–9 do.
     private func selectWorklaneFromSidebar(id worklaneID: WorklaneID) {
-        if peekController.phase == .idle,
-           configStore.current.sidebar.collapseInactiveWorklanes,
-           let paneID = sidebarView.collapsedCardLandingPaneID(for: worklaneID) {
-            worklaneStore.selectWorklaneAndFocusPane(worklaneID: worklaneID, paneID: paneID)
+        if peekController.phase == .idle, sidebarView.showsCollapsedCard(for: worklaneID) {
+            worklaneStore.openCollapsedWorklane(
+                id: worklaneID,
+                landingPaneID: sidebarView.collapsedCardLandingPaneID(for: worklaneID)
+            )
             return
         }
         selectWorklaneFromNavigation(id: worklaneID)
@@ -4474,6 +4497,7 @@ extension RootViewController: WorklanePeekControllerDelegate {
 
     func peekDidEnd(_ controller: WorklanePeekController) {
         peekKeyMonitor.uninstall()
+        worklaneStore.reconcileWorklaneOrder()
     }
 
     func peekDidClose(_ controller: WorklanePeekController) {
@@ -4503,6 +4527,7 @@ extension RootViewController: WorklanePeekControllerDelegate {
         appCanvasView.pillBarView.alphaValue = 1
         peekView.detach()
         peekKeyMonitor.uninstall()
+        worklaneStore.reconcileWorklaneOrder()
     }
 
     private func updatePeekSidebarFocusOverride(_ reference: WorklaneStore.PaneReference?) {

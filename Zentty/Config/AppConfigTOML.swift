@@ -57,6 +57,7 @@ enum AppConfigTOML {
         lines.append("show_overlays = \(config.sidebar.showOverlays)")
         lines.append("show_server_ports = \(config.sidebar.showServerPorts)")
         lines.append("collapse_inactive_worklanes = \(config.sidebar.collapseInactiveWorklanes)")
+        lines.append("sort_worklanes_by_activity = \(config.sidebar.sortWorklanesByActivity)")
         lines.append("width = \(format(number: config.sidebar.width))")
         lines.append("visibility = \(encode(string: config.sidebar.visibility.rawValue))")
         lines.append("")
@@ -518,6 +519,9 @@ enum AppConfigTOML {
         case "collapse_inactive_worklanes":
             guard let value = decodeBool(assignment.value) else { return false }
             config.sidebar.collapseInactiveWorklanes = value
+        case "sort_worklanes_by_activity":
+            guard let value = decodeBool(assignment.value) else { return false }
+            config.sidebar.sortWorklanesByActivity = value
         case "width":
             guard let value = Double(assignment.value) else {
                 return false

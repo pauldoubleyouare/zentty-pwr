@@ -149,6 +149,9 @@ struct WorklaneSidebarSummary: Equatable {
     /// Mirrors `WorklaneState.isSidebarCollapsed`; part of the summary so the
     /// sidebar's summary diff re-renders the card when it flips.
     let isSidebarCollapsed: Bool
+    /// Mirrors `WorklaneState.isPinned`: the header's pin glyph and the
+    /// context menu's Pin to Top / Unpin.
+    let isPinned: Bool
 
     var title: String { topLabel ?? "" }
     var contextText: String {
@@ -184,7 +187,8 @@ struct WorklaneSidebarSummary: Equatable {
         isActive: Bool,
         color: WorklaneColor? = nil,
         bookmarkOriginID: UUID? = nil,
-        isSidebarCollapsed: Bool = false
+        isSidebarCollapsed: Bool = false,
+        isPinned: Bool = false
     ) {
         self.worklaneID = worklaneID
         self.badgeText = badgeText
@@ -208,6 +212,7 @@ struct WorklaneSidebarSummary: Equatable {
         self.color = color
         self.bookmarkOriginID = bookmarkOriginID
         self.isSidebarCollapsed = isSidebarCollapsed
+        self.isPinned = isPinned
     }
 }
 

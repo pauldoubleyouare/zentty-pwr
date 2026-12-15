@@ -162,10 +162,30 @@ collapse_inactive_worklanes = true
 ```
 
 - Switching worklanes collapses the one you leave and expands the one you enter. Every way of switching counts: a click in the sidebar, ⌘1–9, next or previous worklane, Ctrl-Tab and the command palette. So do notifications, `zentty` commands, closing a worklane and moving a pane to another one.
-- Clicking a collapsed worklane opens its pane that needs you (an approval or a question), else its newest unread reply, else the pane you last used there. Those are the panes behind the card's red and green counts.
+- Clicking a collapsed worklane expands it and opens its pane that needs you (an approval or a question), else its newest unread reply, else the pane you last used there. Those are the panes behind the card's red and green counts. This works with the setting off too; the chevron and the counts only expand the card.
 - Only the worklanes you leave and enter change. One you expand by hand stays open until you go into it and leave it again. The one you're in stays collapsed if you collapse it, and opens again the next time you enter it. Collapse All Worklanes and Expand All Worklanes work as before.
 - Turning it on folds nothing until you next switch worklanes. To start from a folded list, use View → Collapse All Worklanes: the next switch opens the worklane you enter.
 - It's off by default, and a change applies on the next switch without a restart.
+
+## Sort worklanes by activity
+
+To list worklanes newest activity first, like a chat list:
+
+```toml
+[sidebar]
+sort_worklanes_by_activity = true
+```
+
+- A worklane's activity is its newest pane activity, the same time its pane rows sort by: your prompt, an agent's reply, or an agent starting, finishing or asking for input. Selecting a worklane or clicking a pane doesn't count, so browsing never moves anything.
+- Worklanes with no activity yet go below the others, in the order they had.
+- Worklanes don't move while the pointer is over the sidebar, during a drag, or while Ctrl-Tab's peek is open. The new order lands when the pointer leaves, the drag ends or the peek closes.
+- ⌘1–9, next and previous worklane, Ctrl-Tab, the command palette and `zentty worklane list` follow the order the sidebar shows.
+- Dragging, or Move Worklane Up and Down, still reorders pinned worklanes. An unpinned worklane keeps the slot the sort gives it; pin it to place it by hand.
+- It's off by default, and a change applies without a restart.
+
+### Pin to top
+
+Right-click a worklane and choose Pin to Top (Unpin to undo), or run `zentty worklane pin`. Pinned worklanes show a pin next to their title and sit above all others, in their own order, whether or not `sort_worklanes_by_activity` is on. Drag them to reorder them among themselves. Pins survive a relaunch.
 
 ## Custom notification sounds
 
